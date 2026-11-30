@@ -32,10 +32,29 @@ for the residual risk.
 ### `__constructor`
 
 ```rust
-fn __constructor(signers: Vec<BytesN<32>>, threshold: u32)
+fn __constructor(policy: SignerPolicy)
 ```
 
-Initialize the multisig account with a set of authorized signers and a signature threshold.
+Initialize the multisig account from a signer policy.
+
+This is the preferred constructor for new deployments. It accepts weighted ed25519 and
+secp256r1 signers as well as roles, and runs the same validation as `set_policy`.
+
+# Arguments
+* `policy` \xe2\x80\x94 The initial signer policy, including signers, roles, and threshold.
+
+### `set_signers`
+
+```rust
+fn set_signers(signers: Vec<BytesN<32>>, threshold: u32) -> Result<(), Error>
+```
+
+**Deprecated.** Use `set_policy` instead.
+
+Legacy ed25519-only, unweighted signer configuration. This entry point is a thin wrapper
+that builds an equivalent `SignerPolicy` and routes it through the full `set_policy`
+validation, so both paths enforce identical rules. It is retained only for backwards
+compatibility and will be removed under the stability policy.
 
 # Arguments
 * `signers` \xe2\x80\x94 A vector of ed25519 public keys (32 bytes each) authorized to sign transactions.

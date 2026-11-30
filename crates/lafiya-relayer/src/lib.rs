@@ -8,7 +8,9 @@
 //! transport. See `docs/security/relayer-threat-model.md` and
 //! `docs/runbooks/relayer-operations.md`.
 
-use lafiya_rpc_resilience::{RpcProvider, SignedTx, SubmitOutcome, TxState};
+use lafiya_rpc_resilience::{
+    restore, RpcProvider, SignedTx, SubmitOutcome, TxState, TxState as RestoreState,
+};
 use std::collections::{HashMap, HashSet};
 
 pub mod policy;
@@ -236,6 +238,14 @@ impl<P: RpcProvider> Relayer<P> {
             return Err(RelayError::GlobalSpendCapExceeded);
         }
 
+        // Archived persistent entries (attestations, attester info, work items)
+        // must be restored before the sponsored transaction can touch them.
+        // The shared RPC layer detects the simulation restore preamble and
+        // builds/submits the restore transaction; we only surface failures.
+        if let Err(e) = restore::ensure_restored(&self.provider, &req.tx) {
+            return Err(RelayError::RestoreFailed(e.to_string()));
+        }
+
         let outcome = match self.provider.submit(&req.tx) {
             SubmitOutcome::Definite(e) => return Err(RelayError::SubmitFailed(e.to_string())),
             SubmitOutcome::Ack(TxState::Rejected { reason }) => Outcome::Rejected { reason },
@@ -334,6 +344,14 @@ impl<P: RpcProvider> Relayer<P> {
         }
         Outcome::Pending
     }
+}
+
+/// Read-only helper: report whether a sponsored transaction would need a
+/// restore footprint before it could be submitted. Used by the CLI/relayer
+/// dry-run paths so archived entries are surfaced as `archived` rather than a
+/// generic failure.
+pub fn archived_state<P: RpcProvider>(provider: &P, tx: &SignedTx) -> RestoreState {
+    restore::simulate_state(provider, tx)
 }
 
 #[cfg(test)]

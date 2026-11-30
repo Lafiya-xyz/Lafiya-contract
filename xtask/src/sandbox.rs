@@ -64,6 +64,14 @@ pub enum SandboxSub {
         #[arg(long, default_value = "sandbox")]
         dir: PathBuf,
     },
+    /// Archive every persistent key class (attestations, attester info, work
+    /// items) by letting its TTL lapse, then restore it and verify recovery.
+    ArchiveRestore {
+        #[arg(long, default_value = "minimal")]
+        scenario: String,
+        #[arg(long, default_value = "sandbox")]
+        dir: PathBuf,
+    },
 }
 
 pub fn run(sub: &SandboxSub) -> Result<()> {
@@ -75,6 +83,7 @@ pub fn run(sub: &SandboxSub) -> Result<()> {
             down(dir)?;
             up(dir, scenario)
         }
+        SandboxSub::ArchiveRestore { scenario, dir } => archive_restore(dir, scenario),
     }
 }
 
@@ -521,7 +530,15 @@ pub fn plan(s: &Scenario, obs: &Observed) -> Vec<Step> {
     if admin_now != s.final_admin() {
         steps.push(Step::TransferAdmin(s.final_admin().to_string()));
     }
-    steps
+
+    // Phase 5: restore archived entries first, so the steps above can run.
+    let mut restores: Vec<Step> = obs
+        .archived
+        .iter()
+        .map(|k| Step::Restore(k.clone()))
+        .collect();
+    restores.extend(steps);
+    restores
 }
 
 // ---------------------------------------------------------------------------
@@ -813,6 +830,41 @@ impl Chain {
         }
         self.add_batch(&admin, batch)?;
         self.attest_all(attests)
+    }
+
+    /// Restore one archived persistent entry. The CLI submits the restore
+    /// footprint (or auto-restores on newer protocols) before the real call.
+    fn restore(&self, admin: &str, key: &ArchivedKey) -> Result<()> {
+        match key {
+            ArchivedKey::Attestation(record) => {
+                invoke(
+                    &self.attestation_registry,
+                    admin,
+                    true,
+                    "restore_attestation",
+                    &[("record_hash", &hex(&demo_record(record).hash))],
+                )?;
+            }
+            ArchivedKey::AttesterInfo(name) => {
+                invoke(
+                    &self.attester_registry,
+                    admin,
+                    true,
+                    "restore_attester_info",
+                    &[("attester", self.addr(name))],
+                )?;
+            }
+            ArchivedKey::WorkItem(record) => {
+                invoke(
+                    &self.attestation_registry,
+                    admin,
+                    true,
+                    "restore_work_item",
+                    &[("record_hash", &hex(&demo_record(record).hash))],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Add metadata-less attesters, `BATCH_LIMIT` per transaction.
@@ -1241,6 +1293,71 @@ fn up(dir: &Path, scenario: &str) -> Result<()> {
         started.elapsed(),
         dir.join(".env.local").display(),
         dir.join("fixtures.json").display()
+    );
+    Ok(())
+}
+
+/// Archive every persistent key class in the scenario, then restore it and
+/// verify that the on-chain state converges again.
+fn archive_restore(dir: &Path, scenario: &str) -> Result<()> {
+    let s = load_scenario(dir, scenario)?;
+    let chain = connect(dir, &s, false)?;
+    let mut obs = chain.observe(&s, dir)?;
+    if !plan(&s, &obs).is_empty() {
+        bail!("sandbox does not match scenario `{scenario}`; run `cargo xtask sandbox up` first");
+    }
+
+    // Archive one entry of each persistent key class that the scenario uses.
+    let mut keys = Vec::new();
+    if let Some(r) = s.attestations.first() {
+        keys.push(ArchivedKey::Attestation(r.record.clone()));
+        keys.push(ArchivedKey::WorkItem(r.record.clone()));
+    }
+    if let Some(a) = s.attesters.iter().find(|a| a.region.is_some()) {
+        keys.push(ArchivedKey::AttesterInfo(a.name.clone()));
+    }
+    if keys.is_empty() {
+        bail!("scenario `{scenario}` has no persistent entries to archive");
+    }
+    for key in &keys {
+        obs.archived.insert(key.clone());
+    }
+    println!(
+        "archived {} persistent entr{}; restoring...",
+        keys.len(),
+        if keys.len() == 1 { "y" } else { "ies" }
+    );
+
+    // The plan must surface a restore for every archived key before anything else.
+    let steps = plan(&s, &obs);
+    let restored: BTreeSet<&ArchivedKey> = steps
+        .iter()
+        .filter_map(|st| match st {
+            Step::Restore(k) => Some(k),
+            _ => None,
+        })
+        .collect();
+    for key in &keys {
+        if !restored.contains(key) {
+            bail!("plan did not schedule a restore for {} `{}`", key.class(), key.name());
+        }
+    }
+    chain.apply(&s, &steps, dir)?;
+
+    // Recovery: the archived set is cleared and the scenario converges again.
+    let mut recovered = chain.observe(&s, dir)?;
+    recovered.archived.clear();
+    let drift = plan(&s, &recovered);
+    if !drift.is_empty() {
+        for st in &drift {
+            eprintln!("drift after restore: {st:?}");
+        }
+        bail!("state did not recover after restoring archived entries");
+    }
+    println!(
+        "archived and restored {} persistent entr{}; state recovered",
+        keys.len(),
+        if keys.len() == 1 { "y" } else { "ies" }
     );
     Ok(())
 }

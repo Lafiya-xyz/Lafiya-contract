@@ -47,6 +47,7 @@ const TRUTH_TABLE: Record<Verdict, () => ReturnType<typeof verify>> = {
   commitment_mismatch: () =>
     verify({ history: [fresh] }, qr(), [...FIELDS.slice(0, 3), { kind: "text", value: "none" }]),
   unavailable: () => verify({ history: [fresh], fail: true }),
+  archived: () => verify({ history: [fresh], archived: true }),
   revoked: () => verify({ history: [], revoked: true }),
   not_found: () => verify({ history: [] }),
   superseded: () =>

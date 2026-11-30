@@ -6,7 +6,7 @@ use ed25519_dalek::SigningKey;
 use lafiya_test_utils::SystemBuilder;
 use sha2::{Digest, Sha256};
 use soroban_sdk::{
-    testutils::Address as _,
+    testutils::{Address as _, Events as _},
     xdr::{
         Hash as XdrHash, HashIdPreimage, HashIdPreimageSorobanAuthorization, InvokeContractArgs,
         Limits, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
