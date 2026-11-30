@@ -4,6 +4,7 @@ The rustdoc for this version is published alongside the site:
 
 - [`attester_registry`](api/attester_registry/index.html)
 - [`attestation_registry`](api/attestation_registry/index.html)
+- [`facility_registry`](api/facility_registry/index.html)
 - [`multisig_account`](api/multisig_account/index.html)
 - [`lafiya_commitment`](api/lafiya_commitment/index.html)
 - [`lafiya_config`](api/lafiya_config/index.html)
