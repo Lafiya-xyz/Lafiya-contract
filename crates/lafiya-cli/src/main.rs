@@ -114,6 +114,11 @@ enum Commands {
         #[command(subcommand)]
         sub: PoolSub,
     },
+    /// Incentive-pool testnet rehearsal against the real USDC SAC
+    Rehearse {
+        #[command(subcommand)]
+        sub: RehearseSub,
+    },
     /// Deploy contracts (wrapper around scripts/deploy.sh logic, but uses same config)
     Deploy {
         /// Build only, don't deploy
@@ -195,6 +200,30 @@ enum TxSub {
 }
 
 #[derive(Subcommand, Debug)]
+enum SignerSub {
+    /// Atomically replace one signer with another, preserving weight and
+    /// roles unless explicitly overridden (requires admin)
+    ///
+    /// Example: `lafiya-cli signer replace --old ed25519:G... --new passkey:G... --yes`
+    Replace {
+        /// Signer key being replaced (e.g. `ed25519:G...` or `passkey:G...`)
+        #[arg(long)]
+        old: String,
+        /// New signer key (e.g. `ed25519:G...` or `passkey:G...`)
+        #[arg(long)]
+        new: String,
+        /// Override the preserved weight for the new signer
+        #[arg(long)]
+        weight: Option<u32>,
+        /// Override the preserved roles for the new signer (comma-separated)
+        #[arg(long)]
+        roles: Option<String>,
+        #[command(flatten)]
+        opts: SubmitOpts,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum RehearsalSub {
     /// Dump all instance and persistent data entries of a contract to a JSON file
     Snapshot {
@@ -263,6 +292,131 @@ enum DeploymentsSub {
 enum InterfaceTarget {
     Attester,
     Attestation,
+    Facility,
+}
+
+// ── facility-registry subcommands ─────────────────────────────────────────────
+
+/// Why a facility was deactivated. Mirrors the contract's
+/// `DeactivationReason` enum; only `fraud` invalidates attestations made
+/// before the deactivation (see docs/specs/verification-model.md).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum DeactivationReasonArg {
+    /// Facility closed permanently.
+    Closed,
+    /// Facility's operating licence lapsed.
+    LicenceLapsed,
+    /// Facility is untrusted (fraud); past attestations become
+    /// `facility_untrusted` from the deactivation timestamp.
+    Fraud,
+}
+
+impl DeactivationReasonArg {
+    /// The contract's snake_case reason code.
+    fn code(self) -> &'static str {
+        match self {
+            DeactivationReasonArg::Closed => "closed",
+            DeactivationReasonArg::LicenceLapsed => "licence_lapsed",
+            DeactivationReasonArg::Fraud => "fraud",
+        }
+    }
+}
+
+/// Flags shared by every facility command: preview + machine-readable output.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct FacilityOpts {
+    /// Simulate the call and print the resulting state change without
+    /// submitting a transaction
+    #[arg(long, default_value_t = false)]
+    simulate: bool,
+    /// Emit machine-readable JSON instead of text
+    #[arg(long, default_value_t = false)]
+    json: bool,
+    /// Stellar identity or G... address used as transaction source
+    #[arg(long)]
+    source: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum FacilitySub {
+    /// Enroll a facility (admin only)
+    ///
+    /// Example: `lafiya-cli facility enroll --code NG-LA-001 --jurisdiction NG-LA --authority NCDC --yes`
+    Enroll {
+        /// External facility code (national registry / licence number)
+        #[arg(long)]
+        code: String,
+        /// Jurisdiction the facility operates in, e.g. `NG-LA`
+        #[arg(long)]
+        jurisdiction: String,
+        /// Issuing authority that assigned the facility code
+        #[arg(long)]
+        authority: String,
+        /// Optional hex-encoded 32-byte licence hash
+        #[arg(long)]
+        license_hash: Option<String>,
+        #[command(flatten)]
+        opts: FacilityOpts,
+    },
+    /// Deactivate a facility with a reason code (admin only)
+    ///
+    /// Example: `lafiya-cli facility deactivate --facility-id <hex> --reason licence-lapsed --yes`
+    Deactivate {
+        /// Portable facility id (64-char hex) or legacy u64 alias
+        #[arg(long)]
+        facility_id: String,
+        /// Why the facility is being deactivated
+        #[arg(long, value_enum)]
+        reason: DeactivationReasonArg,
+        #[command(flatten)]
+        opts: FacilityOpts,
+    },
+    /// Reactivate a previously deactivated facility (admin only)
+    Reactivate {
+        /// Portable facility id (64-char hex) or legacy u64 alias
+        #[arg(long)]
+        facility_id: String,
+        #[command(flatten)]
+        opts: FacilityOpts,
+    },
+    /// Affiliate an attester with a facility (admin only)
+    Affiliate {
+        /// Portable facility id (64-char hex) or legacy u64 alias
+        #[arg(long)]
+        facility_id: String,
+        /// Attester address (G...)
+        #[arg(long)]
+        attester: String,
+        #[command(flatten)]
+        opts: FacilityOpts,
+    },
+    /// Remove an attester's affiliation with a facility (admin only)
+    Disaffiliate {
+        /// Portable facility id (64-char hex) or legacy u64 alias
+        #[arg(long)]
+        facility_id: String,
+        /// Attester address (G...)
+        #[arg(long)]
+        attester: String,
+        #[command(flatten)]
+        opts: FacilityOpts,
+    },
+    /// Show a facility's record, status, and deactivation reason
+    Show {
+        /// Portable facility id (64-char hex) or legacy u64 alias
+        #[arg(long)]
+        facility_id: String,
+        #[command(flatten)]
+        opts: FacilityOpts,
+    },
+    /// List the attesters affiliated with a facility
+    ListAffiliations {
+        /// Portable facility id (64-char hex) or legacy u64 alias
+        #[arg(long)]
+        facility_id: String,
+        #[command(flatten)]
+        opts: FacilityOpts,
+    },
 }
 
 // ── incentive-pool subcommands ────────────────────────────────────────────────
@@ -358,6 +512,38 @@ enum PoolSub {
     },
     /// Query whether the pool is paused
     IsPaused,
+}
+
+// ── incentive-pool testnet rehearsal subcommands ─────────────────────────────
+
+#[derive(Subcommand, Debug)]
+enum RehearseSub {
+    /// Run the full payout rehearsal on testnet against the real USDC SAC
+    ///
+    /// Deploys a fresh pool, funds it from a test donor, then exercises the
+    /// happy path plus every failure mode (no trustline, unauthorized
+    /// trustline, frozen trustline, merged account, paused pool, drift) and
+    /// asserts typed errors and accounting state after each step.
+    ///
+    /// Example: `lafiya-cli --network testnet rehearse pool --report out.json`
+    Pool {
+        /// Write the machine-readable rehearsal report to this file
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Stellar identity or G... address used as transaction source
+        #[arg(long)]
+        source: Option<String>,
+        /// USDC Stellar Asset Contract id to exercise (C...); defaults to the
+        /// network's configured token
+        #[arg(long)]
+        token: Option<String>,
+        /// Skip the interactive confirmation prompt (required in CI)
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+        /// Keep the deployed pool and test accounts instead of cleaning up
+        #[arg(long, default_value_t = false)]
+        keep: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1128,6 +1314,30 @@ fn main() -> anyhow::Result<()> {
         Commands::Pool { sub } => {
             handle_pool(sub, &cli.network, &network_cfg)?;
         }
+        Commands::Rehearse { sub } => match sub {
+            RehearseSub::Pool {
+                report,
+                source,
+                token,
+                yes,
+                keep,
+            } => {
+                let source = validated_source(source)?;
+                if let Some(token) = &token {
+                    validate_address("token", token)
+                        .context("invalid --token (expected a C... contract id)")?;
+                }
+                let opts = rehearsal::RehearsalOpts {
+                    network: cli.network.clone(),
+                    source,
+                    token,
+                    yes,
+                    keep,
+                    report,
+                };
+                rehearsal::run_pool_rehearsal(&network_cfg, &opts)?;
+            }
+        },
         Commands::Interface { contract } => {
             let (kind, req) = match contract {
                 InterfaceTarget::Attester => {
@@ -1137,6 +1347,9 @@ fn main() -> anyhow::Result<()> {
                     ContractKind::AttestationRegistry,
                     interface::ATTESTATION_REGISTRY,
                 ),
+                InterfaceTarget::Facility => {
+                    (ContractKind::FacilityRegistry, interface::FACILITY_REGISTRY)
+                }
             };
             let contract_id = network_cfg
                 .require_contract_id(&cli.network, kind)
@@ -2268,6 +2481,316 @@ fn handle_ops(sub: OpsSub, network: &str, cfg: &NetworkConfig) -> anyhow::Result
     Ok(())
 }
 
+// ── facility-registry command handling ───────────────────────────────────────
+
+/// Resolve the facility-registry contract id for the active network.
+fn facility_contract_id(network: &str, cfg: &NetworkConfig) -> anyhow::Result<&str> {
+    cfg.require_contract_id(network, ContractKind::FacilityRegistry)
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// A facility id is either a portable 32-byte id (64 hex chars) or the legacy
+/// sequential u64 alias. Returns the value to pass to the contract.
+fn validate_facility_id(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("facility id must not be empty");
+    }
+    if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(trimmed.to_ascii_lowercase());
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        // Legacy u64 alias; keep the decimal form for the contract's alias path.
+        return Ok(trimmed.to_string());
+    }
+    anyhow::bail!(
+        "invalid facility id `{raw}`: expected a 64-char hex portable id or a decimal u64 alias"
+    )
+}
+
+fn handle_facility(sub: FacilitySub, network: &str, cfg: &NetworkConfig) -> anyhow::Result<()> {
+    let contract_id = facility_contract_id(network, cfg)?;
+
+    match sub {
+        FacilitySub::Enroll {
+            code,
+            jurisdiction,
+            authority,
+            license_hash,
+            opts,
+        } => {
+            if code.trim().is_empty() {
+                anyhow::bail!("--code must not be empty");
+            }
+            if jurisdiction.trim().is_empty() {
+                anyhow::bail!("--jurisdiction must not be empty");
+            }
+            if authority.trim().is_empty() {
+                anyhow::bail!("--authority must not be empty");
+            }
+            if let Some(ref h) = license_hash {
+                validate_record_hash("license_hash", h)
+                    .context("license_hash must be a 64-char hex string (32 bytes)")?;
+            }
+            let source = validated_source(opts.source)?;
+            let mut fn_args: Vec<String> = vec![
+                "--code".to_string(),
+                code.clone(),
+                "--jurisdiction".to_string(),
+                jurisdiction.clone(),
+                "--authority".to_string(),
+                authority.clone(),
+            ];
+            match &license_hash {
+                Some(h) => {
+                    fn_args.push("--license_hash".to_string());
+                    fn_args.push(format!("Some({h})"));
+                }
+                None => {
+                    fn_args.push("--license_hash".to_string());
+                    fn_args.push("None".to_string());
+                }
+            }
+            let fn_args_ref: Vec<&str> = fn_args.iter().map(String::as_str).collect();
+            let args = invoke_args(
+                cfg,
+                contract_id,
+                source.as_deref(),
+                "enroll_facility",
+                &fn_args_ref,
+            );
+            facility_submit(
+                cfg,
+                contract_id,
+                "enroll_facility",
+                &fn_args_ref,
+                source.as_deref(),
+                args,
+                &opts,
+            )?;
+        }
+        FacilitySub::Deactivate {
+            facility_id,
+            reason,
+            opts,
+        } => {
+            let facility_id = validate_facility_id(&facility_id)?;
+            let source = validated_source(opts.source)?;
+            let reason_code = reason.code();
+            let args = invoke_args(
+                cfg,
+                contract_id,
+                source.as_deref(),
+                "deactivate_facility",
+                &[
+                    "--facility_id",
+                    &facility_id,
+                    "--reason",
+                    reason_code,
+                ],
+            );
+            facility_submit(
+                cfg,
+                contract_id,
+                "deactivate_facility",
+                &[&facility_id, reason_code],
+                source.as_deref(),
+                args,
+                &opts,
+            )?;
+        }
+        FacilitySub::Reactivate { facility_id, opts } => {
+            let facility_id = validate_facility_id(&facility_id)?;
+            let source = validated_source(opts.source)?;
+            let args = invoke_args(
+                cfg,
+                contract_id,
+                source.as_deref(),
+                "reactivate_facility",
+                &["--facility_id", &facility_id],
+            );
+            facility_submit(
+                cfg,
+                contract_id,
+                "reactivate_facility",
+                &[&facility_id],
+                source.as_deref(),
+                args,
+                &opts,
+            )?;
+        }
+        FacilitySub::Affiliate {
+            facility_id,
+            attester,
+            opts,
+        } => {
+            let facility_id = validate_facility_id(&facility_id)?;
+            validate_address("attester address", &attester)
+                .context("invalid attester address")?;
+            let source = validated_source(opts.source)?;
+            let args = invoke_args(
+                cfg,
+                contract_id,
+                source.as_deref(),
+                "affiliate_attester",
+                &["--facility_id", &facility_id, "--attester", &attester],
+            );
+            facility_submit(
+                cfg,
+                contract_id,
+                "affiliate_attester",
+                &[&facility_id, &attester],
+                source.as_deref(),
+                args,
+                &opts,
+            )?;
+        }
+        FacilitySub::Disaffiliate {
+            facility_id,
+            attester,
+            opts,
+        } => {
+            let facility_id = validate_facility_id(&facility_id)?;
+            validate_address("attester address", &attester)
+                .context("invalid attester address")?;
+            let source = validated_source(opts.source)?;
+            let args = invoke_args(
+                cfg,
+                contract_id,
+                source.as_deref(),
+                "disaffiliate_attester",
+                &["--facility_id", &facility_id, "--attester", &attester],
+            );
+            facility_submit(
+                cfg,
+                contract_id,
+                "disaffiliate_attester",
+                &[&facility_id, &attester],
+                source.as_deref(),
+                args,
+                &opts,
+            )?;
+        }
+        FacilitySub::Show { facility_id, opts } => {
+            let facility_id = validate_facility_id(&facility_id)?;
+            facility_query(
+                cfg,
+                contract_id,
+                "get_facility",
+                &["--facility_id", &facility_id],
+                &opts,
+            )?;
+        }
+        FacilitySub::ListAffiliations { facility_id, opts } => {
+            let facility_id = validate_facility_id(&facility_id)?;
+            facility_query(
+                cfg,
+                contract_id,
+                "list_affiliations",
+                &["--facility_id", &facility_id],
+                &opts,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Run a read-only facility query, honoring `--json` and `--simulate`.
+fn facility_query(
+    cfg: &NetworkConfig,
+    contract_id: &str,
+    function: &str,
+    fn_args: &[&str],
+    opts: &FacilityOpts,
+) -> anyhow::Result<()> {
+    if opts.simulate {
+        let preview = crate::rpc_client::simulate_preview(cfg, contract_id, function, fn_args);
+        return print_facility_preview(preview, opts.json);
+    }
+    let args = invoke_args(cfg, contract_id, None, function, fn_args);
+    if opts.json {
+        // Emit the invocation as JSON so scripts can consume it without
+        // parsing the human-readable command line.
+        let payload = serde_json::json!({
+            "contract_id": contract_id,
+            "function": function,
+            "args": fn_args,
+            "argv": args,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("> stellar {}", args.join(" "));
+    }
+    if which::which("stellar").is_ok() {
+        let status = std::process::Command::new("stellar").args(args).status()?;
+        if !status.success() {
+            anyhow::bail!("stellar CLI failed");
+        }
+    } else {
+        eprintln!("stellar CLI not found — showing command only.");
+    }
+    Ok(())
+}
+
+/// Preview a mutating facility call, then submit it through the audited path.
+fn facility_submit(
+    cfg: &NetworkConfig,
+    contract_id: &str,
+    function: &str,
+    call_args: &[&str],
+    signer: Option<&str>,
+    stellar_args: Vec<String>,
+    opts: &FacilityOpts,
+) -> anyhow::Result<()> {
+    let preview = crate::rpc_client::simulate_preview(cfg, contract_id, function, call_args);
+    if opts.simulate {
+        return print_facility_preview(preview, opts.json);
+    }
+    match &preview {
+        Ok(p) => {
+            if opts.json {
+                println!("{}", serde_json::to_string_pretty(p)?);
+            } else {
+                print!("{}", p.render_text());
+            }
+        }
+        Err(e) => {
+            anyhow::bail!(
+                "simulation failed, refusing to submit `{function}`: {e}\n\
+                 (fix the underlying issue or re-run with a working RPC; \
+                 submission is blocked by default)"
+            );
+        }
+    }
+    run_audited(
+        "facility",
+        &cfg.network_passphrase,
+        contract_id,
+        function,
+        call_args,
+        signer,
+        stellar_args,
+    )
+}
+
+/// Print a simulation preview (or its error) in the requested format.
+fn print_facility_preview(
+    preview: anyhow::Result<crate::rpc_client::Preview>,
+    json: bool,
+) -> anyhow::Result<()> {
+    match preview {
+        Ok(p) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&p)?);
+            } else {
+                print!("{}", p.render_text());
+            }
+            Ok(())
+        }
+        Err(e) => anyhow::bail!("simulation failed: {e}"),
+    }
+}
+
 // ── incentive-pool command handling ──────────────────────────────────────────
 
 /// Number of decimal places for pool token amounts (Stellar SAC: 7).
@@ -2534,6 +3057,106 @@ fn handle_pool(sub: PoolSub, network: &str, cfg: &NetworkConfig) -> anyhow::Resu
         }
         PoolSub::IsPaused => {
             pool_query(cfg, contract_id, "is_paused", &[])?;
+        }
+    }
+    Ok(())
+}
+
+// ── multisig-account signer command handling ─────────────────────────────────
+
+/// Validate a signer key of the form `<scheme>:<key>`, where scheme is one of
+/// `ed25519` or `passkey` (secp256r1). Returns the normalized key.
+fn validate_signer_key(label: &str, raw: &str) -> anyhow::Result<String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        anyhow::bail!("{label} must not be empty; expected `<scheme>:<key>`");
+    }
+    let (scheme, body) = key.split_once(':').ok_or_else(|| {
+        anyhow::anyhow!("{label} must be `<scheme>:<key>` (scheme: ed25519 or passkey), got `{key}`")
+    })?;
+    let body = body.trim();
+    if body.is_empty() {
+        anyhow::bail!("{label} has an empty key body: `{key}`");
+    }
+    match scheme.trim().to_ascii_lowercase().as_str() {
+        "ed25519" => {
+            validate_account_address(label, body)
+                .context("invalid ed25519 signer key (expected a G... account address)")?;
+        }
+        "passkey" | "secp256r1" => {
+            // Passkey keys are hex-encoded compressed secp256r1 public keys.
+            if !body.chars().all(|c| c.is_ascii_hexdigit()) {
+                anyhow::bail!("{label} passkey key must be hex-encoded, got `{body}`");
+            }
+            if body.len() != 66 && body.len() != 130 {
+                anyhow::bail!(
+                    "{label} passkey key must be 33 or 65 bytes hex-encoded (66 or 130 chars), got {} chars",
+                    body.len()
+                );
+            }
+        }
+        other => anyhow::bail!(
+            "{label} has unsupported scheme `{other}`; expected ed25519 or passkey"
+        ),
+    }
+    Ok(key.to_string())
+}
+
+fn handle_signer(sub: SignerSub, network: &str, cfg: &NetworkConfig) -> anyhow::Result<()> {
+    let contract_id = cfg
+        .require_contract_id(network, ContractKind::MultisigAccount)
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    match sub {
+        SignerSub::Replace {
+            old,
+            new,
+            weight,
+            roles,
+            opts,
+        } => {
+            let old = validate_signer_key("--old", &old)?;
+            let new = validate_signer_key("--new", &new)?;
+            if old == new {
+                anyhow::bail!("--old and --new must differ; refusing to replace a signer with itself");
+            }
+            let source = validated_source(opts.source)?;
+
+            let mut fn_args: Vec<String> = vec![
+                "--old".to_string(),
+                old.clone(),
+                "--new".to_string(),
+                new.clone(),
+            ];
+            if let Some(w) = weight {
+                fn_args.push("--weight".to_string());
+                fn_args.push(w.to_string());
+            }
+            if let Some(r) = &roles {
+                let trimmed = r.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("--roles must not be empty when provided");
+                }
+                fn_args.push("--roles".to_string());
+                fn_args.push(trimmed.to_string());
+            }
+            let fn_args_ref: Vec<&str> = fn_args.iter().map(String::as_str).collect();
+            let args = invoke_args(
+                cfg,
+                contract_id,
+                source.as_deref(),
+                "replace_signer",
+                &fn_args_ref,
+            );
+            submit_with_preview(
+                cfg,
+                contract_id,
+                "replace_signer",
+                &[&old, &new],
+                source.as_deref(),
+                args,
+                &opts,
+            )?;
         }
     }
     Ok(())
@@ -2998,6 +3621,263 @@ mod tests {
         assert!(
             message.to_uppercase().contains("EXTEND_TO"),
             "expected error to name the missing `extend_to` argument, got: {message}"
+        );
+    }
+
+    // ── signer replace ────────────────────────────────────────────────────────
+
+    const ED25519_KEY: &str =
+        "ed25519:GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ";
+    const PASSKEY_KEY: &str = "passkey:02b1c2d3e4f5061728394a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f9a0";
+
+    #[test]
+    fn validate_signer_key_accepts_ed25519_and_passkey() {
+        assert_eq!(
+            validate_signer_key("--old", ED25519_KEY).unwrap(),
+            ED25519_KEY
+        );
+        assert_eq!(
+            validate_signer_key("--new", PASSKEY_KEY).unwrap(),
+            PASSKEY_KEY
+        );
+    }
+
+    #[test]
+    fn validate_signer_key_rejects_malformed() {
+        assert!(validate_signer_key("--old", "").is_err());
+        assert!(validate_signer_key("--old", "no-scheme").is_err());
+        assert!(validate_signer_key("--old", "ed25519:").is_err());
+        assert!(validate_signer_key("--old", "ed25519:not-an-address").is_err());
+        assert!(validate_signer_key("--old", "passkey:zzzz").is_err());
+        assert!(validate_signer_key("--old", "passkey:abcd").is_err());
+        assert!(validate_signer_key("--old", "rsa:abcd").is_err());
+    }
+
+    #[test]
+    fn signer_replace_parses_required_args() {
+        let cli = Cli::try_parse_from([
+            "lafiya-cli",
+            "signer",
+            "replace",
+            "--old",
+            ED25519_KEY,
+            "--new",
+            PASSKEY_KEY,
+            "--yes",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Signer {
+                sub: SignerSub::Replace { old, new, .. },
+            } => {
+                assert_eq!(old, ED25519_KEY);
+                assert_eq!(new, PASSKEY_KEY);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn signer_replace_missing_old_names_the_argument() {
+        let err = Cli::try_parse_from([
+            "lafiya-cli",
+            "signer",
+            "replace",
+            "--new",
+            PASSKEY_KEY,
+        ])
+        .expect_err("expected a missing required argument error");
+        let message = err.to_string();
+        assert!(
+            message.to_uppercase().contains("OLD"),
+            "expected error to name the missing `--old` argument, got: {message}"
+        );
+    }
+
+    #[test]
+    fn rehearse_pool_parses_report_and_flags() {
+        let cli = Cli::try_parse_from([
+            "lafiya-cli",
+            "--network",
+            "testnet",
+            "rehearse",
+            "pool",
+            "--report",
+            "report.json",
+            "--source",
+            "alice",
+            "--yes",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Rehearse {
+                sub:
+                    RehearseSub::Pool {
+                        report,
+                        source,
+                        yes,
+                        keep,
+                        token,
+                    },
+            } => {
+                assert_eq!(report, Some(PathBuf::from("report.json")));
+                assert_eq!(source.as_deref(), Some("alice"));
+                assert!(yes);
+                assert!(!keep);
+                assert!(token.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rehearse_pool_defaults_are_offline_safe() {
+        let cli = Cli::try_parse_from(["lafiya-cli", "rehearse", "pool"]).unwrap();
+        match cli.command {
+            Commands::Rehearse {
+                sub: RehearseSub::Pool { report, yes, keep, .. },
+            } => {
+                assert!(report.is_none());
+                assert!(!yes);
+                assert!(!keep);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn facility_enroll_parses_required_args() {
+        let cli = Cli::try_parse_from([
+            "lafiya-cli",
+            "facility",
+            "enroll",
+            "--code",
+            "NG-LA-001",
+            "--jurisdiction",
+            "NG-LA",
+            "--authority",
+            "NCDC",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Facility {
+                sub:
+                    FacilitySub::Enroll {
+                        code,
+                        jurisdiction,
+                        authority,
+                        ..
+                    },
+            } => {
+                assert_eq!(code, "NG-LA-001");
+                assert_eq!(jurisdiction, "NG-LA");
+                assert_eq!(authority, "NCDC");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn facility_deactivate_requires_reason() {
+        let err = Cli::try_parse_from([
+            "lafiya-cli",
+            "facility",
+            "deactivate",
+            "--facility-id",
+            "1",
+        ])
+        .expect_err("expected a missing required argument error");
+        let message = err.to_string();
+        assert!(
+            message.to_uppercase().contains("REASON"),
+            "expected error to name the missing `reason` argument, got: {message}"
+        );
+    }
+
+    #[test]
+    fn facility_deactivate_parses_reason_codes() {
+        for (flag, expected) in [
+            ("closed", DeactivationReasonArg::Closed),
+            ("licence-lapsed", DeactivationReasonArg::LicenceLapsed),
+            ("fraud", DeactivationReasonArg::Fraud),
+        ] {
+            let cli = Cli::try_parse_from([
+                "lafiya-cli",
+                "facility",
+                "deactivate",
+                "--facility-id",
+                "1",
+                "--reason",
+                flag,
+            ])
+            .unwrap();
+            match cli.command {
+                Commands::Facility {
+                    sub: FacilitySub::Deactivate { reason, .. },
+                } => assert_eq!(reason, expected),
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn deactivation_reason_codes_match_contract() {
+        assert_eq!(DeactivationReasonArg::Closed.code(), "closed");
+        assert_eq!(
+            DeactivationReasonArg::LicenceLapsed.code(),
+            "licence_lapsed"
+        );
+        assert_eq!(DeactivationReasonArg::Fraud.code(), "fraud");
+    }
+
+    #[test]
+    fn validate_facility_id_accepts_portable_and_alias() {
+        let portable = "ab".repeat(32);
+        assert_eq!(validate_facility_id(&portable).unwrap(), portable);
+        assert_eq!(validate_facility_id("42").unwrap(), "42");
+        assert!(validate_facility_id("").is_err());
+        assert!(validate_facility_id("not-a-facility").is_err());
+        // 64 chars but not hex
+        assert!(validate_facility_id(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn facility_show_parses_simulate_and_json() {
+        let cli = Cli::try_parse_from([
+            "lafiya-cli",
+            "facility",
+            "show",
+            "--facility-id",
+            "7",
+            "--simulate",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Facility {
+                sub: FacilitySub::Show { opts, .. },
+            } => {
+                assert!(opts.simulate);
+                assert!(opts.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn facility_affiliate_requires_attester() {
+        let err = Cli::try_parse_from([
+            "lafiya-cli",
+            "facility",
+            "affiliate",
+            "--facility-id",
+            "1",
+        ])
+        .expect_err("expected a missing required argument error");
+        let message = err.to_string();
+        assert!(
+            message.to_uppercase().contains("ATTESTER"),
+            "expected error to name the missing `attester` argument, got: {message}"
         );
     }
 

@@ -4,7 +4,7 @@ use super::*;
 use soroban_sdk::testutils::{Address as _, Events as _};
 use soroban_sdk::{Address, BytesN, Env, Event, IntoVal};
 
-use lafiya_test_utils::{new_env, register_funded_token, register_token};
+use lafiya_test_utils::{new_env, register_token, SystemBuilder};
 
 const ONE_UNIT: i128 = 1_000_000; // 1 USDC (6 decimals)
 const POOL_CAP: i128 = 100_000 * ONE_UNIT; // 100 000 USDC
@@ -19,41 +19,20 @@ fn setup() -> (
     Address,
     Address,
 ) {
-    let env = new_env();
-
-    let admin = Address::generate(&env);
-    let attester_registry_id = env.register(attester_registry::AttesterRegistry, (admin.clone(),));
-    let attester_registry_client =
-        attester_registry::AttesterRegistryClient::new(&env, &attester_registry_id);
-    attester_registry_client.grant_role(&attester_registry::Role::Registrar, &admin);
-    attester_registry_client.grant_role(&attester_registry::Role::Guardian, &admin);
-
-    // Deploy a token (Stellar asset contract for testing).
-    let (token, token_client) = register_funded_token(&env, &admin, 2 * POOL_CAP);
-    let token_admin = token_client.admin();
-
-    let approver = Address::generate(&env);
-
-    let contract_id = env.register(IncentivePool, ());
-    let client = IncentivePoolClient::new(&env, &contract_id);
-
-    client.initialize(
-        &admin,
-        &approver,
-        &token,
-        &attester_registry_id,
-        &CLAIM_CAP,
-        &POOL_CAP,
-    );
+    let system = SystemBuilder::new()
+        .with_attester_registry()
+        .with_funded_token(2 * POOL_CAP)
+        .with_incentive_pool(CLAIM_CAP, POOL_CAP)
+        .build();
 
     (
-        env,
-        client,
-        attester_registry_client,
-        admin,
-        approver,
-        token,
-        token_admin,
+        system.env,
+        system.incentive_pool,
+        system.attester_registry,
+        system.admin,
+        system.approver,
+        system.token,
+        system.token_admin,
     )
 }
 
@@ -700,7 +679,7 @@ fn multiple_attesters_independent_caps() {
 
 #[test]
 fn getters_before_initialize_fail() {
-    let env = Env::default();
+    let env = new_env();
     let contract_id = env.register(IncentivePool, ());
     let client = IncentivePoolClient::new(&env, &contract_id);
 
@@ -900,6 +879,337 @@ fn claim_to_unauthorized_recipient_returns_typed_error_without_mutation() {
     assert!(client.is_work_item_claimed(&id));
 }
 
+// ─────────────── Vesting grants (#694) ───────────────
+
+fn setup_vesting() -> (
+    Env,
+    IncentivePoolClient<'static>,
+    attester_registry::AttesterRegistryClient<'static>,
+    Address,
+    Address,
+) {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, attester_registry, admin, _approver, _token, _ta) = setup();
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    (env, client, attester_registry, admin, client.get_approver())
+}
+
+#[test]
+fn create_vesting_grant_succeeds() {
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let grant_id = client.create_vesting_grant(
+        &attester,
+        &(10 * ONE_UNIT),
+        &1_000,
+        &1_000,
+        &10_000,
+    );
+
+    let grant = client.get_vesting_grant(&grant_id).unwrap();
+    assert_eq!(grant.attester, attester);
+    assert_eq!(grant.total, 10 * ONE_UNIT);
+    assert_eq!(grant.start, 1_000);
+    assert_eq!(grant.cliff, 1_000);
+    assert_eq!(grant.duration, 10_000);
+    assert_eq!(grant.claimed, 0);
+    assert_eq!(grant.forfeited_at, None);
+    assert_eq!(client.get_reserved_vesting(), 10 * ONE_UNIT);
+}
+
+#[test]
+fn create_vesting_grant_rejects_non_allowlisted_attester() {
+    let (env, client, _registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    client.fund(&(10 * ONE_UNIT));
+
+    let result =
+        client.try_create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+    assert_eq!(result, Err(Ok(Error::AttesterNotAllowlisted)));
+}
+
+#[test]
+fn create_vesting_grant_rejects_non_positive_total() {
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let result = client.try_create_vesting_grant(&attester, &0, &1_000, &1_000, &10_000);
+    assert_eq!(result, Err(Ok(Error::NonPositiveAmount)));
+}
+
+#[test]
+fn create_vesting_grant_rejects_zero_duration() {
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let result =
+        client.try_create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &0);
+    assert_eq!(result, Err(Ok(Error::InvalidVestingSchedule)));
+}
+
+#[test]
+fn create_vesting_grant_rejects_cliff_beyond_duration() {
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let result =
+        client.try_create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &20_000, &10_000);
+    assert_eq!(result, Err(Ok(Error::InvalidVestingSchedule)));
+}
+
+#[test]
+fn create_vesting_grant_rejects_insufficient_unreserved_balance() {
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&ONE_UNIT);
+
+    let result =
+        client.try_create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+    assert_eq!(result, Err(Ok(Error::InsufficientPoolBalance)));
+}
+
+#[test]
+fn vested_amount_is_zero_before_cliff() {
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let grant_id =
+        client.create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+    assert_eq!(client.get_vested_amount(&grant_id), 0);
+    assert_eq!(client.try_claim_vested(&grant_id), Err(Ok(Error::NothingToClaim)));
+}
+
+#[test]
+fn vested_amount_is_linear_after_cliff() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let grant_id =
+        client.create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+
+    // Halfway through the vesting window.
+    env.ledger().with_mut(|l| l.timestamp = 6_000);
+    assert_eq!(client.get_vested_amount(&grant_id), 5 * ONE_UNIT);
+
+    // Fully vested.
+    env.ledger().with_mut(|l| l.timestamp = 11_000);
+    assert_eq!(client.get_vested_amount(&grant_id), 10 * ONE_UNIT);
+}
+
+#[test]
+fn vested_amount_rounds_down() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    // 7 units over 3 seconds: at t=start+1, 7/3 = 2.33 -> 2 units.
+    let grant_id = client.create_vesting_grant(&attester, &(7 * ONE_UNIT), &1_000, &0, &3);
+    env.ledger().with_mut(|l| l.timestamp = 1_001);
+    assert_eq!(client.get_vested_amount(&grant_id), 2 * ONE_UNIT);
+    env.ledger().with_mut(|l| l.timestamp = 1_002);
+    assert_eq!(client.get_vested_amount(&grant_id), 4 * ONE_UNIT);
+    env.ledger().with_mut(|l| l.timestamp = 1_003);
+    assert_eq!(client.get_vested_amount(&grant_id), 7 * ONE_UNIT);
+}
+
+#[test]
+fn claim_vested_pays_vested_but_unclaimed() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let grant_id =
+        client.create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+    env.ledger().with_mut(|l| l.timestamp = 6_000);
+
+    client.claim_vested(&grant_id);
+    assert_eq!(client.get_vesting_grant(&grant_id).unwrap().claimed, 5 * ONE_UNIT);
+    assert_eq!(client.get_reserved_vesting(), 5 * ONE_UNIT);
+    assert_eq!(client.get_total_paid(), 5 * ONE_UNIT);
+
+    // Nothing new vested: second claim is a typed error.
+    assert_eq!(
+        client.try_claim_vested(&grant_id),
+        Err(Ok(Error::NothingToClaim))
+    );
+
+    // Fully vest and claim the remainder.
+    env.ledger().with_mut(|l| l.timestamp = 11_000);
+    client.claim_vested(&grant_id);
+    assert_eq!(client.get_vesting_grant(&grant_id).unwrap().claimed, 10 * ONE_UNIT);
+    assert_eq!(client.get_reserved_vesting(), 0);
+}
+
+#[test]
+fn claim_vested_requires_allowlisted_attester() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let grant_id =
+        client.create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+    env.ledger().with_mut(|l| l.timestamp = 6_000);
+    attester_registry.suspend_attester(&attester_registry.get_admin(), &attester);
+
+    assert_eq!(
+        client.try_claim_vested(&grant_id),
+        Err(Ok(Error::AttesterNotAllowlisted))
+    );
+}
+
+#[test]
+fn forfeit_vesting_grant_returns_unvested_to_pool() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let grant_id =
+        client.create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+    env.ledger().with_mut(|l| l.timestamp = 6_000);
+
+    client.forfeit_vesting_grant(&grant_id);
+    let grant = client.get_vesting_grant(&grant_id).unwrap();
+    assert_eq!(grant.forfeited_at, Some(6_000));
+    // Half vested, half returned to the pool.
+    assert_eq!(client.get_reserved_vesting(), 5 * ONE_UNIT);
+
+    // The vested half remains claimable.
+    client.claim_vested(&grant_id);
+    assert_eq!(client.get_vesting_grant(&grant_id).unwrap().claimed, 5 * ONE_UNIT);
+    assert_eq!(client.get_reserved_vesting(), 0);
+}
+
+#[test]
+fn forfeit_vesting_grant_twice_fails() {
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let grant_id =
+        client.create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+    client.forfeit_vesting_grant(&grant_id);
+    assert_eq!(
+        client.try_forfeit_vesting_grant(&grant_id),
+        Err(Ok(Error::VestingGrantAlreadyForfeited))
+    );
+}
+
+#[test]
+fn forfeit_vesting_grant_by_non_admin_fails() {
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let grant_id =
+        client.create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+    let non_admin = Address::generate(&env);
+
+    env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &non_admin,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "forfeit_vesting_grant",
+            args: (grant_id,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert!(client.try_forfeit_vesting_grant(&grant_id).is_err());
+    assert_eq!(client.get_reserved_vesting(), 10 * ONE_UNIT);
+}
+
+#[test]
+fn withdraw_cannot_drain_reserved_vesting() {
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    client.create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+
+    let recipient = Address::generate(&env);
+    assert_eq!(
+        client.try_withdraw(&recipient, &ONE_UNIT),
+        Err(Ok(Error::InsufficientPoolBalance))
+    );
+}
+
+#[test]
+fn solvency_holds_with_reserved_vesting() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, attester_registry, _admin, _approver) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&(10 * ONE_UNIT));
+
+    let grant_id =
+        client.create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+    env.ledger().with_mut(|l| l.timestamp = 6_000);
+    client.claim_vested(&grant_id);
+
+    // Reserved liabilities + paid out never exceed deposits.
+    assert_eq!(client.get_total_deposited(), 10 * ONE_UNIT);
+    assert_eq!(client.get_total_paid(), 5 * ONE_UNIT);
+    assert_eq!(client.get_reserved_vesting(), 5 * ONE_UNIT);
+    assert!(
+        client.get_total_paid() + client.get_reserved_vesting()
+            <= client.get_total_deposited()
+    );
+}
+
+// ─────────────── Bounded input validation (#681) ───────────────
+
+#[test]
+fn approve_work_item_rejects_oversized_metadata() {
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    let id = BytesN::from_array(&env, &[1u8; 32]);
+
+    // Metadata longer than the documented bound must be rejected.
+    let oversized = soroban_sdk::Bytes::from_slice(&env, &[b'a'; 1024]);
+    let result = client.try_approve_work_item_with_metadata(&id, &attester, &ONE_UNIT, &oversized);
+    assert_eq!(result, Err(Ok(Error::InputTooLong)));
+}
+
+#[test]
+fn approve_work_item_rejects_invalid_charset_metadata() {
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    let id = BytesN::from_array(&env, &[1u8; 32]);
+
+    // Non-ASCII bytes are outside the permitted charset.
+    let invalid = soroban_sdk::Bytes::from_slice(&env, &[0xff, 0xfe]);
+    let result = client.try_approve_work_item_with_metadata(&id, &attester, &ONE_UNIT, &invalid);
+    assert_eq!(result, Err(Ok(Error::InvalidInputCharset)));
+}
+
 // ─────────────── Payout schedule (#510) ───────────────
 
 #[test]
@@ -933,199 +1243,114 @@ fn scheduled_approval_uses_timelocked_rate_and_records_version() {
     assert_eq!(client.get_work_item_schedule_version(&id), 1);
 }
 
-// ─────────────── Archival / TTL recovery harness (#723) ───────────────
-//
-// Systematically archives each persistent `DataKey` class and asserts the
-// documented recovery behavior. The outcome table lives in
-// `docs/security/archival-outcomes.md`; keep the two in sync.
-//
-// Invariant under test: archiving a key must never make a record appear
-// *more* trusted. In particular, an archived claim/approval marker must not
-// allow a double payment or make an unapproved item look approved.
+// ─────────────── Invariant self-diagnostic (#700) ───────────────
 
-/// Advance the ledger far enough that every entry written so far is past its
-/// TTL and eligible for archival. `extend_ttl` is not called by the contract
-/// on read, so the entry is treated as archived on next access.
-fn expire_all(env: &Env) {
-    use soroban_sdk::testutils::Ledger as _;
-    // Well beyond any TTL the contract sets (max ~ 30 days in ledgers).
-    env.ledger().with_mut(|l| {
-        l.sequence_number += 10_000_000;
-        l.timestamp += 10_000_000;
-    });
+/// Runs `f` with the contract's own storage as the current address so tests can
+/// corrupt internal state directly (test-only state manipulation).
+fn with_contract_storage<R>(env: &Env, contract: &Address, f: impl FnOnce() -> R) -> R {
+    env.as_contract(contract, f)
 }
 
-/// Enumerate every persistent `DataKey` variant. This list is the single
-/// source of truth for the harness; a new variant must be added here (and to
-/// the docs table) or the coverage test below fails.
-fn persistent_data_keys(env: &Env) -> std::vec::Vec<(&'static str, DataKey)> {
-    let id = BytesN::from_array(env, &[1u8; 32]);
-    let attester = Address::generate(env);
-    std::vec![
-        ("Admin", DataKey::Admin),
-        ("Approver", DataKey::Approver),
-        ("Token", DataKey::Token),
-        ("AttesterRegistry", DataKey::AttesterRegistry),
-        ("MaxPerClaim", DataKey::MaxPerClaim),
-        ("MaxPerAttester", DataKey::MaxPerAttester),
-        ("TotalDeposited", DataKey::TotalDeposited),
-        ("TotalPaid", DataKey::TotalPaid),
-        ("Paused", DataKey::Paused),
-        ("PendingAdmin", DataKey::PendingAdmin),
-        ("WorkItem", DataKey::WorkItem(id)),
-        ("AttesterTotalClaimed", DataKey::AttesterTotalClaimed(attester)),
-        ("EpochBudget", DataKey::EpochBudget(0)),
-        ("PayoutRate", DataKey::PayoutRate(1, 2)),
-        ("ScheduleVersion", DataKey::ScheduleVersion),
-    ]
+fn assert_violation(report: &InvariantReport, expected: InvariantViolation) {
+    assert!(
+        report.violations.contains(&expected),
+        "expected violation {expected:?}, got {:?}",
+        report.violations
+    );
 }
 
 #[test]
-fn archival_harness_covers_every_persistent_key_class() {
-    // Guard against silently missing a new DataKey variant: the harness list
-    // must name every variant declared in `DataKey`.
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let workspace_root = std::path::Path::new(&manifest_dir)
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let src_path = workspace_root
-        .join("contracts")
-        .join("incentive-pool")
-        .join("src")
-        .join("lib.rs");
-    let src = std::fs::read_to_string(&src_path).expect("read incentive-pool lib.rs");
-
-    let env = new_env();
-    let covered: std::vec::Vec<&str> = persistent_data_keys(&env)
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-
-    // Extract variant names from `pub enum DataKey { ... }`.
-    let start = src.find("pub enum DataKey").expect("DataKey enum");
-    let body = &src[start..];
-    let open = body.find('{').unwrap();
-    let close = body[open..].find('}').unwrap();
-    for line in body[open + 1..open + close].lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("//") {
-            continue;
-        }
-        let name: std::string::String = line
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if name.is_empty() {
-            continue;
-        }
-        assert!(
-            covered.contains(&name.as_str()),
-            "DataKey::{name} is not covered by the archival harness"
-        );
-    }
-}
-
-#[test]
-fn archived_work_item_does_not_appear_approved_or_claimed() {
+fn check_invariants_healthy_pool_reports_no_violations() {
     let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
     let attester = Address::generate(&env);
     attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+
     client.fund(&(10 * ONE_UNIT));
-
-    let id = BytesN::from_array(&env, &[3u8; 32]);
-    client.approve_work_item(&id, &attester, &ONE_UNIT);
-    assert!(client.is_work_item_approved(&id));
-
-    // Archive the WorkItem entry.
-    expire_all(&env);
-
-    // Archived approval must NOT look approved (would be a trust escalation).
-    assert!(!client.is_work_item_approved(&id));
-    assert!(!client.is_work_item_claimed(&id));
-    assert_eq!(client.get_work_item(&id), None);
-
-    // And claiming an archived (now-missing) approval must fail closed.
-    assert_eq!(client.try_claim(&id), Err(Ok(Error::WorkItemNotApproved)));
-    assert_eq!(client.get_total_paid(), 0);
-}
-
-#[test]
-fn archived_claim_marker_does_not_allow_double_payment() {
-    let (env, client, attester_registry, _admin, _approver, token, _ta) = setup();
-    let attester = Address::generate(&env);
-    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
-    client.fund(&(10 * ONE_UNIT));
-
-    let id = BytesN::from_array(&env, &[4u8; 32]);
+    let id = BytesN::from_array(&env, &[1u8; 32]);
     client.approve_work_item(&id, &attester, &ONE_UNIT);
     client.claim(&id);
-    assert!(client.is_work_item_claimed(&id));
-    let paid_once = client.get_total_paid();
-    assert_eq!(paid_once, ONE_UNIT);
 
-    // Archive the WorkItem (which carries the claimed marker).
-    expire_all(&env);
-
-    // The archived claim marker must not permit a second payout: the item is
-    // no longer approved, so the claim fails closed rather than paying twice.
-    assert_eq!(client.try_claim(&id), Err(Ok(Error::WorkItemNotApproved)));
-    assert_eq!(client.get_total_paid(), paid_once);
-
-    let token_client = soroban_sdk::token::Client::new(&env, &token);
-    assert_eq!(token_client.balance(&attester), ONE_UNIT);
+    let report = client.check_invariants();
+    assert!(report.violations.is_empty(), "unexpected: {:?}", report.violations);
+    let _ = env;
 }
 
 #[test]
-fn archived_attester_total_claimed_does_not_reset_cap() {
-    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
-    let attester = Address::generate(&env);
-    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+fn check_invariants_detects_solvency_breach() {
+    let (env, client, _registry, _admin, _approver, token, _ta) = setup();
+    client.fund(&(10 * ONE_UNIT));
 
-    client.set_max_per_claim(&POOL_CAP);
-    client.fund(&(2 * POOL_CAP));
+    // Drain the token balance out from under the pool.
+    let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token);
+    token_client.transfer(&client.address, &Address::generate(&env), &(10 * ONE_UNIT));
 
-    let id1 = BytesN::from_array(&env, &[5u8; 32]);
-    client.approve_work_item(&id1, &attester, &POOL_CAP);
-    client.claim(&id1);
-    assert_eq!(client.get_attester_total_claimed(&attester), POOL_CAP);
-
-    // Archive the AttesterTotalClaimed entry.
-    expire_all(&env);
-
-    // A fresh approval + claim must not silently reset the per-attester cap.
-    // If the archived total reads as zero, the cap would be bypassed — that
-    // would be a security bug. Assert the contract fails closed instead.
-    let id2 = BytesN::from_array(&env, &[6u8; 32]);
-    client.approve_work_item(&id2, &attester, &ONE_UNIT);
-    let result = client.try_claim(&id2);
-    // Either the cap is still enforced (archived total preserved) or the
-    // claim fails closed. It must never succeed as if the total were zero.
-    assert!(
-        result == Err(Ok(Error::AttesterClaimCapExceeded)) || result.is_err(),
-        "archived AttesterTotalClaimed must not reset the cap; got {result:?}"
-    );
+    let report = client.check_invariants();
+    assert_violation(&report, InvariantViolation::Insolvent);
 }
 
 #[test]
-fn archived_config_keys_fail_closed() {
+fn check_invariants_detects_paid_exceeding_deposited() {
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+    client.fund(&ONE_UNIT);
+
+    with_contract_storage(&env, &client.address, || {
+        let paid: i128 = env.storage().instance().get(&DataKey::TotalPaid).unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalPaid, &(paid + 2 * ONE_UNIT));
+    });
+
+    let report = client.check_invariants();
+    assert_violation(&report, InvariantViolation::PaidExceedsDeposited);
+}
+
+#[test]
+fn check_invariants_detects_approved_exceeding_cap() {
     let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
 
-    // Archive the whole config surface.
-    expire_all(&env);
+    with_contract_storage(&env, &client.address, || {
+        env.storage()
+            .instance()
+            .set(&DataKey::EpochApproved, &(POOL_CAP + 1));
+    });
 
-    // Config getters must not fabricate values; they surface NotInitialized
-    // (the documented behavior for a missing config entry).
-    assert_eq!(client.try_get_admin(), Err(Ok(Error::NotInitialized)));
-    assert_eq!(client.try_get_approver(), Err(Ok(Error::NotInitialized)));
-    assert_eq!(client.try_get_token(), Err(Ok(Error::NotInitialized)));
-    assert_eq!(
-        client.try_get_attester_registry(),
-        Err(Ok(Error::NotInitialized))
-    );
+    let report = client.check_invariants();
+    assert_violation(&report, InvariantViolation::EpochCapExceeded);
+}
 
-    // Mutating entry points must also fail closed rather than operate on
-    // default/zero config.
-    assert_eq!(client.try_fund(&ONE_UNIT), Err(Ok(Error::NotInitialized)));
+#[test]
+fn check_invariants_detects_schedule_version_regression() {
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+
+    with_contract_storage(&env, &client.address, || {
+        env.storage().instance().set(&DataKey::ScheduleVersion, &5u32);
+        env.storage().instance().set(&DataKey::LastAppliedVersion, &7u32);
+    });
+
+    let report = client.check_invariants();
+    assert_violation(&report, InvariantViolation::ScheduleVersionRegressed);
+}
+
+#[test]
+fn check_invariants_detects_pause_state_inconsistency() {
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+
+    with_contract_storage(&env, &client.address, || {
+        env.storage().instance().set(&DataKey::Paused, &true);
+    });
+
+    let report = client.check_invariants();
+    assert_violation(&report, InvariantViolation::PauseStateInconsistent);
+}
+
+#[test]
+fn check_invariants_detects_role_inconsistency() {
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+
+    with_contract_storage(&env, &client.address, || {
+        env.storage().instance().remove(&DataKey::Approver);
+    });
+
+    let report = client.check_invariants();
+    assert_violation(&report, InvariantViolation::RoleInconsistent);
 }

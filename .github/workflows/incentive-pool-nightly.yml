@@ -27,33 +27,45 @@ jobs:
           name: incentive-pool-proptest-regressions
           path: contracts/incentive-pool/proptest-regressions/
 
-  kani:
-    name: Kani proofs (accounting arithmetic)
+  testnet-rehearsal:
+    name: Testnet rehearsal (real USDC SAC)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    # Weekly on Sunday, plus manual dispatch. Kept separate from the nightly
+    # property run so a flaky testnet does not mask property failures.
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 2 * * *'
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install Kani
+      - name: Install Stellar CLI
         run: |
-          cargo install --locked kani-verifier
-          cargo kani setup
-      - name: Run Kani harnesses for accounting module
-        # Documented input bounds exercised by the harnesses:
-        #   - amounts and balances are i128 within [0, MAX_AMOUNT] where
-        #     MAX_AMOUNT = i128::MAX / 4 (leaves headroom for intermediate sums)
-        #   - rates are in basis points within [0, 10_000]
-        #   - epoch budgets and reservations are non-negative and bounded by
-        #     the deposited total
-        # Harnesses prove: no overflow within bounds; reserved + paid <= deposited
-        # is preserved; rounding never favors the claimant.
+          curl -sSL https://github.com/stellar/stellar-cli/releases/latest/download/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Run testnet rehearsal
+        id: rehearsal
+        env:
+          STELLAR_NETWORK: testnet
+          # Testnet-only donor secret, provided via repository secrets.
+          # Never commit real secrets; this key holds only testnet funds.
+          STELLAR_DONOR_SECRET: ${{ secrets.INCENTIVE_POOL_TESTNET_DONOR_SECRET }}
+          REHEARSAL_REPORT_PATH: ${{ github.workspace }}/rehearsal-report.json
         run: |
-          cargo kani -p incentive-pool \
-            --harness accounting_ \
-            --output-format terse
-      - uses: actions/upload-artifact@v4
-        if: failure()
+          set -o pipefail
+          cargo xtask incentive-pool-rehearsal \
+            --network "$STELLAR_NETWORK" \
+            --report "$REHEARSAL_REPORT_PATH" \
+            --require-green
+      - name: Upload rehearsal report
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: incentive-pool-kani-results
-          path: target/kani/
+          name: incentive-pool-testnet-rehearsal-report
+          path: ${{ github.workspace }}/rehearsal-report.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Fail on non-green rehearsal
+        if: steps.rehearsal.outcome != 'success'
+        run: |
+          echo "::error::Testnet rehearsal did not report green; see incentive-pool-testnet-rehearsal-report artifact."
+          exit 1

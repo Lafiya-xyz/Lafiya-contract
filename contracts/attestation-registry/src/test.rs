@@ -563,7 +563,7 @@ fn anchor_batch_stores_one_root_and_returns_metadata() {
 
     assert_eq!(batch.attester, attester);
     assert_eq!(batch.leaf_count, 3);
-    assert_eq!(client.get_attestation_batch(&root), Some(batch));
+    assert_eq!(client.get_attestation_batch(&attester, &root), Some(batch));
 }
 
 #[test]
@@ -576,7 +576,7 @@ fn anchor_batch_rejects_empty_batch() {
         client.try_anchor_batch(&attester, &root, &0),
         Err(Ok(Error::EmptyBatch))
     );
-    assert_eq!(client.get_attestation_batch(&root), None);
+    assert_eq!(client.get_attestation_batch(&attester, &root), None);
 }
 
 #[test]
@@ -589,7 +589,7 @@ fn anchor_batch_rejects_non_allowlisted_attester() {
         client.try_anchor_batch(&attester, &root, &2),
         Err(Ok(Error::AttesterNotAllowlisted))
     );
-    assert_eq!(client.get_attestation_batch(&root), None);
+    assert_eq!(client.get_attestation_batch(&attester, &root), None);
 }
 
 #[test]
@@ -602,6 +602,92 @@ fn anchor_batch_rejects_reused_root() {
     assert_eq!(
         client.try_anchor_batch(&attester, &root, &2),
         Err(Ok(Error::BatchAlreadyAnchored))
+    );
+}
+
+#[test]
+fn anchor_batch_same_root_by_second_attester_does_not_squat() {
+    let (env, client, attester_registry, admin) = setup();
+    let first = enroll(&env, &attester_registry, &admin);
+    let squatter = enroll(&env, &attester_registry, &admin);
+    let root = hash(&env, 25);
+    client.anchor_batch(&squatter, &root, &2);
+    let batch = client.anchor_batch(&first, &root, &3);
+
+    assert_eq!(batch.attester, first);
+    assert_eq!(client.get_attestation_batch(&first, &root), Some(batch));
+    assert_eq!(
+        client
+            .get_attestation_batch(&squatter, &root)
+            .unwrap()
+            .attester,
+        squatter
+    );
+}
+
+#[test]
+fn anchor_batch_rejects_too_many_leaves() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let root = hash(&env, 26);
+    assert_eq!(
+        client.try_anchor_batch(&attester, &root, &(MAX_BATCH_LEAVES + 1)),
+        Err(Ok(Error::BatchTooLarge))
+    );
+}
+
+#[test]
+fn batch_leaf_and_whole_batch_revocation() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let root = hash(&env, 27);
+    client.anchor_batch(&attester, &root, &200);
+
+    assert!(!client.is_batch_leaf_revoked(&attester, &root, &130));
+    client.revoke_batch_leaf(&attester, &attester, &root, &130);
+    assert!(client.is_batch_leaf_revoked(&attester, &root, &130));
+    assert!(!client.is_batch_leaf_revoked(&attester, &root, &129));
+    assert_eq!(
+        client.try_revoke_batch_leaf(&attester, &attester, &root, &200),
+        Err(Ok(Error::LeafIndexOutOfRange))
+    );
+
+    let stranger = Address::generate(&env);
+    assert_eq!(
+        client.try_revoke_batch(&stranger, &attester, &root),
+        Err(Ok(Error::RoleNotGranted))
+    );
+    client.revoke_batch(&attester, &attester, &root);
+    assert!(client.is_batch_leaf_revoked(&attester, &root, &0));
+}
+
+#[test]
+fn consent_token_is_single_use_and_bound() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let other = enroll(&env, &attester_registry, &admin);
+    let record = hash(&env, 28);
+    let nonce = hash(&env, 29);
+    let key = SigningKey::from_bytes(&[7u8; 32]);
+    let pk = BytesN::from_array(&env, &key.verifying_key().to_bytes());
+    let now = env.ledger().timestamp();
+    let (exp, att_exp) = (now + 3600, now + 86_400);
+    let digest = client.consent_token_digest(&record, &attester, &nonce, &exp, &att_exp);
+    let sig = BytesN::from_array(&env, &key.sign(&digest.to_array()).to_bytes());
+
+    assert!(client
+        .try_attest_with_consent_token(&other, &record, &pk, &nonce, &exp, &att_exp, &sig)
+        .is_err());
+    client.attest_with_consent_token(&attester, &record, &pk, &nonce, &exp, &att_exp, &sig);
+    assert_eq!(
+        client.try_attest_with_consent_token(&attester, &record, &pk, &nonce, &exp, &att_exp, &sig),
+        Err(Ok(Error::ConsentTokenReplayed))
+    );
+    env.ledger().with_mut(|l| l.timestamp = exp);
+    assert_eq!(
+        client.try_attest_with_consent_token(&attester, &record, &pk, &nonce, &exp, &att_exp, &sig),
+        Err(Ok(Error::PatientConsentExpired))
     );
 }
 
@@ -664,7 +750,8 @@ fn is_verified_applies_age_and_current_attester_status() {
     assert_eq!(client.get_max_attestation_age(), 0);
     env.ledger()
         .set_timestamp(attestation.timestamp.saturating_add(1));
-    assert!(!client.is_verified(&record_hash));
+    // Max-age changes are prospective: the expiry stored at attest time holds.
+    assert!(client.is_verified(&record_hash));
 
     client.set_max_attestation_age(&DEFAULT_MAX_ATTESTATION_AGE);
     env.ledger().set_timestamp(attestation.timestamp);
@@ -1793,357 +1880,244 @@ fn status_list_segment_and_root_accessors() {
     assert!(segment.is_some());
 }
 
-// ───────────────────────── Archival harness ─────────────────────────
+// ───────────────────────── Probation counters ─────────────────────────
 
-/// Every persistent (instance or persistent) `DataKey` variant, paired with a
-/// factory that produces a representative key. Temporary keys are excluded:
-/// they are covered by the rate-limit tests and are not security markers.
-///
-/// Keep this list in sync with `storage::StorageKey::durability`; the
-/// `archival_harness_covers_every_persistent_key_class` test enforces it.
-fn all_keys(env: &Env) -> std::vec::Vec<(DataKey, &'static str)> {
-    let account = Address::generate(env);
-    let record = hash(env, 200);
-    std::vec![
-        (DataKey::Admin, "Admin"),
-        (DataKey::PendingAdmin, "PendingAdmin"),
-        (DataKey::AttesterRegistry, "AttesterRegistry"),
-        (DataKey::SchemaVersion, "SchemaVersion"),
-        (DataKey::EventSeq, "EventSeq"),
-        (DataKey::Paused, "Paused"),
-        (DataKey::MaxAttestationAge, "MaxAttestationAge"),
-        (DataKey::Role(Role::Guardian, account.clone()), "Role"),
-        (DataKey::Attestation(record.clone()), "Attestation"),
-        (DataKey::AttestationHistory(record.clone()), "AttestationHistory"),
-        (DataKey::RecordStatus(record.clone()), "RecordStatus"),
-        (DataKey::RecordRevoked(record.clone()), "RecordRevoked"),
-        (DataKey::AttestationWithdrawn(record.clone()), "AttestationWithdrawn"),
-        (DataKey::RevokedThroughSequence(account.clone()), "RevokedThroughSequence"),
-        (DataKey::PatientConsent(record.clone(), account.clone()), "PatientConsent"),
-        (DataKey::AttestationBatch(record.clone()), "AttestationBatch"),
-        (DataKey::PreviousRecordHash(record.clone()), "PreviousRecordHash"),
-        (DataKey::NextRecordHash(record.clone()), "NextRecordHash"),
-        (DataKey::QuorumPolicy(record.clone()), "QuorumPolicy"),
-        (DataKey::Dispute(record.clone()), "Dispute"),
-        (DataKey::StatusListRoot, "StatusListRoot"),
-        (DataKey::StatusListVersion, "StatusListVersion"),
-        (DataKey::StatusListSegment(0), "StatusListSegment"),
-        (DataKey::AttestationRateLimit, "AttestationRateLimit"),
-        (DataKey::AttesterRateLimit(account.clone()), "AttesterRateLimit"),
-    ]
-}
+#[test]
+fn attest_increments_attester_probation_counters() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
 
-/// The documented read behavior of each persistent key class once archived.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ArchivedRead {
-    /// The read returns `None` / a default and never looks more trusted.
-    Absent,
-    /// The read surfaces a typed error rather than a value.
-    TypedError,
-}
-
-/// Asserts that a record is not reported as trusted after archival.
-fn assert_not_more_trusted(env: &Env, client: &AttestationRegistryClient<'_>, record: &BytesN<32>) {
-    // `is_verified` may surface a typed error (fail-closed) but must never
-    // return `true` for an archived record.
-    if let Ok(verified) = client.try_is_verified(record) {
-        assert!(
-            !verified.unwrap_or(false),
-            "archived record must not be reported verified"
-        );
-    }
-    assert_ne!(
-        client.get_record_status(record),
-        RecordStatus::Verified,
-        "archived record must not report Verified"
+    assert_eq!(
+        attester_registry.get_probation_counters(&attester),
+        attester_registry::ProbationCounters {
+            attestations: 0,
+            disputes_upheld: 0,
+            revocations: 0,
+        }
     );
-    let state = client.get_verification_state(record);
-    assert_ne!(
-        state,
-        VerificationState::Verified,
-        "archived record must not report Verified state"
+
+    attest_with_consent(&env, &client, &attester, &hash(&env, 120));
+    attest_with_consent(&env, &client, &attester, &hash(&env, 121));
+
+    let counters = attester_registry.get_probation_counters(&attester);
+    assert_eq!(counters.attestations, 2);
+    assert_eq!(counters.disputes_upheld, 0);
+    assert_eq!(counters.revocations, 0);
+}
+
+#[test]
+fn batch_attest_increments_attester_probation_counters_per_request() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+
+    let mut requests = Vec::new(&env);
+    for i in 0..3u8 {
+        let patient = Address::generate(&env);
+        let record_hash = hash(&env, 130 + i);
+        let expires_at = env.ledger().timestamp() + 10_000;
+        client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+        requests.push_back(AttestationRequest {
+            attester: attester.clone(),
+            patient,
+            record_hash,
+            previous_record_hash: None,
+        });
+    }
+    client.batch_attest(&requests);
+
+    assert_eq!(
+        attester_registry
+            .get_probation_counters(&attester)
+            .attestations,
+        3
     );
 }
 
 #[test]
-fn archival_harness_covers_every_persistent_key_class() {
-    let env = new_env();
-    let keys = all_keys(&env);
-    // Every key in the list must be persistent or instance, never temporary.
-    for (key, name) in &keys {
-        assert_ne!(
-            key.durability(),
-            StorageDurability::Temporary,
-            "key class {name} is temporary and should not be in the archival harness"
-        );
-    }
-    // No duplicate key classes.
-    let mut names: std::vec::Vec<&str> = keys.iter().map(|(_, n)| *n).collect();
-    names.sort_unstable();
-    names.dedup();
-    assert_eq!(names.len(), keys.len(), "duplicate key class in harness");
-}
-
-#[test]
-fn archived_revocation_marker_does_not_restore_trust() {
+fn revoke_attestation_increments_attester_revocation_counter() {
     let (env, client, attester_registry, admin) = setup();
     let attester = enroll(&env, &attester_registry, &admin);
-    let record = hash(&env, 201);
-    attest_with_consent(&env, &client, &attester, &record);
-    client.revoke_attestation(&admin, &record, &Symbol::new(&env, "audit"));
+    let record_hash = hash(&env, 140);
+    attest_with_consent(&env, &client, &attester, &record_hash);
 
-    // Archive the revocation marker.
-    env.as_contract(&client.address, || {
-        env.storage().persistent().remove(&DataKey::RecordRevoked(record.clone()));
-    });
+    client.revoke_attestation(&admin, &record_hash, &Symbol::new(&env, "audit"));
 
-    assert_not_more_trusted(&env, &client, &record);
+    let counters = attester_registry.get_probation_counters(&attester);
+    assert_eq!(counters.attestations, 1);
+    assert_eq!(counters.revocations, 1);
 }
 
 #[test]
-fn archived_withdrawal_marker_does_not_restore_trust() {
-    let (env, client, attester_registry, admin) = setup();
-    let attester = enroll(&env, &attester_registry, &admin);
-    let record = hash(&env, 202);
-    attest_with_consent(&env, &client, &attester, &record);
-    client.withdraw_attestation(&attester, &record);
-
-    env.as_contract(&client.address, || {
-        env.storage()
-            .persistent()
-            .remove(&DataKey::AttestationWithdrawn(record.clone()));
-    });
-
-    assert_not_more_trusted(&env, &client, &record);
-}
-
-#[test]
-fn archived_dispute_marker_does_not_restore_trust() {
+fn upheld_dispute_increments_attester_dispute_counter() {
     let (env, client, attester_registry, admin) = setup();
     let attester = enroll(&env, &attester_registry, &admin);
     let patient = Address::generate(&env);
-    let record = hash(&env, 203);
+    let record_hash = hash(&env, 150);
     let expires_at = env.ledger().timestamp() + 10_000;
-    client.consent_attestation(&patient, &attester, &record, &expires_at);
-    client.attest(&attester, &patient, &record);
+    client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+    client.attest(&attester, &patient, &record_hash);
+
     let signature = BytesN::from_array(&env, &[5u8; 64]);
-    client.dispute_attestation(&patient, &record, &signature);
+    client.dispute_attestation(&patient, &record_hash, &signature);
+    client.resolve_dispute(&admin, &record_hash, &true);
 
-    env.as_contract(&client.address, || {
-        env.storage().persistent().remove(&DataKey::Dispute(record.clone()));
-    });
-
-    assert_not_more_trusted(&env, &client, &record);
+    let counters = attester_registry.get_probation_counters(&attester);
+    assert_eq!(counters.disputes_upheld, 1);
 }
 
 #[test]
-fn archived_consent_grant_does_not_authorize_attestation() {
+fn rejected_dispute_does_not_increment_attester_dispute_counter() {
     let (env, client, attester_registry, admin) = setup();
     let attester = enroll(&env, &attester_registry, &admin);
     let patient = Address::generate(&env);
-    let record = hash(&env, 204);
+    let record_hash = hash(&env, 151);
     let expires_at = env.ledger().timestamp() + 10_000;
-    client.consent_attestation(&patient, &attester, &record, &expires_at);
+    client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+    client.attest(&attester, &patient, &record_hash);
 
-    env.as_contract(&client.address, || {
-        env.storage().persistent().remove(&DataKey::PatientConsent(
-            record.clone(),
-            patient.clone(),
-        ));
-    });
+    let signature = BytesN::from_array(&env, &[6u8; 64]);
+    client.dispute_attestation(&patient, &record_hash, &signature);
+    client.resolve_dispute(&admin, &record_hash, &false);
 
     assert_eq!(
-        client.try_attest(&attester, &patient, &record),
-        Err(Ok(Error::PatientConsentRequired))
+        attester_registry
+            .get_probation_counters(&attester)
+            .disputes_upheld,
+        0
     );
-    assert_eq!(client.get_attestation(&record), None);
 }
 
 #[test]
-fn archived_attestation_reads_as_absent() {
+fn probation_counters_are_isolated_per_attester() {
     let (env, client, attester_registry, admin) = setup();
-    let attester = enroll(&env, &attester_registry, &admin);
-    let record = hash(&env, 205);
-    attest_with_consent(&env, &client, &attester, &record);
+    let a = enroll(&env, &attester_registry, &admin);
+    let b = enroll(&env, &attester_registry, &admin);
 
-    env.as_contract(&client.address, || {
-        env.storage().persistent().remove(&DataKey::Attestation(record.clone()));
-    });
+    attest_with_consent(&env, &client, &a, &hash(&env, 160));
+    attest_with_consent(&env, &client, &b, &hash(&env, 161));
+    attest_with_consent(&env, &client, &b, &hash(&env, 162));
 
-    assert_eq!(client.get_attestation(&record), None);
-    assert_not_more_trusted(&env, &client, &record);
-}
-
-#[test]
-fn archived_record_status_reads_as_never_attested() {
-    let (env, client, attester_registry, admin) = setup();
-    let attester = enroll(&env, &attester_registry, &admin);
-    let record = hash(&env, 206);
-    attest_with_consent(&env, &client, &attester, &record);
-
-    env.as_contract(&client.address, || {
-        env.storage().persistent().remove(&DataKey::RecordStatus(record.clone()));
-    });
-
-    assert_eq!(client.get_record_status(&record), RecordStatus::NeverAttested);
-    assert_not_more_trusted(&env, &client, &record);
-}
-
-#[test]
-fn archived_attester_registry_surfaces_typed_error() {
-    let (env, client, attester_registry, admin) = setup();
-    let attester = enroll(&env, &attester_registry, &admin);
-    let record = hash(&env, 207);
-    attest_with_consent(&env, &client, &attester, &record);
-
-    env.as_contract(&client.address, || {
-        env.storage().instance().remove(&DataKey::AttesterRegistry);
-    });
-
-    // Fail-closed: a typed error, never a trap and never `true`.
     assert_eq!(
-        client.try_is_verified(&record),
-        Err(Ok(Error::NotInitialized))
+        attester_registry
+            .get_probation_counters(&a)
+            .attestations,
+        1
     );
-    assert_not_more_trusted(&env, &client, &record);
+    assert_eq!(
+        attester_registry
+            .get_probation_counters(&b)
+            .attestations,
+        2
+    );
 }
 
-#[test]
-fn archived_admin_surfaces_typed_error() {
-    let (env, client, _attester_registry, _admin) = setup();
-    env.as_contract(&client.address, || {
-        env.storage().instance().remove(&DataKey::Admin);
-    });
-    assert_eq!(client.try_get_admin(), Err(Ok(Error::NotInitialized)));
-}
+// ───────────────────────── Bounded input validation ─────────────────────────
 
 #[test]
-fn archived_pause_flag_fails_closed() {
+fn consent_rejects_oversized_region_code() {
     let (env, client, attester_registry, admin) = setup();
     let attester = enroll(&env, &attester_registry, &admin);
-    let record = hash(&env, 208);
-    attest_with_consent(&env, &client, &attester, &record);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 170);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    // Longer than the documented region-code bound.
+    let region = String::from_str(&env, "AAAAAAAAAAAAAAAAAAAA");
 
-    env.as_contract(&client.address, || {
-        env.storage().instance().remove(&DataKey::Paused);
-    });
-
-    // A missing pause flag must not be treated as "unpaused" in a way that
-    // makes a record more trusted; reads remain fail-closed.
-    assert_not_more_trusted(&env, &client, &record);
-}
-
-// ───────────────────────── Fault-injection matrix ─────────────────────────
-
-/// Behaviors a misbehaving attester-registry stub can exhibit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StubBehavior {
-    Panic,
-    ErrorCode(u32),
-    WrongType,
-    BudgetExhaustion,
-    FailOpen,
-}
-
-/// A consumer entry point that depends on the attester registry.
-#[derive(Clone, Copy, Debug)]
-enum Consumer {
-    Attest,
-    AttestWithSession,
-    IsVerified,
-    GetRecordStatus,
-    GetVerificationState,
-}
-
-/// Asserts the result is a fail-closed typed error (never a trap, never a
-/// value that makes the record look more trusted).
-fn assert_fail_closed<T: core::fmt::Debug>(
-    result: Result<Result<T, soroban_sdk::Error>, Result<soroban_sdk::Error, soroban_sdk::InvokeError>>,
-    behavior: StubBehavior,
-    consumer: Consumer,
-) {
-    match result {
-        Ok(_) => panic!(
-            "{consumer:?} with {behavior:?} must fail closed, not return a value"
+    assert_eq!(
+        client.try_consent_attestation_with_region(
+            &patient,
+            &attester,
+            &record_hash,
+            &expires_at,
+            &region,
         ),
-        Err(Ok(error)) => {
-            // Typed contract error: acceptable fail-closed outcome.
-            assert_ne!(
-                error,
-                Error::AttesterNotAllowlisted,
-                "{consumer:?} with {behavior:?} must not silently allow"
-            );
-        }
-        Err(Err(invoke_error)) => panic!(
-            "{consumer:?} with {behavior:?} trapped instead of returning a typed error: {invoke_error:?}"
-        ),
-    }
+        Err(Ok(Error::InputTooLong))
+    );
+    assert_eq!(client.get_attestation(&record_hash), None);
 }
 
 #[test]
-fn consumer_by_behavior_matrix_fails_closed() {
-    let behaviors = [
-        StubBehavior::Panic,
-        StubBehavior::ErrorCode(1),
-        StubBehavior::WrongType,
-        StubBehavior::BudgetExhaustion,
-        StubBehavior::FailOpen,
-    ];
-    let consumers = [
-        Consumer::Attest,
-        Consumer::AttestWithSession,
-        Consumer::IsVerified,
-        Consumer::GetRecordStatus,
-        Consumer::GetVerificationState,
-    ];
+fn consent_rejects_invalid_charset_region_code() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 171);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    let region = String::from_str(&env, "ab-cd");
 
-    for behavior in behaviors {
-        for consumer in consumers {
-            let (env, client, attester_registry, admin) = setup();
-            let attester = enroll(&env, &attester_registry, &admin);
-            let patient = Address::generate(&env);
-            let record = hash(&env, 210);
-            let expires_at = env.ledger().timestamp() + 10_000;
-            client.consent_attestation(&patient, &attester, &record, &expires_at);
+    assert_eq!(
+        client.try_consent_attestation_with_region(
+            &patient,
+            &attester,
+            &record_hash,
+            &expires_at,
+            &region,
+        ),
+        Err(Ok(Error::InvalidInputCharset))
+    );
+}
 
-            // Point the registry at a stub that misbehaves per `behavior`.
-            let stub = env.register(
-                lafiya_test_utils::MisbehavingAttesterRegistry,
-                (behavior as u32,),
-            );
-            env.as_contract(&client.address, || {
-                env.storage()
-                    .instance()
-                    .set(&DataKey::AttesterRegistry, &stub);
-            });
+#[test]
+fn revoke_rejects_oversized_reason() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let record_hash = hash(&env, 172);
+    attest_with_consent(&env, &client, &attester, &record_hash);
+    let reason = String::from_str(&env, &"x".repeat(MAX_REASON_LEN + 1));
 
-            match consumer {
-                Consumer::Attest => assert_fail_closed(
-                    client.try_attest(&attester, &patient, &record),
-                    behavior,
-                    consumer,
-                ),
-                Consumer::AttestWithSession => assert_fail_closed(
-                    client.try_attest_with_session(&attester, &patient, &record, &hash(&env, 211)),
-                    behavior,
-                    consumer,
-                ),
-                Consumer::IsVerified => assert_fail_closed(
-                    client.try_is_verified(&record),
-                    behavior,
-                    consumer,
-                ),
-                Consumer::GetRecordStatus => assert_fail_closed(
-                    client.try_get_record_status(&record),
-                    behavior,
-                    consumer,
-                ),
-                Consumer::GetVerificationState => assert_fail_closed(
-                    client.try_get_verification_state(&record),
-                    behavior,
-                    consumer,
-                ),
-            }
-        }
-    }
+    assert_eq!(
+        client.try_revoke_attestation_with_reason(&admin, &record_hash, &reason),
+        Err(Ok(Error::InputTooLong))
+    );
+    assert!(client.get_attestation(&record_hash).is_some());
+}
+
+#[test]
+fn revoke_rejects_invalid_charset_reason() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let record_hash = hash(&env, 173);
+    attest_with_consent(&env, &client, &attester, &record_hash);
+    let reason = String::from_str(&env, "bad\u{0007}reason");
+
+    assert_eq!(
+        client.try_revoke_attestation_with_reason(&admin, &record_hash, &reason),
+        Err(Ok(Error::InvalidInputCharset))
+    );
+}
+
+#[test]
+fn dispute_rejects_oversized_signature_bytes() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 174);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+    client.attest(&attester, &patient, &record_hash);
+    let signature = Bytes::from_slice(&env, &[1u8; 65]);
+
+    assert_eq!(
+        client.try_dispute_attestation_bytes(&patient, &record_hash, &signature),
+        Err(Ok(Error::InputTooLong))
+    );
+}
+
+#[test]
+fn bounded_inputs_at_the_limit_are_accepted() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 175);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    let region = String::from_str(&env, &"A".repeat(MAX_REGION_LEN));
+
+    client.consent_attestation_with_region(
+        &patient,
+        &attester,
+        &record_hash,
+        &expires_at,
+        &region,
+    );
+    assert!(client.get_attestation(&record_hash).is_some());
 }

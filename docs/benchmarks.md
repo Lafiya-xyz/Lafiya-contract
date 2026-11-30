@@ -94,50 +94,49 @@ cargo build -p lafiya-bench
 scripts/bench_measure.sh | jq .metrics
 ```
 
-## Populated-state benchmarks
+## Worst-case cross-contract scenarios
 
-Benchmarks against empty or tiny state underestimate production costs: read
-and write fees depend on entry sizes, and some operations depend on collection
-sizes (history, co-attesters, affiliation periods, rate windows). The harness
-therefore also runs a set of populated-state scenarios. They seed state to
-realistic target scales through direct storage writes in `testutils` (synthetic
-data only, never real health data or QR payloads), then measure the hot paths.
+The per-entry-point budgets in `budgets/baseline.json` are measured on
+minimal state. They do not cover the fully featured attestation paths, where
+`attest_with_scope` and `co_attest` call into attester-registry (allowlist,
+session, probation), facility-registry (affiliation), and then do consent,
+rate-limit, and quorum bookkeeping. The harness therefore also runs a set of
+worst-case scenarios, all on synthetic data:
 
-| Scale | Target |
+| Scenario | State it sets up |
 |---|---|
-| Attesters | 10k |
-| Attestations | 1M (simulated through direct storage writes) |
-| Facilities | 500 |
-| Histories | full (no truncation) |
+| `attest_with_scope_worst_case` | Maximum co-attesters, maximum attestation history, a populated rate window, facility scope, a session key, and probation active. |
+| `co_attest_worst_case` | Same populated state, driven through `co_attest` with the maximum co-attester set. |
+| `attest_with_scope_loaded` / `co_attest_loaded` | The same paths with realistic (not maximum) history, as a mid-point reference. |
 
-These scenarios run in the `bench-history` workflow alongside the base
-scenarios, so their series are recorded per commit like any other metric. Their
-keys carry a `populated/` prefix, for example
-`attester-registry/populated/add_attester_10k/cpu_instructions`.
+Each scenario measures every hot entry point: CPU instructions, memory,
+ledger read/write entries and bytes, event size, and wasm size. The keys
+follow the usual `contract/scenario/metric` shape, so they flow through the
+history, trend page, and bisect tooling unchanged.
 
-## Growth assertions
+### Headroom target
 
-For operations that touch collections, the harness measures the cost at
-several state sizes and asserts the growth class the design claims. A scenario
-declares its expected class:
+Network limits are the ceiling, not the goal. Every worst-case scenario must
+stay **at least 30% below** the network limits for CPU instructions, memory,
+and ledger footprint. The regression gate in `budgets/baseline.json` enforces
+this: a worst-case metric that comes within 30% of its limit fails CI, even
+if it did not grow relative to the previous commit. The 30% figure leaves
+room for the variance between plain `cargo build --release` and the
+reproducible release build, and for future feature work on the same paths.
 
-- **O(1):** cost must stay flat as the collection grows (for example, a
-  lookup by key).
-- **O(log n):** cost may grow logarithmically (for example, a bounded search
-  over a sorted structure).
+### Results
 
-The assertion fits the measured points and fails the run when the observed
-growth exceeds the declared class beyond a tolerance. This catches accidental
-superlinear behavior (for example, a scan that turns a lookup into O(n)) that
-a single-size benchmark would miss. The collection-touching operations covered
-are history reads, co-attester resolution, affiliation-period lookups and
-rate-window updates.
+Worst-case results are published on the trend page alongside the minimal
+scenarios, and the latest run is attached to the `bench-trend` artifact of
+each workflow run. Absolute numbers are build-dependent (see above); compare
+them within a series, not across builds.
 
-## Feeding the capacity model
+### Follow-ups
 
-The measured values feed `budgets/capacity-model.json`, which
-`docs/capacity-forecast.md` renders. The populated-state numbers replace the
-synthetic minimal inputs, so the forecast reflects production-scale entry
-sizes and collection sizes. When a populated-state scenario changes its
-measured cost, the capacity model is regenerated from the latest history so
-the forecast tracks the measured values rather than hand-entered estimates.
+Any worst-case path that exceeds the 30% headroom target gets a follow-up
+issue with the profiled hot spots. Follow-ups are linked from this section
+as they are filed:
+
+- _None open at the time of writing._ When a path crosses the target, add a
+  bullet here with the issue link, the scenario key, and the hot spot that
+  the profile points at.
