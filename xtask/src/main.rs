@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 
 mod docs;
 mod sandbox;
+mod workspace_lint;
 
 #[derive(Parser, Debug)]
 #[command(name = "cargo xtask", about = "Lafiya developer tasks")]
@@ -64,6 +65,7 @@ fn main() -> anyhow::Result<()> {
         Task::Build => build(),
         Task::Lint => lint(),
         Task::Test => test(),
+        Task::WorkspaceLint => workspace_lint::run(),
         Task::Check => {
             build()?;
             lint()?;
