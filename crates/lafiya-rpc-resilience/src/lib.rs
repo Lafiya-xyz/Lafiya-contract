@@ -55,10 +55,11 @@ pub mod metrics;
 /// (issue #540).
 pub mod hedge;
 
-/// Archived-entry restoration: detecting `restorePreamble` in simulation
-/// results and building/submitting the restore (or auto-restore) transaction
-/// before the real one (issue #710).
-pub mod restore;
+/// Channel-account pool for concurrent submissions without sequence-number
+/// contention (issue #748).
+pub mod channel;
+
+pub use channel::{Channel, ChannelLease, ChannelPool, PoolError, PooledOutcome, Quarantine};
 
 pub use breaker::{BreakerConfig, BreakerState, CircuitBreaker};
 pub use health::{HealthConfig, HealthScore, HealthTracker, ProviderHealth};
@@ -219,6 +220,15 @@ pub trait RpcProvider {
     /// error, which leaves the outcome uncertain rather than guessing.
     fn latest_ledger(&mut self) -> Result<u32, RpcError> {
         Err(RpcError::Other("latest_ledger not supported".to_string()))
+    }
+
+    /// Server-side simulation of a sponsored envelope (Soroban RPC
+    /// `simulateTransaction`). The relayer re-simulates every envelope it is
+    /// asked to sponsor and checks the declared resource limits and fee
+    /// against the result (issue #747). Providers that cannot simulate return
+    /// an error, which fails closed.
+    fn simulate(&mut self, _tx: &SponsoredTx) -> Result<Simulation, RpcError> {
+        Err(RpcError::Other("simulate not supported".to_string()))
     }
 
     /// The current sequence number of `account` (from its ledger entry).

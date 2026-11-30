@@ -43,9 +43,14 @@ pub struct Config {
     /// Guarded auto-response proposals (#533).
     #[serde(default)]
     pub auto_response: AutoResponse,
-    /// Alert on pending `multisig-account` self-upgrades (#709).
+    /// Alert when a regional registrar consumes a large share of its quota
+    /// (#676).
     #[serde(default)]
-    pub pending_account_upgrade: PendingAccountUpgrade,
+    pub registrar_quota: RegistrarQuota,
+    /// Alert when a scheduled removal's time has passed but the attester is
+    /// still active (#680).
+    #[serde(default)]
+    pub scheduled_removal: ScheduledRemoval,
 }
 
 fn default_poll() -> u64 {
@@ -59,6 +64,13 @@ pub struct EventRule {
     pub kind: String,
     pub events: Vec<String>,
     pub severity: Severity,
+    /// Optional runbook link surfaced with the alert (#743).
+    #[serde(default)]
+    pub runbook: Option<String>,
+    /// Optional dedup key template; `{contract}` and `{event}` are expanded
+    /// (#743). Defaults to the rule kind.
+    #[serde(default)]
+    pub dedup_key: Option<String>,
 }
 
 /// Alert when more than `max_count` `event`s land within `window_ledgers`.
@@ -183,6 +195,34 @@ pub struct PoolRules {
     /// Alert when the pool is paused.
     #[serde(default = "default_pool_paused_severity")]
     pub pool_paused_severity: Severity,
+    /// Poll the incentive pool's on-chain `check_invariants()` view and alert
+    /// when it reports a violation (#700).
+    #[serde(default)]
+    pub invariants: PoolInvariantRule,
+}
+
+/// Settings for the incentive-pool `check_invariants()` self-diagnostic (#700).
+#[derive(Debug, Clone, Deserialize)]
+pub struct PoolInvariantRule {
+    /// Master switch for polling `check_invariants()`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Severity used when the report lists one or more violations.
+    #[serde(default = "default_pool_invariant_severity")]
+    pub severity: Severity,
+}
+
+impl Default for PoolInvariantRule {
+    fn default() -> Self {
+        PoolInvariantRule {
+            enabled: true,
+            severity: default_pool_invariant_severity(),
+        }
+    }
+}
+
+fn default_pool_invariant_severity() -> Severity {
+    Severity::Critical
 }
 
 fn default_large_withdrawal_severity() -> Severity {
@@ -372,45 +412,55 @@ fn default_rate_window() -> u64 {
     3600
 }
 
-/// Watchdog guidance for the guarded `multisig-account` self-upgrade path
-/// (#709). A pending upgrade is announced on-chain and only executable after a
-/// mandatory delay, during which guardians can cancel it. The watchdog alerts
-/// as soon as the announcement is observed so the delay window is never silent.
+/// Watchdog guidance for delegated regional registrar quotas (#676). The
+/// contract tracks both `active_count` and windowed `lifetime_enrollments`;
+/// the watchdog warns as a registrar approaches either cap.
 #[derive(Debug, Clone, Deserialize)]
-pub struct PendingAccountUpgrade {
-    /// Alert on every newly observed pending upgrade announcement.
-    #[serde(default = "default_true")]
-    pub alert_on_pending: bool,
-    /// Expected mandatory delay (in ledgers) between announcement and
-    /// execution. A pending upgrade whose delay is shorter than this is
-    /// reported at `severity` as a policy violation.
-    #[serde(default = "default_upgrade_delay_ledgers")]
-    pub min_delay_ledgers: u32,
-    /// Alert when a pending upgrade is still unexecuted and uncancelled this
-    /// many ledgers before its executable ledger (final-call reminder).
-    #[serde(default = "default_upgrade_final_call_ledgers")]
-    pub final_call_ledgers: u32,
-    #[serde(default = "default_critical")]
+pub struct RegistrarQuota {
+    /// Emit an alert once a registrar has consumed at least this percentage of
+    /// its quota (active or windowed lifetime). Defaults to 80%.
+    #[serde(default = "default_quota_threshold")]
+    pub warn_at_percent: u8,
+    #[serde(default = "default_high")]
     pub severity: Severity,
 }
 
-impl Default for PendingAccountUpgrade {
+impl Default for RegistrarQuota {
     fn default() -> Self {
-        PendingAccountUpgrade {
-            alert_on_pending: true,
-            min_delay_ledgers: default_upgrade_delay_ledgers(),
-            final_call_ledgers: default_upgrade_final_call_ledgers(),
-            severity: Severity::Critical,
+        RegistrarQuota {
+            warn_at_percent: default_quota_threshold(),
+            severity: Severity::High,
         }
     }
 }
 
-fn default_upgrade_delay_ledgers() -> u32 {
-    17_280
+fn default_quota_threshold() -> u8 {
+    80
 }
 
-fn default_upgrade_final_call_ledgers() -> u32 {
-    720
+/// Watchdog guidance for scheduled removals (#680). A schedule that has passed
+/// its `at` time while the attester is still active is a safety issue.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScheduledRemoval {
+    /// Emit an alert when a scheduled removal is overdue.
+    #[serde(default = "default_true")]
+    pub alert_on_overdue: bool,
+    /// Grace period (in ledgers) after `at` before the removal is considered
+    /// overdue. Defaults to 0 (alert as soon as `at` has passed).
+    #[serde(default)]
+    pub grace_ledgers: u32,
+    #[serde(default = "default_critical")]
+    pub severity: Severity,
+}
+
+impl Default for ScheduledRemoval {
+    fn default() -> Self {
+        ScheduledRemoval {
+            alert_on_overdue: true,
+            grace_ledgers: 0,
+            severity: Severity::Critical,
+        }
+    }
 }
 
 fn default_critical() -> Severity {
@@ -425,6 +475,9 @@ pub enum SinkConfig {
         url: String,
         #[serde(default = "default_format")]
         format: String,
+        /// HMAC-SHA256 key; when set, payloads carry `X-Lafiya-Signature` (#745).
+        #[serde(default)]
+        signing_key: Option<String>,
         #[serde(default)]
         min_severity: Option<Severity>,
     },

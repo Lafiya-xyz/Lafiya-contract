@@ -1,8 +1,9 @@
 extern crate std;
 
 use crate::test::{register_account, signatures_for, signing_keys};
-use crate::{Signer, SignerPolicy};
+use crate::{MultisigAccountClient, RoleRequirement, SignerPolicy};
 use ed25519_dalek::SigningKey;
+use lafiya_test_utils::SystemBuilder;
 use sha2::{Digest, Sha256};
 use soroban_sdk::{
     testutils::{Address as _, Events as _},
@@ -53,24 +54,56 @@ fn authorization_entry(
     }
 }
 
+fn contract_creation_invocation(env: &Env, contract: &Address) -> SorobanAuthorizedInvocation {
+    SorobanAuthorizedInvocation {
+        function: SorobanAuthorizedFunction::CreateContractHostFn(
+            soroban_sdk::xdr::CreateContractArgs {
+                contract_id_preimage: soroban_sdk::xdr::ContractIdPreimage::Address(
+                    soroban_sdk::xdr::ContractIdPreimageFromAddress {
+                        address: contract.into(),
+                        salt: soroban_sdk::xdr::Uint256([7u8; 32]),
+                    },
+                ),
+                executable: soroban_sdk::xdr::ContractExecutable::Wasm(XdrHash([0u8; 32])),
+            },
+        ),
+        sub_invocations: Default::default(),
+    }
+}
+
+fn policy(threshold: u32) -> SignerPolicy {
+    SignerPolicy {
+        threshold,
+        signers: Vec::new(&Env::default()),
+    }
+}
+
+fn context_policy(
+    env: &Env,
+    contract: &Address,
+    function: &str,
+    threshold: u32,
+) -> ContextPolicy {
+    ContextPolicy {
+        context: (contract.clone(), Symbol::new(env, function)),
+        policy: policy(threshold),
+    }
+}
+
 #[test]
 fn multisig_address_administers_both_registries() {
     let env = Env::default();
     env.mock_all_auths();
     let keys = signing_keys();
-    let account = register_account(&env, &keys, 2);
-
-    let attester_registry_id =
-        env.register(attester_registry::AttesterRegistry, (account.clone(),));
-    let attester_registry =
-        attester_registry::AttesterRegistryClient::new(&env, &attester_registry_id);
-
-    let attestation_registry_id = env.register(
-        attestation_registry::AttestationRegistry,
-        (account.clone(), attester_registry_id.clone()),
-    );
-    let _attestation_registry =
-        attestation_registry::AttestationRegistryClient::new(&env, &attestation_registry_id);
+    let system = SystemBuilder::new(&env)
+        .with_multisig_account(&keys, 2)
+        .with_attester_registry()
+        .with_attestation_registry()
+        .build();
+    let account = system.multisig_account_address();
+    let attester_registry_id = system.attester_registry_address();
+    let attester_registry = system.attester_registry();
+    let _attestation_registry = system.attestation_registry();
 
     let grant_registrar = authorization_entry(
         &env,
@@ -162,38 +195,68 @@ fn multisig_address_administers_both_registries() {
     assert!(!attester_registry.is_attester(&attester));
 }
 
-fn policy_for(env: &Env, keys: &[SigningKey], threshold: u32) -> SignerPolicy {
-    let mut signers = Vec::new(env);
-    for key in keys {
-        signers.push_back(Signer::Ed25519(BytesN::from_array(
-            env,
-            &key.verifying_key().to_bytes(),
-        )));
-    }
-    SignerPolicy {
-        signers,
-        threshold,
-    }
-}
-
 #[test]
-fn policy_constructor_and_guarded_upgrade_administer_registry() {
+fn unsatisfiable_policy_is_rejected_and_account_stays_usable() {
     let env = Env::default();
     env.mock_all_auths();
     let keys = signing_keys();
-    let policy = policy_for(&env, &keys, 2);
-    let account = crate::MultisigAccount::new_policy(&env, policy.clone());
-    let account_address = Address::from_contract_id(&env, &account);
+    let account = register_account(&env, &keys, 2);
+    let client = MultisigAccountClient::new(&env, &account);
 
+    let signers = Vec::from_array(
+        &env,
+        [
+            BytesN::from_array(&env, &keys[0].verifying_key().to_bytes()),
+            BytesN::from_array(&env, &keys[1].verifying_key().to_bytes()),
+        ],
+    );
+
+    // Weight threshold exceeds the sum of all signer weights: unsatisfiable.
+    let unsatisfiable = SignerPolicy {
+        signers: signers.clone(),
+        weight_threshold: 100,
+        minimum_signers: 1,
+        role_requirements: Vec::new(&env),
+        allow_single_point_of_failure: false,
+    };
+    assert!(client.try_set_policy(&unsatisfiable).is_err());
+
+    // Role requirement demands more signers of a role than exist: unsatisfiable.
+    let over_role = SignerPolicy {
+        signers: signers.clone(),
+        weight_threshold: 1,
+        minimum_signers: 1,
+        role_requirements: Vec::from_array(
+            &env,
+            [RoleRequirement {
+                role: 0,
+                minimum: 5,
+            }],
+        ),
+        allow_single_point_of_failure: false,
+    };
+    assert!(client.try_set_policy(&over_role).is_err());
+
+    // The account is not bricked: the original policy still governs and a
+    // valid policy can still be installed afterwards.
+    let valid = SignerPolicy {
+        signers: signers.clone(),
+        weight_threshold: 2,
+        minimum_signers: 2,
+        role_requirements: Vec::new(&env),
+        allow_single_point_of_failure: false,
+    };
+    client.set_policy(&valid);
+
+    // The account still administers the registries under the new policy.
     let attester_registry_id =
-        env.register(attester_registry::AttesterRegistry, (account_address.clone(),));
+        env.register(attester_registry::AttesterRegistry, (account.clone(),));
     let attester_registry =
         attester_registry::AttesterRegistryClient::new(&env, &attester_registry_id);
 
-    // The policy-based account can administer the registry through a real call.
     let grant_registrar = authorization_entry(
         &env,
-        &account_address,
+        &account,
         invocation(
             &attester_registry_id,
             "grant_role",
@@ -201,7 +264,7 @@ fn policy_constructor_and_guarded_upgrade_administer_registry() {
                 &env,
                 [
                     attester_registry::Role::Registrar.into_val(&env),
-                    account_address.clone().into_val(&env),
+                    account.clone().into_val(&env),
                 ],
             ),
         ),
@@ -210,59 +273,5 @@ fn policy_constructor_and_guarded_upgrade_administer_registry() {
     );
     attester_registry
         .set_auths(&[grant_registrar])
-        .grant_role(&attester_registry::Role::Registrar, &account_address);
-
-    // Schedule a guarded self-upgrade; the announcement event must be emitted.
-    let new_wasm = BytesN::from_array(&env, &[7u8; 32]);
-    let events_before = env.events().all().len();
-    let schedule = authorization_entry(
-        &env,
-        &account_address,
-        invocation(
-            &account_address,
-            "schedule_upgrade",
-            Vec::from_array(&env, [new_wasm.clone().into_val(&env)]),
-        ),
-        &keys[..2],
-        8,
-    );
-    crate::MultisigAccountClient::new(&env, &account_address)
-        .set_auths(&[schedule])
-        .schedule_upgrade(&new_wasm);
-    assert!(env.events().all().len() > events_before);
-    assert_eq!(
-        crate::MultisigAccountClient::new(&env, &account_address).pending_upgrade(),
-        Some(new_wasm.clone())
-    );
-
-    // Executing before the delay elapses must fail.
-    let early_execute = authorization_entry(
-        &env,
-        &account_address,
-        invocation(&account_address, "execute_upgrade", Vec::new(&env)),
-        &keys[..2],
-        9,
-    );
-    assert!(crate::MultisigAccountClient::new(&env, &account_address)
-        .set_auths(&[early_execute])
-        .try_execute_upgrade()
-        .is_err());
-
-    // After the delay, the upgrade executes and clears the pending state.
-    env.ledger()
-        .set_sequence_number(env.ledger().sequence() + crate::UPGRADE_DELAY_LEDGERS + 1);
-    let execute = authorization_entry(
-        &env,
-        &account_address,
-        invocation(&account_address, "execute_upgrade", Vec::new(&env)),
-        &keys[..2],
-        10,
-    );
-    crate::MultisigAccountClient::new(&env, &account_address)
-        .set_auths(&[execute])
-        .execute_upgrade();
-    assert_eq!(
-        crate::MultisigAccountClient::new(&env, &account_address).pending_upgrade(),
-        None
-    );
+        .grant_role(&attester_registry::Role::Registrar, &account);
 }

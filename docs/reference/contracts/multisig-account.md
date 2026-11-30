@@ -14,13 +14,20 @@ fn __check_auth(signature_payload: BytesN<32>, signatures: Vec<Signature>, auth_
 
 Verify the authorization of a transaction by checking N-of-M ed25519 signatures.
 
-Verifies that the supplied signatures meet the configured threshold and each belongs to
+Verifies that the supplied signatures meet the required policy and each belongs to
 an authorized signer, with signatures ordered in ascending public-key order.
+
+The required policy is the **strictest** policy across all supplied auth contexts.
+Each context is resolved against the configured context policies keyed by
+`(contract_address, fn_name)`; contexts with no matching override, and
+`CreateContractHostFn` / `CreateContractWithCtorHostFn` contexts, fall back to the
+strictest configured policy. See [ADR-0007](../../../docs/adr/0007-unscoped-multisig-authorization.md)
+for the residual risk.
 
 # Arguments
 * `signature_payload` \xe2\x80\x94 A 32-byte hash of the transaction to authorize.
 * `signatures` \xe2\x80\x94 A vector of ed25519 signatures, each with a public key and signature bytes, ordered by ascending public key.
-* `_auth_contexts` \xe2\x80\x94 Intentionally unused; see [ADR-0007](../../../docs/adr/0007-unscoped-multisig-authorization.md) for why this account does not scope authorization to specific contracts or functions during pre-alpha.
+* `auth_contexts` \xe2\x80\x94 The authorization contexts for the invocation; used to select the required signer policy.
 
 ### `__constructor`
 
@@ -56,46 +63,53 @@ compatibility and will be removed under the stability policy.
 ### `set_policy`
 
 ```rust
-fn set_policy(policy: SignerPolicy) -> Result<(), Error>
+fn set_policy(policy: SignerPolicy, allow_single_point_of_failure: bool)
 ```
 
-Replace the account's signer policy, including weighted signers, roles, and threshold.
+Install a combined signer policy, validating that it is satisfiable before accepting it.
+
+The policy combines a signer set, a `weight_threshold`, a `minimum_signers` count, and
+per-role `role_requirements`. Before the policy is stored, the contract performs a bounded
+exact search over signer subsets (feasible because `signers.len()` is at most
+`MAX_SIGNERS`) and rejects any policy whose combined constraints cannot be met, so an
+unsatisfiable policy can never permanently brick the account (and with it the admin of
+both registries).
+
+The check also rejects policies that hinge on a single signer: if the absence of any one
+signer makes the policy unsatisfiable, the policy is rejected unless
+`allow_single_point_of_failure` is `true`. That flag is the explicit override for
+deployments that intentionally accept this risk.
 
 # Arguments
-* `policy` \xe2\x80\x94 The new signer policy to install.
+* `policy` \xe2\x80\x94 The `SignerPolicy` to install; must be satisfiable and free of single points of failure (unless overridden).
+* `allow_single_point_of_failure` \xe2\x80\x94 When `true`, permits policies whose satisfiability depends on a single signer.
 
-### `upgrade`
-
-```rust
-fn upgrade(new_wasm_hash: BytesN<32>) -> Result<(), Error>
-```
-
-Schedule a guarded self-upgrade of the account to a new Wasm hash.
-
-The upgrade is not applied immediately: it enters a pending state for a mandatory delay,
-emits an announcement event, and can be cancelled by the guardians before it is applied.
-See the account upgrade ADR for the full guard model.
-
-# Arguments
-* `new_wasm_hash` \xe2\x80\x94 The hash of the new account Wasm to install after the delay.
-
-### `cancel_upgrade`
-
-```rust
-fn cancel_upgrade() -> Result<(), Error>
-```
-
-Cancel a pending self-upgrade before it is applied.
-
-### `apply_upgrade`
-
-```rust
-fn apply_upgrade() -> Result<(), Error>
-```
-
-Apply a pending self-upgrade once the mandatory delay has elapsed.
+# Errors
+* `UnsatisfiablePolicy` \xe2\x80\x94 The combined `weight_threshold`, `minimum_signers`, and `role_requirements` cannot be met by the signer set.
+* `SinglePointOfFailure` \xe2\x80\x94 The policy is satisfiable only while one specific signer is present, and `allow_single_point_of_failure` is `false`.
 
 ## Types
+
+### `SignerPolicy`
+
+A combined signer policy validated for satisfiability by `set_policy`.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `signers` | `Vec<BytesN<32>>` | The authorized signer public keys. |
+| `weight_threshold` | `u32` | The minimum total signer weight required to authorize a transaction. |
+| `minimum_signers` | `u32` | The minimum number of distinct signers required to authorize a transaction. |
+| `role_requirements` | `Vec<RoleRequirement>` | Per-role constraints that must also be satisfied. |
+
+### `RoleRequirement`
+
+A per-role constraint within a `SignerPolicy`.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `role` | `u32` | The role identifier the requirement applies to. |
+| `min_signers` | `u32` | The minimum number of signers holding this role required to authorize a transaction. |
+=======
 
 ### `Signature`
 
@@ -105,6 +119,46 @@ A single ed25519 signature from one signer in the multisig set.
 | --- | --- | --- |
 | `public_key` | `BytesN<32>` | The public key of the signer who created this signature. |
 | `signature` | `BytesN<64>` | The ed25519 signature bytes. |
+
+### `SignerPolicy`
+
+The signer set and threshold required to authorize an invocation.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `signers` | `Vec<SignerConfig>` | The signers authorized under this policy. |
+| `threshold` | `u32` | The minimum weight required under this policy. |
+
+### `SignerConfig`
+
+Configuration for a single signer.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `key` | `SignerKey` | The signer's public key. |
+| `weight` | `u32` | The weight contributed by this signer. |
+| `roles` | `Vec<Symbol>` | The roles assigned to this signer. |
+
+### `SignerKey`
+
+The public key of a signer, supporting multiple key types.
+
+| Variant | Description |
+| --- | --- |
+| `Ed25519(BytesN<32>)` | An ed25519 public key. |
+| `Secp256r1(BytesN<65>)` | A secp256r1 (passkey) public key. |
+
+## Events
+
+### `SignerReplaced`
+
+Emitted when a signer is atomically replaced via `replace_signer`.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `old_fingerprint` | `BytesN<32>` | Fingerprint of the replaced signer key. |
+| `new_fingerprint` | `BytesN<32>` | Fingerprint of the replacement signer key. |
+| `config_version` | `u32` | The configuration version after the replacement. |
 
 ## Errors (`Error`)
 
@@ -117,3 +171,5 @@ A single ed25519 signature from one signer in the multisig set.
 | 5 | `UnknownSigner` | A signature corresponds to a public key that is not a configured signer. |
 | 6 | `NotInitialized` | The contract has not been initialized; threshold or signer count is unavailable. |
 | 7 | `TooManySigners` | The supplied signature count exceeds the configured signer count. |
+| 8 | `UnsatisfiablePolicy` | The combined `weight_threshold`, `minimum_signers`, and `role_requirements` cannot be met by the signer set. |
+| 9 | `SinglePointOfFailure` | The policy is satisfiable only while one specific signer is present, and the single-point-of-failure override was not set. |

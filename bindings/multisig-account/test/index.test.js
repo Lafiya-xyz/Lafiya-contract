@@ -14,24 +14,30 @@ describe("multisig-account generated bindings", () => {
     expect(Errors[4].message).toBe("BadSignatureOrder");
   });
 
-  it("exposes the policy-based constructor variant", () => {
-    const proto = Client.prototype;
-    const hasPolicyCtor =
-      typeof proto.constructor_with_policy === "function" ||
-      typeof proto.constructorWithPolicy === "function" ||
-      typeof proto.constructor_policy === "function";
-    expect(hasPolicyCtor).toBe(true);
+  it("exposes context-policy methods on the client prototype", () => {
+    expect(Client.prototype.set_context_policy).toBeTypeOf("function");
+    expect(Client.prototype.remove_context_policy).toBeTypeOf("function");
+    expect(Client.prototype.get_context_policy).toBeTypeOf("function");
+    expect(Client.prototype.get_default_policy).toBeTypeOf("function");
+    expect(Client.prototype.set_default_policy).toBeTypeOf("function");
   });
 
-  it("marks set_signers as deprecated in JSDoc", () => {
-    const source = Client.prototype.set_signers.toString();
-    expect(source).toMatch(/@deprecated/);
+  it("exposes the atomic replace_signer method on the client prototype", () => {
+    expect(Client.prototype.replace_signer).toBeTypeOf("function");
   });
 
-  it("exposes the guarded self-upgrade methods", () => {
-    const proto = Client.prototype;
-    expect(typeof proto.upgrade).toBe("function");
-    expect(typeof proto.cancel_upgrade).toBe("function");
-    expect(typeof proto.get_pending_upgrade).toBe("function");
+  it("maps SignerReplaced to an error/event code", () => {
+    const entry = Object.values(Errors).find(
+      (e) => e && e.message === "SignerReplaced",
+    );
+    expect(entry).toBeDefined();
+  });
+
+  it("maps context-policy related errors", () => {
+    const messages = Object.values(Errors)
+      .filter((e) => e && typeof e.message === "string")
+      .map((e) => e.message);
+    expect(messages).toContain("DuplicateSigner");
+    expect(messages).toContain("UnknownContextPolicy");
   });
 });

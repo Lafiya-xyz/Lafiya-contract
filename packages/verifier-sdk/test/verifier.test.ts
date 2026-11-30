@@ -185,25 +185,82 @@ describe("disputed overlay", () => {
   });
 });
 
-describe("archived entries", () => {
-  it("surfaces a dedicated archived state instead of unverified", async () => {
-    const result = await verify({ history: [fresh], archived: true });
-    expect(result.verdict).toBe("archived");
-    expect(result.reasons[0].code).toBe("archived");
-    expect(result.verdict).not.toBe("not_found");
-    expect(result.verdict).not.toBe("unavailable");
+describe("facility deactivation semantics", () => {
+  const FACILITY = "0x" + "11".repeat(32);
+  const DEACTIVATED_AT = fresh.timestamp + 5n * DAY;
+
+  it("keeps attestations made before a closed facility valid", async () => {
+    const result = await verify({
+      history: [fresh],
+      facility: { id: FACILITY, deactivatedAt: DEACTIVATED_AT, reason: "closed" },
+    });
+    expect(result.verdict).toBe("verified");
   });
 
-  it("does not report archived entries as verified", async () => {
-    const result = await verify({ history: [fresh], archived: true });
-    expect(result.verdict).not.toBe("verified");
+  it("keeps attestations made before a licence_lapsed facility valid", async () => {
+    const result = await verify({
+      history: [fresh],
+      facility: { id: FACILITY, deactivatedAt: DEACTIVATED_AT, reason: "licence_lapsed" },
+    });
+    expect(result.verdict).toBe("verified");
   });
 
-  it("takes precedence over verified but not over revocation", async () => {
-    const archived = await verify({ history: [fresh], archived: true });
-    expect(archived.verdict).toBe("archived");
-    const revoked = await verify({ history: [fresh], archived: true, revoked: true });
-    expect(revoked.verdict).toBe("revoked");
+  it("marks attestations made before a fraud deactivation as facility_untrusted", async () => {
+    const result = await verify({
+      history: [fresh],
+      facility: { id: FACILITY, deactivatedAt: DEACTIVATED_AT, reason: "fraud" },
+    });
+    expect(result.verdict).toBe("facility_untrusted");
+    expect(result.reasons[0].code).toBe("facility_untrusted");
+  });
+
+  it("does not flag attestations made after the fraud window opens", async () => {
+    const after = { attester: CHW, timestamp: DEACTIVATED_AT + DAY };
+    const result = await verify(
+      { history: [after], facility: { id: FACILITY, deactivatedAt: DEACTIVATED_AT, reason: "fraud" } },
+      qr({ attested: after.timestamp.toString() }),
+    );
+    expect(result.verdict).toBe("verified");
+  });
+
+  it("ignores facility status when the attestation carries no facility scope", async () => {
+    const result = await verify({
+      history: [fresh],
+      facility: { id: FACILITY, deactivatedAt: DEACTIVATED_AT, reason: "fraud" },
+      facilityScoped: false,
+    });
+    expect(result.verdict).toBe("verified");
+  });
+
+  it("lets revocation take precedence over facility_untrusted", async () => {
+    const result = await verify({
+      history: [fresh],
+      revoked: true,
+      facility: { id: FACILITY, deactivatedAt: DEACTIVATED_AT, reason: "fraud" },
+    });
+    expect(result.verdict).toBe("revoked");
+  });
+});
+
+describe("portable facility identifiers", () => {
+  const PORTABLE = "0x" + "ab".repeat(32);
+
+  it("resolves a facility by its portable 32-byte id", async () => {
+    const result = await verify({
+      history: [fresh],
+      facility: { id: PORTABLE, deactivatedAt: null, reason: null },
+    });
+    expect(result.verdict).toBe("verified");
+    expect(result.facility?.id).toBe(PORTABLE);
+  });
+
+  it("treats an unknown portable id as an inactive facility", async () => {
+    const result = await verify({
+      history: [fresh],
+      facility: { id: PORTABLE, deactivatedAt: null, reason: null },
+      facilityKnown: false,
+    });
+    expect(result.verdict).toBe("facility_untrusted");
   });
 });
 

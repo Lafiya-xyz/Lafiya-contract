@@ -205,39 +205,35 @@ fn incentive_pool_scenario_reaches_the_webhook() {
     assert!(rx.try_recv().is_err());
 }
 
-/// A pending self-upgrade of the multisig account must raise a critical
-/// alert, and that alert must reach the webhook sink.
+/// A pool `check_invariants()` report that flags a broken invariant must
+/// surface as a critical alert and reach the webhook sink.
 #[test]
-fn pending_account_upgrade_reaches_the_webhook() {
+fn incentive_pool_invariant_violation_reaches_the_webhook() {
     let (url, rx) = mock_webhook();
     let mut cfg = config(url);
-    cfg.contracts = vec!["CACC".into(), "CREG".into()];
+    cfg.contracts = vec!["CPOOL".into()];
     let mut engine = Engine::new(&cfg);
 
-    let new_wasm = "dd".repeat(32);
-    let scenario = [
-        // The account announces an upgrade that is not yet executable.
-        ev("CACC", "upgrade_pending", 10, &[&new_wasm, "100"]),
-        // An unrelated registry event must not be mistaken for it.
-        ev("CREG", "attester_added", 11, &["GA"]),
-    ];
-    let alerts: Vec<_> = scenario.iter().flat_map(|e| engine.evaluate(e)).collect();
+    // Synthetic report: the pool is insolvent (balance < total_reserved).
+    let report = lafiya_contract_common::InvariantReport::violated(&[
+        "solvency: token.balance < total_reserved",
+    ]);
+    let alerts = engine.observe_invariants("CPOOL", &report, 42);
+    assert!(
+        alerts.iter().any(|a| a.kind == rules::POOL_INVARIANT_VIOLATED),
+        "missing {} in {:?}",
+        rules::POOL_INVARIANT_VIOLATED,
+        alerts.iter().map(|a| &a.kind).collect::<Vec<_>>()
+    );
 
     for alert in &alerts {
         assert!(sinks::dispatch(&cfg.sinks, alert).is_empty());
     }
 
-    let pending: Vec<_> = alerts
-        .iter()
-        .filter(|a| a.kind == rules::ACCOUNT_UPGRADE_PENDING)
-        .collect();
-    assert_eq!(pending.len(), 1, "expected one pending-upgrade alert");
-    assert_eq!(pending[0].severity, Severity::Critical);
-
     let body = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(
         body["kind"].as_str().unwrap(),
-        rules::ACCOUNT_UPGRADE_PENDING
+        rules::POOL_INVARIANT_VIOLATED
     );
     assert!(rx.try_recv().is_err());
 }
