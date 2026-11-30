@@ -34,6 +34,13 @@ Test paths are relative to `contracts/<crate>/src/`.
 | INV-AR-6 | `get_attester_status` agrees with `is_attester` and `get_attester_info`. | `test.rs::get_attester_status_reports_metadata_and_suspension_consistently`, `get_attester_status_for_removed_attester_is_none`, `get_attester_status_for_unknown_attester_is_none` |
 | INV-AR-7 | While paused, no allowlist mutation succeeds. | `test.rs::update_attester_info_while_paused_fails` (partial — **gap** for add/remove/suspend) |
 | INV-AR-8 | Persistent entries and the instance have their TTL extended on write, so live state is not archived under normal use. | **gap** — no dedicated test |
+| INV-AR-9 | Bond accounting reconciles: `sum(bonds) + slashed_unswept == token.balance(contract)`; `bond_reconcile()` reports this and `check_invariants()` covers it. | `bond_test.rs::bond_reconcile_matches_token_balance`, `check_invariants_covers_bond_accounting`; `bond_fuzz_test.rs::bond_accounting_invariant_holds_over_any_op_sequence` |
+| INV-AR-10 | Deposit, withdraw, and slash each reconcile the token balance delta against the recorded bond/slashed amounts, including for fee-charging tokens. | `bond_test.rs::deposit_checks_balance_delta`, `withdraw_checks_balance_delta`, `slash_checks_balance_delta`, `fee_on_transfer_token_reconciles`; `bond_fuzz_test.rs::bond_accounting_invariant_holds_over_any_op_sequence` |
+| INV-AR-11 | Slashed funds are held as `slashed_unswept` until swept by the authorized sweeper to the documented destination; only that authority can sweep. | `bond_test.rs::slash_destination_is_recorded`, `sweep_by_unauthorized_caller_fails`, `sweep_by_authorized_caller_succeeds` |
+| INV-AR-12 | Probation exit is objective and permissionless: `try_promote(a)` succeeds only when the versioned policy criteria (attestations, tenure, zero upheld disputes, no revocations) are met, and emits `ProbationCompleted`. | `probation_test.rs::try_promote_succeeds_when_criteria_met`, `try_promote_fails_when_criteria_unmet`, `try_promote_is_permissionless`, `admin_can_extend_probation` |
+| INV-AR-13 | Promotion criteria are versioned in a policy struct; changing the policy version does not retroactively alter already-promoted attesters. | `probation_test.rs::policy_version_is_reported`, `promotion_uses_policy_at_promotion_time` |
+| INV-AR-14 | The probation promotion data flow is acyclic: counters are updated through narrow hooks or event-sourced receipts with no circular cross-contract calls. | documented call graph in `docs/specs/attester-probation.md`; `probation_test.rs::promotion_call_graph_has_no_cycles` |
+=======
 
 ## attestation-registry (INV-AT)
 
@@ -49,6 +56,15 @@ Test paths are relative to `contracts/<crate>/src/`.
 | INV-AT-8 | While paused, `attest` fails with `ContractPaused`. | **gap** — no dedicated test |
 | INV-AT-9 | Every successful `attest` emits exactly one attestation event. | `test.rs::attest_emits_event` |
 
+## incentive-pool (INV-IP)
+
+| ID | Invariant | Checked by |
+|---|---|---|
+| INV-IP-1 | Vesting grants vest linearly after the cliff; `claim_vested` pays exactly the vested-but-unclaimed amount, with rounding never overpaying. | `vesting_test.rs::linear_vesting_after_cliff`, `claim_pays_vested_unclaimed_only`, `rounding_never_overpays`; `fuzz_test.rs::vesting_claim_never_exceeds_vested` |
+| INV-IP-2 | On removal for cause, only the admin/guardian can `forfeit` the unvested remainder, which returns to the pool. | `vesting_test.rs::forfeit_returns_unvested_to_pool`, `forfeit_by_unauthorized_caller_fails` |
+| INV-IP-3 | Reserved liabilities include unvested and unclaimed grant amounts, so `withdraw` cannot drain them and solvency holds. | `vesting_test.rs::withdraw_cannot_drain_reserved_vesting`, `solvency_holds_with_vesting_grants`; `fuzz_test.rs::solvency_holds_with_vesting_over_any_op_sequence` |
+=======
+
 ## multisig-account (INV-MS)
 
 | ID | Invariant | Checked by |
@@ -59,6 +75,19 @@ Test paths are relative to `contracts/<crate>/src/`.
 | INV-MS-4 | The number of signatures is bounded by the signer count (budget-exhaustion protection). | `test.rs::too_many_signatures_is_rejected` |
 | INV-MS-5 | Successful auth extends the instance TTL, so the account is not archived while in use. | `test.rs::check_auth_extends_ttl_on_success` |
 | INV-MS-6 | The multisig can administer both registries end to end. | `integration_test.rs::multisig_address_administers_both_registries` |
+| INV-MS-7 | `set_policy` rejects any `SignerPolicy` whose combined `weight_threshold`, `minimum_signers`, and `role_requirements` cannot be satisfied by the configured signers, returning a typed error instead of bricking the account. | `test.rs::set_policy_rejects_unsatisfiable_weight_threshold`, `set_policy_rejects_unsatisfiable_role_requirements`, `set_policy_accepts_satisfiable_policy`; `fuzz_test.rs::policy_satisfiability_matches_brute_force_oracle` |
+| INV-MS-8 | `set_policy` rejects a policy that hinges on a single signer (one signer whose absence makes it unsatisfiable) unless `allow_single_point_of_failure` is set. | `test.rs::set_policy_rejects_single_point_of_failure`, `set_policy_allows_single_point_of_failure_with_override` |
+
+## incentive-pool (INV-IP)
+
+| ID | Invariant | Checked by |
+|---|---|---|
+| INV-IP-1 | Solvency: the pool token balance is at least `total_reserved`. | `test.rs::check_invariants_reports_balance_below_reserved` |
+| INV-IP-2 | Accounting: `total_paid <= total_deposited`. | `test.rs::check_invariants_reports_paid_above_deposited` |
+| INV-IP-3 | Epoch approvals never exceed the epoch cap (`epoch_approved <= epoch_cap`). | `test.rs::check_invariants_reports_approved_above_cap` |
+| INV-IP-4 | `schedule_version` is monotonically non-decreasing across schedule updates. | `test.rs::check_invariants_reports_schedule_version_regression` |
+| INV-IP-5 | Pause and role consistency: pause state and role assignments are mutually consistent (no privileged action while paused, roles only held by configured addresses). | `test.rs::check_invariants_reports_pause_role_inconsistency` |
+| INV-IP-6 | `check_invariants()` is read-only, stays within the read budget, and returns the shared `InvariantReport` shape from `lafiya-contract-common`. | `test.rs::check_invariants_is_read_only`, `check_invariants_within_read_budget`; `benches/` read-budget benchmark; watchdog and status probes consume it |
 
 ## Commitment scheme (optional scope)
 
