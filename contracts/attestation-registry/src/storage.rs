@@ -84,6 +84,8 @@ mod tests {
             DataKey::PendingAdminExpiresAt,
             DataKey::RateLimit,
             DataKey::RateLimitOverride(Address::generate(env)),
+            DataKey::QuorumPolicyVersion,
+            DataKey::RecordQuorumSnapshot(BytesN::from_array(env, &[7; 32])),
             DataKey::RateWindow(Address::generate(env)),
             DataKey::Role(Role::Guardian, Address::generate(env)),
             DataKey::MaxAttestationAge,
