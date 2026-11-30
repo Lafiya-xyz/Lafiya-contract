@@ -193,6 +193,17 @@ pub fn score_attesters(
     profiles: &[AttesterProfile],
     config: &ScoringConfig,
 ) -> Vec<RiskReport> {
+    score_attesters_weighted(events, profiles, config, &ModelSpec::default_model())
+}
+
+/// Same as [`score_attesters`], but each signal's contribution is the weight
+/// from `model` rather than a fixed `1.0`.
+pub fn score_attesters_weighted(
+    events: &[AttestationEvent],
+    profiles: &[AttesterProfile],
+    config: &ScoringConfig,
+    model: &ModelSpec,
+) -> Vec<RiskReport> {
     let profile_by_attester: HashMap<&str, &str> = profiles
         .iter()
         .map(|p| (p.attester.as_str(), p.region.as_str()))
@@ -224,6 +235,11 @@ pub fn score_attesters(
         let mut score = 0.0;
         let mut reasons = Vec::new();
         let mut breakdown = Vec::new();
+        let w_velocity = model.weight(Signal::Velocity);
+        let w_burst = model.weight(Signal::BurstTiming);
+        let w_churn = model.weight(Signal::ReAttestationChurn);
+        let w_region = model.weight(Signal::RegionMismatch);
+        let w_revocation = model.weight(Signal::RevocationRatio);
 
         // Velocity: busiest 1-hour bucket.
         let mut hourly_counts: HashMap<u64, u32> = HashMap::new();
@@ -232,7 +248,7 @@ pub fn score_attesters(
         }
         if let Some(&max_hourly) = hourly_counts.values().max() {
             if max_hourly > config.max_plausible_hourly_attestations {
-                score += 1.0;
+                score += w_velocity;
                 reasons.push(format!(
                     "velocity: {max_hourly} attestations in one hour (implausibility threshold {})",
                     config.max_plausible_hourly_attestations
