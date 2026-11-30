@@ -41,67 +41,56 @@ Initialize the multisig account with a set of authorized signers and a signature
 * `signers` \xe2\x80\x94 A vector of ed25519 public keys (32 bytes each) authorized to sign transactions.
 * `threshold` \xe2\x80\x94 The minimum number of signatures required to authorize a transaction; must be > 0 and \xe2\x89\xa4 the signer count.
 
-### `set_context_policy`
+### `set_policy`
 
 ```rust
-fn set_context_policy(contract: Address, fn_name: Symbol, policy: SignerPolicy)
+fn set_policy(policy: SignerPolicy, allow_single_point_of_failure: bool)
 ```
 
-Configure a policy override for a `(contract_address, fn_name)` pair.
+Install a combined signer policy, validating that it is satisfiable before accepting it.
 
-Requires the strictest configured policy to authorize. The override applies to
-authorizations that include a matching context; authorizations spanning multiple
-contexts still require the strictest policy across all of them.
+The policy combines a signer set, a `weight_threshold`, a `minimum_signers` count, and
+per-role `role_requirements`. Before the policy is stored, the contract performs a bounded
+exact search over signer subsets (feasible because `signers.len()` is at most
+`MAX_SIGNERS`) and rejects any policy whose combined constraints cannot be met, so an
+unsatisfiable policy can never permanently brick the account (and with it the admin of
+both registries).
 
-# Arguments
-* `contract` \xe2\x80\x94 The contract address the policy applies to.
-* `fn_name` \xe2\x80\x94 The function name the policy applies to.
-* `policy` \xe2\x80\x94 The signer policy required for matching authorizations.
-
-### `remove_context_policy`
-
-```rust
-fn remove_context_policy(contract: Address, fn_name: Symbol)
-```
-
-Remove a previously configured context policy override.
-
-Requires the strictest configured policy to authorize. After removal, matching
-contexts fall back to the default policy.
+The check also rejects policies that hinge on a single signer: if the absence of any one
+signer makes the policy unsatisfiable, the policy is rejected unless
+`allow_single_point_of_failure` is `true`. That flag is the explicit override for
+deployments that intentionally accept this risk.
 
 # Arguments
-* `contract` \xe2\x80\x94 The contract address of the override to remove.
-* `fn_name` \xe2\x80\x94 The function name of the override to remove.
+* `policy` \xe2\x80\x94 The `SignerPolicy` to install; must be satisfiable and free of single points of failure (unless overridden).
+* `allow_single_point_of_failure` \xe2\x80\x94 When `true`, permits policies whose satisfiability depends on a single signer.
 
-### `get_context_policy`
-
-```rust
-fn get_context_policy(contract: Address, fn_name: Symbol) -> Option<SignerPolicy>
-```
-
-Return the policy override configured for a `(contract_address, fn_name)` pair, if any.
-
-# Arguments
-* `contract` \xe2\x80\x94 The contract address to look up.
-* `fn_name` \xe2\x80\x94 The function name to look up.
-
-### `replace_signer`
-
-```rust
-fn replace_signer(old: SignerKey, new: SignerConfig)
-```
-
-Atomically replace one signer with another, preserving weight and roles unless
-explicitly overridden.
-
-Rejects duplicate keys and cases where the new key is already present, and runs the
-satisfiability check before committing. Emits `SignerReplaced`.
-
-# Arguments
-* `old` \xe2\x80\x94 The signer key to replace.
-* `new` \xe2\x80\x94 The replacement signer configuration.
+# Errors
+* `UnsatisfiablePolicy` \xe2\x80\x94 The combined `weight_threshold`, `minimum_signers`, and `role_requirements` cannot be met by the signer set.
+* `SinglePointOfFailure` \xe2\x80\x94 The policy is satisfiable only while one specific signer is present, and `allow_single_point_of_failure` is `false`.
 
 ## Types
+
+### `SignerPolicy`
+
+A combined signer policy validated for satisfiability by `set_policy`.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `signers` | `Vec<BytesN<32>>` | The authorized signer public keys. |
+| `weight_threshold` | `u32` | The minimum total signer weight required to authorize a transaction. |
+| `minimum_signers` | `u32` | The minimum number of distinct signers required to authorize a transaction. |
+| `role_requirements` | `Vec<RoleRequirement>` | Per-role constraints that must also be satisfied. |
+
+### `RoleRequirement`
+
+A per-role constraint within a `SignerPolicy`.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `role` | `u32` | The role identifier the requirement applies to. |
+| `min_signers` | `u32` | The minimum number of signers holding this role required to authorize a transaction. |
+=======
 
 ### `Signature`
 
@@ -163,7 +152,5 @@ Emitted when a signer is atomically replaced via `replace_signer`.
 | 5 | `UnknownSigner` | A signature corresponds to a public key that is not a configured signer. |
 | 6 | `NotInitialized` | The contract has not been initialized; threshold or signer count is unavailable. |
 | 7 | `TooManySigners` | The supplied signature count exceeds the configured signer count. |
-| 8 | `UnknownContextPolicy` | No context policy override exists for the requested `(contract_address, fn_name)` pair. |
-| 9 | `UnsatisfiablePolicy` | The resulting policy cannot be satisfied by the configured signers. |
-| 10 | `DuplicateSignerKey` | The replacement key in `replace_signer` is already present in the signer set. |
-| 11 | `UnknownSignerKey` | The key to replace in `replace_signer` is not a configured signer. |
+| 8 | `UnsatisfiablePolicy` | The combined `weight_threshold`, `minimum_signers`, and `role_requirements` cannot be met by the signer set. |
+| 9 | `SinglePointOfFailure` | The policy is satisfiable only while one specific signer is present, and the single-point-of-failure override was not set. |

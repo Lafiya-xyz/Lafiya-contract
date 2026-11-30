@@ -4,10 +4,9 @@
 #   <Spec>.cfg                      must pass
 #   <Spec>.<name>-counterexample.cfg must FAIL (documents an accepted finding)
 #
-# Per-context policy selection (issue #703) is exercised by the ContextPolicy
-# configurations: the model must show that the strictest policy across all
-# authorization contexts is required, and that unknown / contract-creation
-# contexts fall back to the strictest configured policy.
+# After the model-check loop, TLC is run in trace-validation mode against the
+# JSON/NDJSON traces emitted by the instrumented Rust tests (traces/*.ndjson)
+# using a dedicated trace-validation config. Any rejected trace fails the run.
 #
 # Usage: verification/tla/run.sh [path/to/tla2tools.jar]
 set -euo pipefail
@@ -49,16 +48,45 @@ for cfg in *.cfg; do
   rm -f "${cfg}.log"
 done
 
-# Sanity check: the per-context policy configurations must exist so that the
-# strictest-policy selection and fallback behavior are actually model-checked.
-for required in \
-    "Multisig.ContextPolicy.cfg" \
-    "Multisig.ContextPolicyFallback.cfg" \
-    "Multisig.ContextPolicyStrictest.cfg"; do
-  if [ ! -f "$required" ]; then
-    echo "::error::missing required TLA+ configuration: ${required}"
+# --- Trace validation -------------------------------------------------------
+# Validate the traces emitted by the instrumented Rust tests against the spec.
+# The trace-validation config is named <Spec>.trace-validation.cfg and the
+# spec is <Spec>.tla. Traces live in traces/*.ndjson (one JSON event per line).
+TRACE_SPEC="AttestationLifecycle"
+TRACE_CFG="${TRACE_SPEC}.trace-validation.cfg"
+TRACE_DIR="traces"
+
+if [ -f "$TRACE_CFG" ]; then
+  shopt -s nullglob
+  traces=("${TRACE_DIR}"/*.ndjson)
+  shopt -u nullglob
+
+  if [ "${#traces[@]}" -eq 0 ]; then
+    echo "::error::trace validation: no traces found in ${TRACE_DIR}/*.ndjson"
     status=1
+  else
+    for trace in "${traces[@]}"; do
+      echo "=== trace validation: ${TRACE_SPEC}.tla with ${trace}"
+      log="$(mktemp)"
+      if java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -deadlock -noGenerateSpecTE \
+          -metadir "$(mktemp -d)" -config "$TRACE_CFG" \
+          -DtraceFile="$trace" "${TRACE_SPEC}.tla" > "$log" 2>&1; then
+        result=pass
+      else
+        result=fail
+        grep -q "is violated" "$log" && result=violated
+      fi
+      tail -n 5 "$log"
+      if [ "$result" != "pass" ]; then
+        echo "::error::trace validation: ${trace} rejected (${result})"
+        cat "$log"
+        status=1
+      fi
+      rm -f "$log"
+    done
   fi
-done
+else
+  echo "=== trace validation: ${TRACE_CFG} not present, skipping"
+fi
 
 exit "$status"

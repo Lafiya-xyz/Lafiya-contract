@@ -66,21 +66,14 @@ export const Errors = {
    */
   7: {message:"TooManySigners"},
   /**
-   * A context policy references a signer key that is not configured.
+   * The signer policy's combined weight, role, and minimum-signer constraints cannot be satisfied.
    */
-  8: {message:"UnknownContextSigner"},
+  8: {message:"UnsatisfiablePolicy"},
   /**
-   * The requested signer replacement would leave the policy unsatisfiable.
+   * The signer policy hinges on a single signer whose absence makes it unsatisfiable, and the
+   * single-point-of-failure override was not set.
    */
-  9: {message:"UnsatisfiablePolicy"},
-  /**
-   * The replacement signer key is already present in the configuration.
-   */
-  10: {message:"SignerAlreadyPresent"},
-  /**
-   * The signer to be replaced was not found in the configuration.
-   */
-  11: {message:"SignerNotFound"}
+  9: {message:"SinglePointOfFailure"}
 }
 
 

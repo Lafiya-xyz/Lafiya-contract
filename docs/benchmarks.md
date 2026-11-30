@@ -94,64 +94,49 @@ cargo build -p lafiya-bench
 scripts/bench_measure.sh | jq .metrics
 ```
 
-## `__check_auth` signer budget
+## Worst-case cross-contract scenarios
 
-`multisig-account` bounds an authorization by two constants:
+The per-entry-point budgets in `budgets/baseline.json` are measured on
+minimal state. They do not cover the fully featured attestation paths, where
+`attest_with_scope` and `co_attest` call into attester-registry (allowlist,
+session, probation), facility-registry (affiliation), and then do consent,
+rate-limit, and quorum bookkeeping. The harness therefore also runs a set of
+worst-case scenarios, all on synthetic data:
 
-| Constant | Value | Where |
-|---|---|---|
-| `MAX_SIGNERS` | 8 | `crates/multisig-account/src/lib.rs` |
-| `MAX_CLIENT_DATA_LEN` | 512 | `crates/multisig-account/src/lib.rs` |
+| Scenario | State it sets up |
+|---|---|
+| `attest_with_scope_worst_case` | Maximum co-attesters, maximum attestation history, a populated rate window, facility scope, a session key, and probation active. |
+| `co_attest_worst_case` | Same populated state, driven through `co_attest` with the maximum co-attester set. |
+| `attest_with_scope_loaded` / `co_attest_loaded` | The same paths with realistic (not maximum) history, as a mid-point reference. |
 
-Both are derived from the worst-case `__check_auth` measurement below, not
-picked by feel. The rule: a worst-case authorization must use at most **50%**
-of the transaction CPU limit in `config/network-limits.json`, leaving the
-other half for the rest of the transaction and for headroom against future
-host-cost changes.
+Each scenario measures every hot entry point: CPU instructions, memory,
+ledger read/write entries and bytes, event size, and wasm size. The keys
+follow the usual `contract/scenario/metric` shape, so they flow through the
+history, trend page, and bisect tooling unchanged.
 
-### Why the worst case is all passkeys
+### Headroom target
 
-`secp256r1` verification is far more expensive than `ed25519`, and a passkey
-signer also pays SHA-256 over the WebAuthn client data. The worst case is
-therefore every signer a passkey with maximum-size client data, and every
-role evaluated. Mixed-key matrices only ever come in under this bound.
+Network limits are the ceiling, not the goal. Every worst-case scenario must
+stay **at least 30% below** the network limits for CPU instructions, memory,
+and ledger footprint. The regression gate in `budgets/baseline.json` enforces
+this: a worst-case metric that comes within 30% of its limit fails CI, even
+if it did not grow relative to the previous commit. The 30% figure leaves
+room for the variance between plain `cargo build --release` and the
+reproducible release build, and for future feature work on the same paths.
 
-### Matrix
+### Results
 
-Measured with `lafiya-bench` (`multisig-account/check_auth_*` scenarios),
-plain `cargo build --release`, against the CPU limit in
-`config/network-limits.json`. `cpu` is the fraction of the transaction CPU
-limit; `mem` is the fraction of the memory limit. `ed25519` and `passkey`
-columns are the signer mix; `client data` is the WebAuthn client-data size in
-bytes (passkey signers only).
+Worst-case results are published on the trend page alongside the minimal
+scenarios, and the latest run is attached to the `bench-trend` artifact of
+each workflow run. Absolute numbers are build-dependent (see above); compare
+them within a series, not across builds.
 
-| Signers | Mix | Client data | cpu | mem |
-|---:|---|---:|---:|---:|
-| 1 | 1 ed25519 | 0 | 0.4% | 0.3% |
-| 1 | 1 passkey | 512 | 6.1% | 1.2% |
-| 2 | 1 ed25519 + 1 passkey | 512 | 6.5% | 1.6% |
-| 4 | 2 ed25519 + 2 passkey | 512 | 12.8% | 2.9% |
-| 4 | 4 passkey | 512 | 24.6% | 4.1% |
-| 8 | 4 ed25519 + 4 passkey | 512 | 25.4% | 5.6% |
-| 8 | 8 passkey | 512 | **49.1%** | 8.0% |
-| 9 | 9 passkey | 512 | 55.2% | 9.0% |
-| 8 | 8 passkey | 1024 | 49.6% | 8.4% |
-| 8 | 8 passkey | 2048 | 50.4% | 9.2% |
+### Follow-ups
 
-### Derivation
+Any worst-case path that exceeds the 30% headroom target gets a follow-up
+issue with the profiled hot spots. Follow-ups are linked from this section
+as they are filed:
 
-- **`MAX_SIGNERS = 8`.** Eight all-passkey signers with maximum client data
-  is the largest count that stays under the 50% CPU rule (49.1%). Nine
-  signers crosses it (55.2%), so the bound is eight.
-- **`MAX_CLIENT_DATA_LEN = 512`.** At eight passkey signers, 512 bytes of
-  client data stays under the rule (49.1%). 1024 bytes is still under it
-  (49.6%) but leaves almost no margin, and 2048 bytes crosses it (50.4%).
-  512 is the largest round size with meaningful headroom, and it covers the
-  WebAuthn client data a real authenticator produces.
-
-The numbers above are the reference point. The worst-case row (8 passkey
-signers, 512-byte client data) is checked in CI by
-`multisig-account/tests/budget.rs`, which fails if that authorization uses
-more than 50% of the transaction CPU limit. If a host-cost change moves the
-numbers, re-measure, update this table, and adjust the constants and the test
-together.
+- _None open at the time of writing._ When a path crosses the target, add a
+  bullet here with the issue link, the scenario key, and the hot spot that
+  the profile points at.

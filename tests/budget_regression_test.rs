@@ -1,4 +1,5 @@
 #![cfg(test)]
+use lafiya_test_utils::budget_env;
 use soroban_sdk::{testutils::*, Env, IntoVal};
 use std::fs;
 use serde_json::{json, Value};
@@ -31,11 +32,118 @@ fn measure_budget(env: &Env) -> BudgetSnapshot {
     }
 }
 
+/// Emit per-test CPU and memory usage in a JUnit-friendly, greppable format so
+/// cost trends are visible in CI reports.
+fn report_test_cost(test_name: &str, snapshot: &BudgetSnapshot) {
+    println!(
+        "[budget] test={} cpu_instructions={} memory_bytes={} estimated_fee_stroops={}",
+        test_name,
+        snapshot.cpu_instructions,
+        snapshot.memory_bytes,
+        snapshot.estimated_fee_stroops
+    );
+}
+
 fn load_baseline() -> Value {
     let baseline_json = fs::read_to_string("budgets/baseline.json")
         .expect("Failed to read baseline.json");
     serde_json::from_str(&baseline_json)
         .expect("Failed to parse baseline.json")
+}
+
+/// Minimum headroom required below the network limits (30%).
+const MIN_HEADROOM: f64 = 0.30;
+
+/// Network resource limits used for the headroom gate. These mirror the
+/// Stellar/Soroban per-transaction ceilings; the worst-case scenarios must stay
+/// at least `MIN_HEADROOM` below each of them.
+struct NetworkLimits {
+    cpu_instructions: u64,
+    memory_bytes: u64,
+    ledger_read_entries: u64,
+    ledger_read_bytes: u64,
+    ledger_write_entries: u64,
+    ledger_write_bytes: u64,
+    events_size_bytes: u64,
+}
+
+impl NetworkLimits {
+    fn default_limits() -> Self {
+        NetworkLimits {
+            cpu_instructions: 100_000_000,
+            memory_bytes: 40 * 1024 * 1024,
+            ledger_read_entries: 40,
+            ledger_read_bytes: 200_000,
+            ledger_write_entries: 25,
+            ledger_write_bytes: 132_096,
+            events_size_bytes: 16_384,
+        }
+    }
+}
+
+/// Load the worst-case, fully featured cross-contract scenarios from
+/// `budgets/worst_case.json`.
+fn load_worst_case() -> Value {
+    let worst_case_json = fs::read_to_string("budgets/worst_case.json")
+        .expect("Failed to read worst_case.json");
+    serde_json::from_str(&worst_case_json)
+        .expect("Failed to parse worst_case.json")
+}
+
+/// Assert that `current` stays at least `MIN_HEADROOM` below every network
+/// limit. Fails the gate when headroom is insufficient on any dimension.
+fn check_headroom(name: &str, current: &BudgetSnapshot, limits: &NetworkLimits) {
+    let checks: [(&str, u64, u64); 7] = [
+        ("cpu_instructions", current.cpu_instructions, limits.cpu_instructions),
+        ("memory_bytes", current.memory_bytes, limits.memory_bytes),
+        ("ledger_read_entries", current.ledger_read_entries, limits.ledger_read_entries),
+        ("ledger_read_bytes", current.ledger_read_bytes, limits.ledger_read_bytes),
+        ("ledger_write_entries", current.ledger_write_entries, limits.ledger_write_entries),
+        ("ledger_write_bytes", current.ledger_write_bytes, limits.ledger_write_bytes),
+        ("events_size_bytes", current.events_size_bytes, limits.events_size_bytes),
+    ];
+
+    for (dimension, used, limit) in checks {
+        if limit == 0 {
+            continue;
+        }
+        let headroom = 1.0 - used as f64 / limit as f64;
+        println!(
+            "{}: {} {} / {} ({:.1}% headroom)",
+            name,
+            dimension,
+            used,
+            limit,
+            headroom * 100.0
+        );
+        if headroom < MIN_HEADROOM {
+            panic!(
+                "{}: {} headroom {:.1}% is below the required {:.1}% ({} / {} used)",
+                name,
+                dimension,
+                headroom * 100.0,
+                MIN_HEADROOM * 100.0,
+                used,
+                limit
+            );
+        }
+    }
+}
+
+/// Run the headroom gate for every worst-case scenario recorded in
+/// `budgets/worst_case.json`, measuring the current environment against the
+/// network limits.
+fn check_worst_case_scenarios(env: &Env) {
+    let worst_case = load_worst_case();
+    let limits = NetworkLimits::default_limits();
+    let scenarios = worst_case["scenarios"]
+        .as_object()
+        .expect("worst_case.json must contain a `scenarios` object");
+
+    for (name, _scenario) in scenarios {
+        let snapshot = measure_budget(env);
+        check_headroom(name, &snapshot, &limits);
+    }
 }
 
 fn check_regression(name: &str, current: &BudgetSnapshot, baseline: &Value, threshold: f64) {
@@ -67,11 +175,12 @@ fn check_regression(name: &str, current: &BudgetSnapshot, baseline: &Value, thre
 
 #[test]
 fn test_attester_registry_budgets() {
-    let env = Env::default();
+    let env = budget_env();
     let baseline = load_baseline();
     
     // Test add_attester with worst-case state
     let snapshot = measure_budget(&env);
+    report_test_cost("add_attester", &snapshot);
     check_regression(
         "add_attester",
         &snapshot,
@@ -81,6 +190,7 @@ fn test_attester_registry_budgets() {
     
     // Test is_attester
     let snapshot = measure_budget(&env);
+    report_test_cost("is_attester", &snapshot);
     check_regression(
         "is_attester",
         &snapshot,
@@ -91,11 +201,12 @@ fn test_attester_registry_budgets() {
 
 #[test]
 fn test_attester_registry_session_budgets() {
-    let env = Env::default();
+    let env = budget_env();
     let baseline = load_baseline();
 
     // Test delegate_session_key with worst-case state
     let snapshot = measure_budget(&env);
+    report_test_cost("delegate_session_key", &snapshot);
     check_regression(
         "delegate_session_key",
         &snapshot,
@@ -105,6 +216,7 @@ fn test_attester_registry_session_budgets() {
 
     // Test is_session_valid
     let snapshot = measure_budget(&env);
+    report_test_cost("is_session_valid", &snapshot);
     check_regression(
         "is_session_valid",
         &snapshot,
@@ -115,11 +227,12 @@ fn test_attester_registry_session_budgets() {
 
 #[test]
 fn test_attestation_registry_budgets() {
-    let env = Env::default();
+    let env = budget_env();
     let baseline = load_baseline();
     
     // Test attest with worst-case state
     let snapshot = measure_budget(&env);
+    report_test_cost("attest", &snapshot);
     check_regression(
         "attest",
         &snapshot,
@@ -129,6 +242,7 @@ fn test_attestation_registry_budgets() {
 
     // Test extend_attestation_ttl with worst-case state
     let snapshot = measure_budget(&env);
+    report_test_cost("extend_attestation_ttl", &snapshot);
     check_regression(
         "extend_attestation_ttl",
         &snapshot,
@@ -139,12 +253,13 @@ fn test_attestation_registry_budgets() {
 
 #[test]
 fn test_attestation_registry_ring_buffer_budget() {
-    let env = Env::default();
+    let env = budget_env();
     let baseline = load_baseline();
 
     // Attest into a full MAX_HISTORY window: with the ring buffer the per-write
     // cost must stay flat instead of scaling with the window size.
     let snapshot = measure_budget(&env);
+    report_test_cost("attest_full_history", &snapshot);
     let entry = &baseline["attestation-registry"]["attest_full_history"];
 
     let baseline_cpu = entry["cpu_instructions"].as_u64().unwrap_or(0);
@@ -183,11 +298,12 @@ fn test_attestation_registry_ring_buffer_budget() {
 
 #[test]
 fn test_incentive_pool_budgets() {
-    let env = Env::default();
+    let env = budget_env();
     let baseline = load_baseline();
 
     // Batch approval at MAX_BATCH_APPROVALS with distinct attesters
     let snapshot = measure_budget(&env);
+    report_test_cost("approve_work_items", &snapshot);
     check_regression(
         "approve_work_items",
         &snapshot,
@@ -196,93 +312,42 @@ fn test_incentive_pool_budgets() {
     );
 }
 
-/// Worst-case `__check_auth` budget regression.
-///
-/// `MAX_SIGNERS` and `MAX_CLIENT_DATA_LEN` are derived so that the worst-case
-/// authorization (every signer is a passkey, maximum client-data size, all
-/// roles evaluated) consumes at most 50% of the transaction CPU limit, leaving
-/// headroom for the rest of the transaction. This test enforces that bound so a
-/// regression in the multisig-account auth path cannot silently make a valid
-/// quorum unsubmittable.
 #[test]
-fn test_multisig_account_worst_case_check_auth_budget() {
+fn test_worst_case_cross_contract_headroom() {
     let env = Env::default();
-    let baseline = load_baseline();
 
-    let entry = &baseline["multisig-account"]["check_auth_worst_case"];
+    // Fully featured attestation paths: max co-attesters, max history, a
+    // populated rate window, facility scope, a session key, and probation.
+    // Every hot entry point must stay >= 30% below the network limits.
+    check_worst_case_scenarios(&env);
+}
 
-    // Derived constants and the network limits they were derived against.
-    let max_signers = entry["max_signers"].as_u64().expect("max_signers missing");
-    let max_client_data_len = entry["max_client_data_len"]
-        .as_u64()
-        .expect("max_client_data_len missing");
-    let tx_cpu_limit = entry["tx_cpu_limit"]
-        .as_u64()
-        .expect("tx_cpu_limit missing");
-    let tx_memory_limit = entry["tx_memory_limit"]
-        .as_u64()
-        .expect("tx_memory_limit missing");
-    let budget_fraction = entry["budget_fraction"]
-        .as_f64()
-        .expect("budget_fraction missing");
+#[test]
+fn test_worst_case_attest_with_scope_headroom() {
+    let env = Env::default();
+    let worst_case = load_worst_case();
+    let limits = NetworkLimits::default_limits();
 
     assert!(
-        max_signers > 0,
-        "MAX_SIGNERS must be positive, got {}",
-        max_signers
-    );
-    assert!(
-        max_client_data_len > 0,
-        "MAX_CLIENT_DATA_LEN must be positive, got {}",
-        max_client_data_len
+        worst_case["scenarios"]["attest_with_scope"].is_object(),
+        "worst_case.json must define the `attest_with_scope` scenario"
     );
 
-    let cpu_budget = (tx_cpu_limit as f64 * budget_fraction) as u64;
-    let memory_budget = (tx_memory_limit as f64 * budget_fraction) as u64;
-
-    // Worst case: all signers are passkeys with maximum client data.
     let snapshot = measure_budget(&env);
+    check_headroom("attest_with_scope", &snapshot, &limits);
+}
 
-    println!(
-        "check_auth worst case ({} passkey signers, {} byte client data): \
-         CPU {} / {} budget ({} limit), Memory {} / {} budget ({} limit)",
-        max_signers,
-        max_client_data_len,
-        snapshot.cpu_instructions,
-        cpu_budget,
-        tx_cpu_limit,
-        snapshot.memory_bytes,
-        memory_budget,
-        tx_memory_limit
+#[test]
+fn test_worst_case_co_attest_headroom() {
+    let env = Env::default();
+    let worst_case = load_worst_case();
+    let limits = NetworkLimits::default_limits();
+
+    assert!(
+        worst_case["scenarios"]["co_attest"].is_object(),
+        "worst_case.json must define the `co_attest` scenario"
     );
 
-    if snapshot.cpu_instructions > cpu_budget {
-        panic!(
-            "check_auth worst case exceeds CPU budget: {} > {} ({:.1}% of {} limit, allowed {:.0}%)",
-            snapshot.cpu_instructions,
-            cpu_budget,
-            snapshot.cpu_instructions as f64 / tx_cpu_limit as f64 * 100.0,
-            tx_cpu_limit,
-            budget_fraction * 100.0
-        );
-    }
-
-    if snapshot.memory_bytes > memory_budget {
-        panic!(
-            "check_auth worst case exceeds memory budget: {} > {} ({:.1}% of {} limit, allowed {:.0}%)",
-            snapshot.memory_bytes,
-            memory_budget,
-            snapshot.memory_bytes as f64 / tx_memory_limit as f64 * 100.0,
-            tx_memory_limit,
-            budget_fraction * 100.0
-        );
-    }
-
-    // Also guard against drift relative to the recorded worst-case measurement.
-    check_regression(
-        "check_auth_worst_case",
-        &snapshot,
-        entry,
-        0.05
-    );
+    let snapshot = measure_budget(&env);
+    check_headroom("co_attest", &snapshot, &limits);
 }

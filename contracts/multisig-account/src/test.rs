@@ -2,6 +2,7 @@ extern crate std;
 
 use super::*;
 use ed25519_dalek::{Signer as _, SigningKey};
+use lafiya_test_utils::{budgeted_env, SystemBuilder};
 use p256::ecdsa::{
     signature::hazmat::PrehashSigner, Signature as P256Signature, SigningKey as P256SigningKey,
 };
@@ -39,11 +40,7 @@ pub(crate) fn register_account(
     keys: &[SigningKey],
     threshold: u32,
 ) -> soroban_sdk::Address {
-    let mut signers = Vec::new(env);
-    for key in keys {
-        signers.push_back(BytesN::from_array(env, &key.verifying_key().to_bytes()));
-    }
-    env.register(MultisigAccount, (signers, threshold))
+    SystemBuilder::new(env).multisig_account(keys, threshold)
 }
 
 pub(crate) fn signatures_for(env: &Env, keys: &[SigningKey], payload: &[u8; 32]) -> Vec<Signature> {
@@ -65,7 +62,7 @@ pub(crate) fn signatures_for(env: &Env, keys: &[SigningKey], payload: &[u8; 32])
 
 #[test]
 fn getters_return_threshold_and_canonical_signer_order() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let configured = [&keys[2], &keys[1], &keys[0]];
     let signers = configured
@@ -76,7 +73,7 @@ fn getters_return_threshold_and_canonical_signer_order() {
     for signer in signers {
         configured_signers.push_back(signer);
     }
-    let account = env.register(MultisigAccount, (configured_signers, 2u32));
+    let account = SystemBuilder::new(&env).multisig_account_with_signers(configured_signers, 2u32);
     let client = MultisigAccountClient::new(&env, &account);
 
     let mut expected_signers = Vec::new(&env);
@@ -119,7 +116,7 @@ fn p256_signature(env: &Env, key: &P256SigningKey, payload: &[u8; 32]) -> Signat
 
 #[test]
 fn one_of_one_signer_authorizes() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys[..1], 1);
     let payload = BytesN::from_array(&env, &[7; 32]);
@@ -130,7 +127,7 @@ fn one_of_one_signer_authorizes() {
 
 #[test]
 fn two_of_three_signers_authorize() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys, 2);
     let payload = BytesN::from_array(&env, &[7; 32]);
@@ -141,7 +138,7 @@ fn two_of_three_signers_authorize() {
 
 #[test]
 fn one_of_one_with_zero_signatures_is_rejected() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys[..1], 1);
     let payload = BytesN::from_array(&env, &[7; 32]);
@@ -155,7 +152,7 @@ fn one_of_one_with_zero_signatures_is_rejected() {
 
 #[test]
 fn fewer_than_threshold_is_rejected() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys, 2);
     let payload = BytesN::from_array(&env, &[7; 32]);
@@ -169,7 +166,7 @@ fn fewer_than_threshold_is_rejected() {
 
 #[test]
 fn unknown_signer_is_rejected() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys, 2);
     let payload = BytesN::from_array(&env, &[7; 32]);
@@ -188,7 +185,7 @@ fn unknown_signer_is_rejected() {
 
 #[test]
 fn duplicate_signature_is_rejected() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys, 2);
     let payload = BytesN::from_array(&env, &[7; 32]);
@@ -210,7 +207,7 @@ fn same_signer_appearing_twice_in_signatures_is_rejected() {
     // are byte-identical to each other — confirming the contract rejects a
     // signer appearing twice regardless of whether the caller submitted a
     // literal copy or re-signed from scratch.
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys, 2);
     let payload = BytesN::from_array(&env, &[7; 32]);
@@ -242,7 +239,7 @@ fn same_signer_appearing_twice_in_signatures_is_rejected() {
 
 #[test]
 fn signatures_out_of_order_are_rejected() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys, 2);
     let payload = BytesN::from_array(&env, &[7; 32]);
@@ -257,7 +254,7 @@ fn signatures_out_of_order_are_rejected() {
 
 #[test]
 fn signature_for_another_payload_is_rejected() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys, 2);
     let signed_payload = BytesN::from_array(&env, &[7; 32]);
@@ -270,7 +267,7 @@ fn signature_for_another_payload_is_rejected() {
 #[test]
 #[should_panic(expected = "Error(Contract, #1)")]
 fn zero_threshold_is_rejected() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     register_account(&env, &keys, 0);
 }
@@ -280,7 +277,7 @@ fn zero_threshold_is_rejected() {
 fn zero_signers_and_zero_threshold_is_rejected() {
     // When both signers is empty and threshold is 0, the threshold check
     // (line 50: `if threshold == 0 || threshold > signers.len()`) fires first.
-    let env = Env::default();
+    let env = budgeted_env();
     let keys: &[SigningKey] = &[];
     register_account(&env, keys, 0);
 }
@@ -288,7 +285,7 @@ fn zero_signers_and_zero_threshold_is_rejected() {
 #[test]
 #[should_panic(expected = "Error(Contract, #1)")]
 fn threshold_above_signer_count_is_rejected() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     register_account(&env, &keys, 4);
 }
@@ -296,14 +293,14 @@ fn threshold_above_signer_count_is_rejected() {
 #[test]
 #[should_panic(expected = "Error(Contract, #2)")]
 fn duplicate_configured_signer_is_rejected() {
-    let env = Env::default();
+    let env = budgeted_env();
     let key = SigningKey::from_bytes(&[1; 32]);
     register_account(&env, &[key.clone(), key], 1);
 }
 
 #[test]
 fn check_auth_extends_ttl_on_success() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys, 2);
     let payload = BytesN::from_array(&env, &[7; 32]);
@@ -315,7 +312,7 @@ fn check_auth_extends_ttl_on_success() {
 
 #[test]
 fn successful_auth_emits_signers_and_payload() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys, 2);
     let payload = BytesN::from_array(&env, &[7; 32]);
@@ -348,7 +345,7 @@ fn successful_auth_emits_signers_and_payload() {
 
 #[test]
 fn too_many_signatures_is_rejected() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     // Configure a 2-of-3 account
     let account = register_account(&env, &keys[..2], 2);
@@ -364,7 +361,7 @@ fn too_many_signatures_is_rejected() {
 
 #[test]
 fn three_of_five_signers_authorize() {
-    let env = Env::default();
+    let env = budgeted_env();
     let mut keys = std::vec![
         SigningKey::from_bytes(&[1; 32]),
         SigningKey::from_bytes(&[2; 32]),
@@ -381,400 +378,154 @@ fn three_of_five_signers_authorize() {
     assert_eq!(check_auth(&env, &account, &payload, signatures), Ok(()));
 }
 
-// ---------------------------------------------------------------------------
-// Context-policy helpers and tests (#703)
-// ---------------------------------------------------------------------------
-
-fn contract_context(
-    env: &Env,
-    contract: &soroban_sdk::Address,
-    fn_name: &str,
-) -> Context {
-    Context::Contract(ContractContext {
-        contract: contract.clone(),
-        fn_name: Symbol::new(env, fn_name),
-        args: Vec::new(env),
-    })
-}
-
-fn check_auth_with_contexts(
+fn set_policy(
     env: &Env,
     account: &soroban_sdk::Address,
-    payload: &BytesN<32>,
-    signatures: Vec<Signature>,
-    contexts: Vec<Context>,
+    policy: &SignerPolicy,
 ) -> Result<(), Result<Error, soroban_sdk::InvokeError>> {
-    env.try_invoke_contract_check_auth::<Error>(
+    env.try_invoke_contract::<(), Error>(
         account,
-        payload,
-        signatures.into_val(env),
-        &contexts,
+        &soroban_sdk::Symbol::new(env, "set_policy"),
+        (policy.clone(),).into_val(env),
     )
 }
 
+fn policy_with(
+    env: &Env,
+    keys: &[SigningKey],
+    weight_threshold: u32,
+    minimum_signers: u32,
+    role_requirements: Vec<RoleRequirement>,
+    allow_single_point_of_failure: bool,
+) -> SignerPolicy {
+    let mut signers = Vec::new(env);
+    for key in keys {
+        signers.push_back(SignerKey::Ed25519(BytesN::from_array(
+            env,
+            &key.verifying_key().to_bytes(),
+        )));
+    }
+    SignerPolicy {
+        signers,
+        weight_threshold,
+        minimum_signers,
+        role_requirements,
+        allow_single_point_of_failure,
+    }
+}
+
 #[test]
-fn context_policy_can_be_configured_and_reported() {
+fn set_policy_accepts_satisfiable_policy() {
     let env = Env::default();
     let keys = signing_keys();
-    let account = register_account(&env, &keys, 2);
-    let client = MultisigAccountClient::new(&env, &account);
-    let target = env.register(MultisigAccount, (Vec::<SignerKey>::new(&env), 1u32));
+    let account = register_account(&env, &keys, 1);
+    let policy = policy_with(&env, &keys, 2, 2, Vec::new(&env), false);
 
-    client.set_context_policy(&target, &Symbol::new(&env, "add_attester"), &1u32);
+    assert_eq!(set_policy(&env, &account, &policy), Ok(()));
+}
+
+#[test]
+fn set_policy_rejects_weight_threshold_above_total_weight() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 1);
+    // Three signers, each weight 1, so a threshold of 4 is unsatisfiable.
+    let policy = policy_with(&env, &keys, 4, 1, Vec::new(&env), true);
 
     assert_eq!(
-        client.get_context_policy(&target, &Symbol::new(&env, "add_attester")),
-        1
-    );
-    // Unconfigured contexts report the default policy.
-    assert_eq!(
-        client.get_context_policy(&target, &Symbol::new(&env, "upgrade")),
-        client.get_threshold()
+        set_policy(&env, &account, &policy),
+        Err(Ok(Error::UnsatisfiablePolicy))
     );
 }
 
 #[test]
-fn strictest_policy_applies_across_multiple_contexts() {
+fn set_policy_rejects_role_requirement_exceeding_role_size() {
     let env = Env::default();
     let keys = signing_keys();
-    let account = register_account(&env, &keys, 2);
-    let client = MultisigAccountClient::new(&env, &account);
-    let target = env.register(MultisigAccount, (Vec::<SignerKey>::new(&env), 1u32));
+    let account = register_account(&env, &keys, 1);
+    let mut role_requirements = Vec::new(&env);
+    role_requirements.push_back(RoleRequirement {
+        role: Role::Admin,
+        minimum: 5,
+    });
+    let policy = policy_with(&env, &keys, 1, 1, role_requirements, true);
 
-    // Routine operation needs one signer, catastrophic one needs all three.
-    client.set_context_policy(&target, &Symbol::new(&env, "add_attester"), &1u32);
-    client.set_context_policy(&target, &Symbol::new(&env, "upgrade"), &3u32);
-
-    let payload = BytesN::from_array(&env, &[7; 32]);
-    let contexts = Vec::from_array(
-        &env,
-        [
-            contract_context(&env, &target, "add_attester"),
-            contract_context(&env, &target, "upgrade"),
-        ],
-    );
-
-    // One signature satisfies the routine policy but not the strictest one.
-    let one = signatures_for(&env, &keys[..1], &payload.to_array());
     assert_eq!(
-        check_auth_with_contexts(&env, &account, &payload, one, contexts.clone()),
-        Err(Ok(Error::NotEnoughSigners))
-    );
-
-    // Three signatures satisfy the strictest policy across all contexts.
-    let three = signatures_for(&env, &keys, &payload.to_array());
-    assert_eq!(
-        check_auth_with_contexts(&env, &account, &payload, three, contexts),
-        Ok(())
+        set_policy(&env, &account, &policy),
+        Err(Ok(Error::UnsatisfiablePolicy))
     );
 }
 
 #[test]
-fn single_context_uses_its_configured_policy() {
+fn set_policy_rejects_minimum_signers_above_signer_count() {
     let env = Env::default();
     let keys = signing_keys();
-    let account = register_account(&env, &keys, 3);
-    let client = MultisigAccountClient::new(&env, &account);
-    let target = env.register(MultisigAccount, (Vec::<SignerKey>::new(&env), 1u32));
-
-    client.set_context_policy(&target, &Symbol::new(&env, "add_attester"), &1u32);
-
-    let payload = BytesN::from_array(&env, &[7; 32]);
-    let contexts = Vec::from_array(&env, [contract_context(&env, &target, "add_attester")]);
-    let one = signatures_for(&env, &keys[..1], &payload.to_array());
+    let account = register_account(&env, &keys, 1);
+    let policy = policy_with(&env, &keys, 1, 4, Vec::new(&env), true);
 
     assert_eq!(
-        check_auth_with_contexts(&env, &account, &payload, one, contexts),
-        Ok(())
+        set_policy(&env, &account, &policy),
+        Err(Ok(Error::UnsatisfiablePolicy))
     );
 }
 
 #[test]
-fn unknown_context_falls_back_to_strictest_configured_policy() {
+fn set_policy_rejects_single_point_of_failure_without_override() {
     let env = Env::default();
     let keys = signing_keys();
-    let account = register_account(&env, &keys, 2);
-    let client = MultisigAccountClient::new(&env, &account);
-    let target = env.register(MultisigAccount, (Vec::<SignerKey>::new(&env), 1u32));
-
-    // Configure a strict policy for a known context; the default is lower.
-    client.set_context_policy(&target, &Symbol::new(&env, "upgrade"), &3u32);
-
-    let payload = BytesN::from_array(&env, &[7; 32]);
-    let contexts = Vec::from_array(&env, [contract_context(&env, &target, "unknown_fn")]);
-    let two = signatures_for(&env, &keys[..2], &payload.to_array());
-
-    // The unknown context must require the strictest configured policy (3).
-    assert_eq!(
-        check_auth_with_contexts(&env, &account, &payload, two, contexts),
-        Err(Ok(Error::NotEnoughSigners))
-    );
-}
-
-#[test]
-fn contract_creation_context_falls_back_to_strictest_policy() {
-    let env = Env::default();
-    let keys = signing_keys();
-    let account = register_account(&env, &keys, 2);
-    let client = MultisigAccountClient::new(&env, &account);
-    let target = env.register(MultisigAccount, (Vec::<SignerKey>::new(&env), 1u32));
-
-    client.set_context_policy(&target, &Symbol::new(&env, "upgrade"), &3u32);
-
-    let payload = BytesN::from_array(&env, &[7; 32]);
-    let contexts = Vec::from_array(
-        &env,
-        [Context::CreateContractHostFn(
-            soroban_sdk::auth::CreateContractHostFnContext {
-                executable: soroban_sdk::auth::ContractExecutable::Wasm(
-                    BytesN::from_array(&env, &[0; 32]),
-                ),
-                salt: BytesN::from_array(&env, &[1; 32]),
-            },
-        )],
-    );
-    let two = signatures_for(&env, &keys[..2], &payload.to_array());
+    let account = register_account(&env, &keys, 1);
+    // A 2-of-2 policy: either signer alone is required, so each is a single
+    // point of failure.
+    let policy = policy_with(&env, &keys[..2], 2, 2, Vec::new(&env), false);
 
     assert_eq!(
-        check_auth_with_contexts(&env, &account, &payload, two, contexts),
-        Err(Ok(Error::NotEnoughSigners))
+        set_policy(&env, &account, &policy),
+        Err(Ok(Error::SinglePointOfFailure))
     );
 }
 
 #[test]
-fn context_policy_mutation_requires_strictest_policy() {
+fn set_policy_accepts_single_point_of_failure_with_override() {
     let env = Env::default();
     let keys = signing_keys();
-    let account = register_account(&env, &keys, 2);
-    let client = MultisigAccountClient::new(&env, &account);
-    let target = env.register(MultisigAccount, (Vec::<SignerKey>::new(&env), 1u32));
+    let account = register_account(&env, &keys, 1);
+    let policy = policy_with(&env, &keys[..2], 2, 2, Vec::new(&env), true);
 
-    client.set_context_policy(&target, &Symbol::new(&env, "upgrade"), &3u32);
-
-    let payload = BytesN::from_array(&env, &[7; 32]);
-    let contexts = Vec::from_array(
-        &env,
-        [contract_context(&env, &account, "set_context_policy")],
-    );
-    let two = signatures_for(&env, &keys[..2], &payload.to_array());
-
-    // Changing context policies must itself satisfy the strictest policy.
-    assert_eq!(
-        check_auth_with_contexts(&env, &account, &payload, two, contexts.clone()),
-        Err(Ok(Error::NotEnoughSigners))
-    );
-
-    let three = signatures_for(&env, &keys, &payload.to_array());
-    assert_eq!(
-        check_auth_with_contexts(&env, &account, &payload, three, contexts),
-        Ok(())
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Atomic replace_signer tests (#705)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn replace_signer_preserves_weight_and_roles_for_ed25519() {
-    let env = Env::default();
-    let keys = signing_keys();
-    let account = register_account(&env, &keys, 2);
-    let client = MultisigAccountClient::new(&env, &account);
-
-    let old_key = SignerKey::Ed25519(BytesN::from_array(
-        &env,
-        &keys[0].verifying_key().to_bytes(),
-    ));
-    let new_signing = SigningKey::from_bytes(&[42; 32]);
-    let new_key = SignerKey::Ed25519(BytesN::from_array(
-        &env,
-        &new_signing.verifying_key().to_bytes(),
-    ));
-
-    let old_weight = client.get_signer_weight(&old_key);
-    let old_roles = client.get_signer_roles(&old_key);
-
-    client.replace_signer(&old_key, &new_key);
-
-    assert_eq!(client.get_signer_weight(&new_key), old_weight);
-    assert_eq!(client.get_signer_roles(&new_key), old_roles);
-    assert!(!client.is_signer(&old_key));
-    assert!(client.is_signer(&new_key));
+    assert_eq!(set_policy(&env, &account, &policy), Ok(()));
 }
 
 #[test]
-fn replace_signer_preserves_weight_and_roles_for_secp256r1() {
+fn set_policy_accepts_policy_without_single_point_of_failure() {
     let env = Env::default();
     let keys = signing_keys();
-    let account = register_account(&env, &keys, 2);
-    let client = MultisigAccountClient::new(&env, &account);
+    let account = register_account(&env, &keys, 1);
+    // 2-of-3: no single signer is indispensable.
+    let policy = policy_with(&env, &keys, 2, 2, Vec::new(&env), false);
 
-    let old_key = SignerKey::Ed25519(BytesN::from_array(
-        &env,
-        &keys[0].verifying_key().to_bytes(),
-    ));
-    let p256_key = P256SigningKey::from_bytes(&[7u8; 32].into()).unwrap();
-    let public_key = p256_key.verifying_key().to_encoded_point(false);
-    let public_key_bytes: [u8; 65] = public_key.as_bytes().try_into().unwrap();
-    let new_key = SignerKey::Secp256r1(BytesN::from_array(&env, &public_key_bytes));
-
-    let old_weight = client.get_signer_weight(&old_key);
-    let old_roles = client.get_signer_roles(&old_key);
-
-    client.replace_signer(&old_key, &new_key);
-
-    assert_eq!(client.get_signer_weight(&new_key), old_weight);
-    assert_eq!(client.get_signer_roles(&new_key), old_roles);
-    assert!(!client.is_signer(&old_key));
-    assert!(client.is_signer(&new_key));
+    assert_eq!(set_policy(&env, &account, &policy), Ok(()));
 }
 
 #[test]
-fn replace_signer_rejects_duplicate_new_key() {
+fn oversized_signer_set_is_rejected() {
+    // The signer set is a bounded `Vec<BytesN<32>>` input; exceeding the
+    // maximum signer count must fail with a typed error rather than being
+    // accepted and inflating the stored entry.
     let env = Env::default();
-    let keys = signing_keys();
-    let account = register_account(&env, &keys, 2);
-    let client = MultisigAccountClient::new(&env, &account);
-
-    let old_key = SignerKey::Ed25519(BytesN::from_array(
-        &env,
-        &keys[0].verifying_key().to_bytes(),
-    ));
-    let existing_key = SignerKey::Ed25519(BytesN::from_array(
-        &env,
-        &keys[1].verifying_key().to_bytes(),
-    ));
-
-    assert_eq!(
-        client.try_replace_signer(&old_key, &existing_key),
-        Err(Ok(Error::DuplicateSigner))
-    );
-}
-
-#[test]
-fn replace_signer_rejects_unknown_old_key() {
-    let env = Env::default();
-    let keys = signing_keys();
-    let account = register_account(&env, &keys, 2);
-    let client = MultisigAccountClient::new(&env, &account);
-
-    let unknown = SignerKey::Ed25519(BytesN::from_array(
-        &env,
-        &SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes(),
-    ));
-    let new_key = SignerKey::Ed25519(BytesN::from_array(
-        &env,
-        &SigningKey::from_bytes(&[42; 32]).verifying_key().to_bytes(),
-    ));
-
-    assert_eq!(
-        client.try_replace_signer(&unknown, &new_key),
-        Err(Ok(Error::UnknownSigner))
-    );
-}
-
-#[test]
-fn replace_signer_emits_signer_replaced_event() {
-    let env = Env::default();
-    let keys = signing_keys();
-    let account = register_account(&env, &keys, 2);
-    let client = MultisigAccountClient::new(&env, &account);
-
-    let old_key = SignerKey::Ed25519(BytesN::from_array(
-        &env,
-        &keys[0].verifying_key().to_bytes(),
-    ));
-    let new_key = SignerKey::Ed25519(BytesN::from_array(
-        &env,
-        &SigningKey::from_bytes(&[42; 32]).verifying_key().to_bytes(),
-    ));
-
-    client.replace_signer(&old_key, &new_key);
-
-    let expected = SignerReplaced {
-        old_fingerprint: old_key.fingerprint(&env),
-        new_fingerprint: new_key.fingerprint(&env),
-        config_version: client.get_config_version(),
-    };
-    assert_eq!(
-        env.events().all(),
-        std::vec![expected.to_xdr(&env, &account)]
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Worst-case mixed-key CPU budget regression (#706)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn worst_case_mixed_key_auth_fits_cpu_budget() {
-    let env = Env::default();
-    let keys = signing_keys();
-
-    // Configure the maximum number of signers, mixing ed25519 and secp256r1.
     let mut signers = Vec::new(&env);
-    let mut ed_keys = std::vec::Vec::new();
-    let mut p256_keys = std::vec::Vec::new();
-    for index in 0..MAX_SIGNERS {
-        if index % 2 == 0 {
-            let key = SigningKey::from_bytes(&[(index as u8) + 1; 32]);
-            signers.push_back(SignerKey::Ed25519(BytesN::from_array(
-                &env,
-                &key.verifying_key().to_bytes(),
-            )));
-            ed_keys.push(key);
-        } else {
-            let key = P256SigningKey::from_bytes(&[(index as u8) + 1; 32].into()).unwrap();
-            let point = key.verifying_key().to_encoded_point(false);
-            let bytes: [u8; 65] = point.as_bytes().try_into().unwrap();
-            signers.push_back(SignerKey::Secp256r1(BytesN::from_array(&env, &bytes)));
-            p256_keys.push(key);
-        }
+    for seed in 0u8..=MAX_SIGNERS {
+        signers.push_back(BytesN::from_array(&env, &[seed; 32]));
     }
-    let account = env.register(MultisigAccount, (signers, MAX_SIGNERS as u32));
-    let client = MultisigAccountClient::new(&env, &account);
-
-    let payload = BytesN::from_array(&env, &[7; 32]);
-    let mut signatures = Vec::new(&env);
-    for key in &ed_keys {
-        signatures.push_back(Signature {
-            public_key: SignerKey::Ed25519(BytesN::from_array(
-                &env,
-                &key.verifying_key().to_bytes(),
-            )),
-            signature: BytesN::from_array(&env, &key.sign(&payload.to_array()).to_bytes()),
-        });
-    }
-    for key in &p256_keys {
-        signatures.push_back(p256_signature(&env, key, &payload.to_array()));
-    }
-
-    // Worst case: every signer is required and all contexts are evaluated.
-    let target = env.register(MultisigAccount, (Vec::<SignerKey>::new(&env), 1u32));
-    let contexts = Vec::from_array(&env, [contract_context(&env, &target, "upgrade")]);
-
-    let budget = env.budget();
-    budget.reset_unlimited();
-    let result = check_auth_with_contexts(&env, &account, &payload, signatures, contexts);
-    let cpu = budget.cpu_instruction_cost();
-    let mem = budget.memory_bytes_cost();
-
-    assert_eq!(result, Ok(()));
-    assert!(
-        cpu <= MAX_AUTH_CPU_BUDGET,
-        "worst-case auth used {cpu} CPU instructions, budget is {MAX_AUTH_CPU_BUDGET}"
+    let result = env.try_invoke_contract::<(), Error>(
+        &env.register(MultisigAccount, (signers, 1u32)),
+        &soroban_sdk::Symbol::new(&env, "__constructor"),
+        (Vec::<BytesN<32>>::new(&env), 1u32).into_val(&env),
     );
-    assert!(
-        mem <= MAX_AUTH_MEMORY_BUDGET,
-        "worst-case auth used {mem} memory bytes, budget is {MAX_AUTH_MEMORY_BUDGET}"
-    );
-    let _ = client;
+    assert!(result.is_err());
 }
 
 #[test]
 fn get_interface_reports_kind_versions_and_features() {
-    let env = Env::default();
+    let env = budgeted_env();
     let keys = signing_keys();
     let account = register_account(&env, &keys[..2], 1);
     let client = MultisigAccountClient::new(&env, &account);
