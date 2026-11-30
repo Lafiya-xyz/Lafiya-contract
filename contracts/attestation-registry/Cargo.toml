@@ -17,6 +17,7 @@ lafiya-contract-common = { path = "../../crates/lafiya-contract-common" }
 [dev-dependencies]
 lafiya-test-utils = { path = "../../crates/lafiya-test-utils" }
 soroban-sdk = { workspace = true, features = ["testutils"] }
+ed25519-dalek = "3.0.0"
 # Only needed to register the real contract in integration tests. The
 # release build calls attester-registry purely through the #[contractclient]
 # interface in lib.rs, so its contract implementation never links into
@@ -24,6 +25,8 @@ soroban-sdk = { workspace = true, features = ["testutils"] }
 attester-registry = { path = "../attester-registry", features = ["testutils"] }
 facility-registry = { path = "../facility-registry", features = ["testutils"] }
 proptest = "1.11"
+ed25519-dalek = "2"
+serde_json = { workspace = true }
 
 [features]
 testutils = ["soroban-sdk/testutils"]

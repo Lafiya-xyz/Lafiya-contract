@@ -12,83 +12,33 @@ The rustdoc for this version is published alongside the site:
 
 Build it locally with `cargo doc --workspace --no-deps --open`.
 
-## facility-registry
+## Canonical verification read
 
-The `facility_registry` contract tracks enrolled health facilities, their
-affiliations with attesters, and the deactivation lifecycle. The TypeScript
-bindings live in `bindings/facility-registry` and mirror the contract entry
-points; the `lafiya-cli facility` subcommands wrap them with simulation
-previews and JSON output.
+`attestation_registry::get_verification_state(record_hash) -> VerificationState`
+is the canonical on-chain verification read. The other reads are deprecated
+projections of it (listed in `get_interface().deprecated`, see
+[stability policy](stability-policy.md)) and will be removed in a future
+interface version:
 
-### Portable facility identifiers
-
-Facilities are canonically identified by a portable `FacilityId`:
-
-```
-FacilityId = BytesN<32> = H(domain || jurisdiction || issuing_authority || facility_code)
-```
-
-where `H` is SHA-256 and `domain` is the fixed ASCII string
-`"lafiya.facility.v1"`. The canonicalization rules and test vectors are
-documented in `docs/specs/` (canonical facility ID spec). The portable ID is
-stable across re-genesis (ADR-0016), multi-jurisdiction deployments
-(ADR-0020), and federation, and is the identifier embedded in QR payloads and
-verifiable credentials.
-
-The contract supports:
-
-- `get_facility_by_portable_id(id: FacilityId) -> Option<Facility>` — lookup by
-  portable ID.
-- `get_facility_by_code_hash(code_hash: BytesN<32>) -> Option<Facility>` —
-  lookup by the hash of the external facility code.
-- `get_facility(id: u64) -> Option<Facility>` — the legacy sequential `u64`
-  alias, retained for backward compatibility during migration. New code should
-  prefer the portable ID; the `u64` is a local alias only and must not be
-  embedded in QR payloads or VCs.
-
-### Affiliation-period history (paginated)
-
-Affiliation periods are stored in fixed-size pages keyed by
-`AffiliationPage(facility, attester, page_no)`, with a small header holding the
-latest period so that `is_affiliated` is O(1). No single storage entry grows
-without bound, regardless of how many affiliate/disaffiliate cycles occur.
-
-- `get_affiliation_periods(facility, attester, cursor: Option<u32>, limit: u32) -> AffiliationPeriodPage`
-  — returns a bounded page of affiliation periods. `cursor` is the page number
-  to start from (`None` starts at page 0); `limit` caps the number of periods
-  returned. The result includes `next_cursor: Option<u32>` which is `None` when
-  the last page has been reached. Callers should iterate until `next_cursor`
-  is `None`.
-- `was_affiliated_at(facility, attester, timestamp: u64) -> bool` — binary
-  searches the pages, so read cost is O(log n) storage entries.
-
-The TypeScript bindings expose the same pagination shape
-(`getAffiliationPeriods(facility, attester, cursor?, limit)` returning
-`{ periods, nextCursor }`), and the CLI command
-`lafiya-cli facility list-affiliations` accepts `--cursor` and `--limit`.
-
-### Deactivation semantics
-
-`deactivate_facility` records a `deactivation_reason` code and a timestamp:
-
-| Code | Meaning |
+| Deprecated read | Projection of `get_verification_state` |
 | --- | --- |
-| `closed` | Facility closed. |
-| `licence_lapsed` | Facility licence lapsed. |
-| `fraud` | Facility is untrusted (fraud). |
+| `get_record_status` | Same state, with `Disputed` collapsed into `Verified` |
+| `get_attester_attestation_status` | Per-attester view: `Verified`/`Disputed` -> `Active`, otherwise the same state |
+| `get_attestation_status` | `None` exactly when the state is `NeverAttested`, `Withdrawn` or `Revoked`; otherwise adds the stored expiry |
+| `is_verified` | `false` unless the state is `Verified` or `Disputed`; further requires the stored expiry not to have passed and the attester to be active |
+| `is_attestation_trusted` | `false` when the state is `NeverAttested`, `Withdrawn` or `Revoked`; otherwise checks the attester trust cutoff |
 
-The reason code and timestamp are stored on the facility and emitted in the
-deactivation event. `reactivate_facility` clears the active deactivation.
+`get_verification_state` does not evaluate expiry or attester status. A
+verifier combines it with the attestation expiry and the attester-registry
+status as described in [the verification model](specs/verification-model.md).
+`conformance_test.rs` asserts every projection over the conformance corpus.
 
-Verification of facility-scoped attestations (`attest_with_scope`) follows
-these rules, mirroring attester compromise windows:
+### Attestation expiry
 
-- Attestations made **before** deactivation remain valid for `closed` and
-  `licence_lapsed`.
-- For `fraud`, attestations made before the deactivation timestamp are marked
-  `facility_untrusted` from that timestamp onward.
-
-This model is implemented in the contract read path and in both SDKs, and is
-covered by conformance vectors (see `docs/specs/` and the conformance suite).
-The Rust model and the TypeScript SDK agree with the contract on these
-outcomes.
+The patient-selected expiry passed to `consent_attestation` must satisfy
+`now < attestation_expires_at <= now + get_max_attestation_age()`, otherwise the
+call fails with `InvalidAttestationExpiry` (code 17). At `attest` time the
+stored expiry is `min(patient_expiry, attested_at + max_age)`, using the max age
+in force then; it is reported as `expires_at` in `AttestationRecorded`. Later
+`set_max_attestation_age` calls are prospective and emit
+`MaxAttestationAgeChanged { old, new }`.

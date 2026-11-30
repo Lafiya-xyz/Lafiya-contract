@@ -142,7 +142,7 @@ pub struct Requirement {
 
 pub const ATTESTER_REGISTRY: Requirement = Requirement {
     contract_kind: "lafiya_attester_registry",
-    min_interface_version: 1,
+    min_interface_version: 2,
 };
 
 pub const ATTESTATION_REGISTRY: Requirement = Requirement {
@@ -152,449 +152,28 @@ pub const ATTESTATION_REGISTRY: Requirement = Requirement {
 
 pub const INCENTIVE_POOL: Requirement = Requirement {
     contract_kind: "lafiya_incentive_pool",
-    min_interface_version: 1,
+    min_interface_version: 2,
 };
 
-pub const FACILITY_REGISTRY: Requirement = Requirement {
-    contract_kind: "lafiya_facility_registry",
-    min_interface_version: 1,
-};
+/// Feature flag: attester-registry exposes `bond_reconcile()` and includes the
+/// bond accounting invariant in `check_invariants()`.
+pub const FEATURE_BOND_RECONCILE: &str = "bond_reconcile";
 
-/// Deactivation reason codes accepted by `facility deactivate --reason`.
-///
-/// Mirrors the contract's `deactivation_reason` codes. `fraud` additionally
-/// marks attestations made at the facility as `facility_untrusted`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeactivationReason {
-    Closed,
-    LicenceLapsed,
-    Fraud,
-}
+/// Feature flag: attester-registry exposes permissionless `try_promote()` with
+/// a versioned probation policy.
+pub const FEATURE_PROBATION_PROMOTION: &str = "probation_promotion";
 
-impl DeactivationReason {
-    /// Wire code stored and emitted by the contract.
-    pub fn code(self) -> &'static str {
-        match self {
-            DeactivationReason::Closed => "closed",
-            DeactivationReason::LicenceLapsed => "licence_lapsed",
-            DeactivationReason::Fraud => "fraud",
-        }
+/// Feature flag: incentive-pool supports vesting grants (`claim_vested`,
+/// `forfeit`) with reserved vesting liabilities in its solvency accounting.
+pub const FEATURE_VESTING: &str = "vesting";
+
+/// Features this CLI build knows how to drive, per contract kind.
+pub fn required_features(req: Requirement) -> &'static [&'static str] {
+    match req.contract_kind {
+        "lafiya_attester_registry" => &[FEATURE_BOND_RECONCILE, FEATURE_PROBATION_PROMOTION],
+        "lafiya_incentive_pool" => &[FEATURE_VESTING],
+        _ => &[],
     }
-
-    /// Parse a wire code (also accepts the hyphenated spelling).
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "closed" => Ok(DeactivationReason::Closed),
-            "licence_lapsed" | "licence-lapsed" => Ok(DeactivationReason::LicenceLapsed),
-            "fraud" => Ok(DeactivationReason::Fraud),
-            other => Err(format!(
-                "invalid --reason {other:?}; expected one of closed, licence_lapsed, fraud"
-            )),
-        }
-    }
-}
-
-/// Arguments for `facility enroll`: register a facility under a portable ID.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FacilityEnrollArgs {
-    /// Hex-encoded 32-byte portable `FacilityId`.
-    pub facility_id: String,
-    /// Jurisdiction code used in the canonical ID derivation.
-    pub jurisdiction: String,
-    /// Issuing authority code used in the canonical ID derivation.
-    pub issuing_authority: String,
-    /// External facility code (e.g. national registry code or licence number).
-    pub facility_code: String,
-    /// Hex-encoded operator/admin public key authorizing enrollment.
-    pub operator: String,
-}
-
-impl FacilityEnrollArgs {
-    /// Parse `facility enroll <facility_id> --jurisdiction <j> --issuing-authority <a>
-    /// --facility-code <c> --operator <key>`.
-    pub fn parse(args: &[String]) -> Result<Self, String> {
-        let mut facility_id: Option<String> = None;
-        let mut jurisdiction: Option<String> = None;
-        let mut issuing_authority: Option<String> = None;
-        let mut facility_code: Option<String> = None;
-        let mut operator: Option<String> = None;
-        let mut i = 0;
-        while i < args.len() {
-            let arg = &args[i];
-            let mut take_value = |name: &str| -> Result<String, String> {
-                args.get(i + 1)
-                    .cloned()
-                    .ok_or_else(|| format!("{name} requires a value"))
-            };
-            match arg.as_str() {
-                "--jurisdiction" => {
-                    jurisdiction = Some(take_value("--jurisdiction")?);
-                    i += 2;
-                }
-                "--issuing-authority" => {
-                    issuing_authority = Some(take_value("--issuing-authority")?);
-                    i += 2;
-                }
-                "--facility-code" => {
-                    facility_code = Some(take_value("--facility-code")?);
-                    i += 2;
-                }
-                "--operator" => {
-                    operator = Some(take_value("--operator")?);
-                    i += 2;
-                }
-                other if other.starts_with("--") => {
-                    return Err(format!("unknown flag {other}"));
-                }
-                other => {
-                    if facility_id.is_some() {
-                        return Err(format!("unexpected extra argument {other}"));
-                    }
-                    facility_id = Some(other.to_string());
-                    i += 1;
-                }
-            }
-        }
-        let facility_id =
-            facility_id.ok_or_else(|| "facility enroll requires <facility_id>".to_string())?;
-        let jurisdiction = jurisdiction
-            .ok_or_else(|| "facility enroll requires --jurisdiction <j>".to_string())?;
-        let issuing_authority = issuing_authority
-            .ok_or_else(|| "facility enroll requires --issuing-authority <a>".to_string())?;
-        let facility_code = facility_code
-            .ok_or_else(|| "facility enroll requires --facility-code <c>".to_string())?;
-        let operator =
-            operator.ok_or_else(|| "facility enroll requires --operator <key>".to_string())?;
-        Ok(Self {
-            facility_id,
-            jurisdiction,
-            issuing_authority,
-            facility_code,
-            operator,
-        })
-    }
-}
-
-/// Arguments for `facility deactivate`: reason code plus effective timestamp.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FacilityDeactivateArgs {
-    /// Hex-encoded 32-byte portable `FacilityId`.
-    pub facility_id: String,
-    /// Deactivation reason code.
-    pub reason: DeactivationReason,
-    /// Ledger timestamp (seconds) at which the deactivation takes effect.
-    pub effective_at: u64,
-    /// Hex-encoded operator/admin public key authorizing the change.
-    pub operator: String,
-}
-
-impl FacilityDeactivateArgs {
-    /// Parse `facility deactivate <facility_id> --reason <code> --effective-at <ts>
-    /// --operator <key>`.
-    pub fn parse(args: &[String]) -> Result<Self, String> {
-        let mut facility_id: Option<String> = None;
-        let mut reason: Option<DeactivationReason> = None;
-        let mut effective_at: Option<u64> = None;
-        let mut operator: Option<String> = None;
-        let mut i = 0;
-        while i < args.len() {
-            let arg = &args[i];
-            let mut take_value = |name: &str| -> Result<String, String> {
-                args.get(i + 1)
-                    .cloned()
-                    .ok_or_else(|| format!("{name} requires a value"))
-            };
-            match arg.as_str() {
-                "--reason" => {
-                    reason = Some(DeactivationReason::parse(&take_value("--reason")?)?);
-                    i += 2;
-                }
-                "--effective-at" => {
-                    let value = take_value("--effective-at")?;
-                    let parsed = value
-                        .parse::<u64>()
-                        .map_err(|e| format!("invalid --effective-at value {value:?}: {e}"))?;
-                    effective_at = Some(parsed);
-                    i += 2;
-                }
-                "--operator" => {
-                    operator = Some(take_value("--operator")?);
-                    i += 2;
-                }
-                other if other.starts_with("--") => {
-                    return Err(format!("unknown flag {other}"));
-                }
-                other => {
-                    if facility_id.is_some() {
-                        return Err(format!("unexpected extra argument {other}"));
-                    }
-                    facility_id = Some(other.to_string());
-                    i += 1;
-                }
-            }
-        }
-        let facility_id =
-            facility_id.ok_or_else(|| "facility deactivate requires <facility_id>".to_string())?;
-        let reason =
-            reason.ok_or_else(|| "facility deactivate requires --reason <code>".to_string())?;
-        let effective_at = effective_at
-            .ok_or_else(|| "facility deactivate requires --effective-at <ts>".to_string())?;
-        let operator =
-            operator.ok_or_else(|| "facility deactivate requires --operator <key>".to_string())?;
-        Ok(Self {
-            facility_id,
-            reason,
-            effective_at,
-            operator,
-        })
-    }
-}
-
-/// Arguments for `facility reactivate`: clear a prior deactivation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FacilityReactivateArgs {
-    /// Hex-encoded 32-byte portable `FacilityId`.
-    pub facility_id: String,
-    /// Hex-encoded operator/admin public key authorizing the change.
-    pub operator: String,
-}
-
-impl FacilityReactivateArgs {
-    /// Parse `facility reactivate <facility_id> --operator <key>`.
-    pub fn parse(args: &[String]) -> Result<Self, String> {
-        let mut facility_id: Option<String> = None;
-        let mut operator: Option<String> = None;
-        let mut i = 0;
-        while i < args.len() {
-            let arg = &args[i];
-            match arg.as_str() {
-                "--operator" => {
-                    operator = Some(
-                        args.get(i + 1)
-                            .cloned()
-                            .ok_or_else(|| "--operator requires a value".to_string())?,
-                    );
-                    i += 2;
-                }
-                other if other.starts_with("--") => {
-                    return Err(format!("unknown flag {other}"));
-                }
-                other => {
-                    if facility_id.is_some() {
-                        return Err(format!("unexpected extra argument {other}"));
-                    }
-                    facility_id = Some(other.to_string());
-                    i += 1;
-                }
-            }
-        }
-        let facility_id =
-            facility_id.ok_or_else(|| "facility reactivate requires <facility_id>".to_string())?;
-        let operator =
-            operator.ok_or_else(|| "facility reactivate requires --operator <key>".to_string())?;
-        Ok(Self {
-            facility_id,
-            operator,
-        })
-    }
-}
-
-/// Arguments for `facility affiliate` / `facility disaffiliate`: link an
-/// attester to a facility.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FacilityAffiliationArgs {
-    /// Hex-encoded 32-byte portable `FacilityId`.
-    pub facility_id: String,
-    /// Hex-encoded attester public key being affiliated/disaffiliated.
-    pub attester: String,
-    /// Hex-encoded operator/admin public key authorizing the change.
-    pub operator: String,
-}
-
-impl FacilityAffiliationArgs {
-    /// Parse `<facility_id> --attester <key> --operator <key>`.
-    pub fn parse(args: &[String], command: &str) -> Result<Self, String> {
-        let mut facility_id: Option<String> = None;
-        let mut attester: Option<String> = None;
-        let mut operator: Option<String> = None;
-        let mut i = 0;
-        while i < args.len() {
-            let arg = &args[i];
-            let mut take_value = |name: &str| -> Result<String, String> {
-                args.get(i + 1)
-                    .cloned()
-                    .ok_or_else(|| format!("{name} requires a value"))
-            };
-            match arg.as_str() {
-                "--attester" => {
-                    attester = Some(take_value("--attester")?);
-                    i += 2;
-                }
-                "--operator" => {
-                    operator = Some(take_value("--operator")?);
-                    i += 2;
-                }
-                other if other.starts_with("--") => {
-                    return Err(format!("unknown flag {other}"));
-                }
-                other => {
-                    if facility_id.is_some() {
-                        return Err(format!("unexpected extra argument {other}"));
-                    }
-                    facility_id = Some(other.to_string());
-                    i += 1;
-                }
-            }
-        }
-        let facility_id = facility_id
-            .ok_or_else(|| format!("facility {command} requires <facility_id>"))?;
-        let attester = attester
-            .ok_or_else(|| format!("facility {command} requires --attester <key>"))?;
-        let operator = operator
-            .ok_or_else(|| format!("facility {command} requires --operator <key>"))?;
-        Ok(Self {
-            facility_id,
-            attester,
-            operator,
-        })
-    }
-}
-
-/// Arguments for `facility show`: read a facility record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FacilityShowArgs {
-    /// Hex-encoded 32-byte portable `FacilityId`.
-    pub facility_id: String,
-}
-
-impl FacilityShowArgs {
-    /// Parse `facility show <facility_id>`.
-    pub fn parse(args: &[String]) -> Result<Self, String> {
-        let mut facility_id: Option<String> = None;
-        for arg in args {
-            if arg.starts_with("--") {
-                return Err(format!("unknown flag {arg}"));
-            }
-            if facility_id.is_some() {
-                return Err(format!("unexpected extra argument {arg}"));
-            }
-            facility_id = Some(arg.clone());
-        }
-        let facility_id =
-            facility_id.ok_or_else(|| "facility show requires <facility_id>".to_string())?;
-        Ok(Self { facility_id })
-    }
-}
-
-/// Arguments for `facility list-affiliations`: list attesters linked to a
-/// facility, with optional pagination.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FacilityListAffiliationsArgs {
-    /// Hex-encoded 32-byte portable `FacilityId`.
-    pub facility_id: String,
-    /// Optional page cursor (opaque, contract-defined).
-    pub cursor: Option<String>,
-    /// Optional page size.
-    pub limit: Option<u32>,
-}
-
-impl FacilityListAffiliationsArgs {
-    /// Parse `facility list-affiliations <facility_id> [--cursor <c>] [--limit <n>]`.
-    pub fn parse(args: &[String]) -> Result<Self, String> {
-        let mut facility_id: Option<String> = None;
-        let mut cursor: Option<String> = None;
-        let mut limit: Option<u32> = None;
-        let mut i = 0;
-        while i < args.len() {
-            let arg = &args[i];
-            let mut take_value = |name: &str| -> Result<String, String> {
-                args.get(i + 1)
-                    .cloned()
-                    .ok_or_else(|| format!("{name} requires a value"))
-            };
-            match arg.as_str() {
-                "--cursor" => {
-                    cursor = Some(take_value("--cursor")?);
-                    i += 2;
-                }
-                "--limit" => {
-                    let value = take_value("--limit")?;
-                    let parsed = value
-                        .parse::<u32>()
-                        .map_err(|e| format!("invalid --limit value {value:?}: {e}"))?;
-                    limit = Some(parsed);
-                    i += 2;
-                }
-                other if other.starts_with("--") => {
-                    return Err(format!("unknown flag {other}"));
-                }
-                other => {
-                    if facility_id.is_some() {
-                        return Err(format!("unexpected extra argument {other}"));
-                    }
-                    facility_id = Some(other.to_string());
-                    i += 1;
-                }
-            }
-        }
-        let facility_id = facility_id
-            .ok_or_else(|| "facility list-affiliations requires <facility_id>".to_string())?;
-        Ok(Self {
-            facility_id,
-            cursor,
-            limit,
-        })
-    }
-}
-
-/// Simulation preview for a state-changing facility command.
-///
-/// The CLI runs the invocation through `stellar contract invoke --simulate`
-/// first and prints this shape; `--execute` then submits for real.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FacilitySimulationPreview {
-    /// Whether the simulated invocation would succeed.
-    pub success: bool,
-    /// Human-readable error when `success` is false.
-    #[serde(default)]
-    pub error: Option<String>,
-    /// Estimated resource fee in stroops, when reported.
-    #[serde(default)]
-    pub fee_stroops: Option<u64>,
-    /// Decoded return value of the simulated call, when any.
-    #[serde(default)]
-    pub result: Option<serde_json::Value>,
-}
-
-/// JSON output shape for `facility show`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FacilityRecord {
-    /// Hex-encoded 32-byte portable `FacilityId`.
-    pub facility_id: String,
-    /// Legacy sequential u64 alias, retained for compatibility.
-    #[serde(default)]
-    pub legacy_id: Option<u64>,
-    pub jurisdiction: String,
-    pub issuing_authority: String,
-    pub facility_code: String,
-    pub operator: String,
-    pub active: bool,
-    /// Reason code when inactive (`closed`, `licence_lapsed`, `fraud`).
-    #[serde(default)]
-    pub deactivation_reason: Option<String>,
-    /// Ledger timestamp of the deactivation, when inactive.
-    #[serde(default)]
-    pub deactivated_at: Option<u64>,
-}
-
-/// JSON output shape for `facility list-affiliations`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FacilityAffiliations {
-    /// Hex-encoded attester public keys currently affiliated.
-    pub attesters: Vec<String>,
-    /// Opaque cursor for the next page, when more results exist.
-    #[serde(default)]
-    pub next_cursor: Option<String>,
 }
 
 /// Check the raw `get_interface` output against `req`.
@@ -628,6 +207,19 @@ pub fn negotiate(
             info.interface_version, req.min_interface_version
         ));
     }
+    let missing: Vec<&str> = required_features(req)
+        .iter()
+        .copied()
+        .filter(|f| !info.supports(f))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "contract {contract_id} ({}) is missing required feature(s): {}; \
+             upgrade the contract or use an older CLI",
+            info.contract_kind,
+            missing.join(", ")
+        ));
+    }
     Ok(info)
 }
 
@@ -635,15 +227,43 @@ pub fn negotiate(
 mod tests {
     use super::*;
 
-    const NEW: &str = r#"{"contract_kind":"lafiya_attester_registry","interface_version":1,
-        "features":["pause","roles"],"schema_version":2,"event_version":1}"#;
+    const NEW: &str = r#"{"contract_kind":"lafiya_attester_registry","interface_version":2,
+        "features":["pause","roles","bond_reconcile","probation_promotion"],
+        "schema_version":2,"event_version":1}"#;
+
+    const POOL: &str = r#"{"contract_kind":"lafiya_incentive_pool","interface_version":2,
+        "features":["pause","vesting"],"schema_version":2,"event_version":1}"#;
 
     #[test]
     fn accepts_current_contract_and_reports_features() {
         let info = negotiate("CDX", Some(NEW), ATTESTER_REGISTRY).unwrap();
-        assert_eq!(info.interface_version, 1);
+        assert_eq!(info.interface_version, 2);
         assert!(info.supports("pause"));
+        assert!(info.supports(FEATURE_BOND_RECONCILE));
         assert!(!info.supports("attest_many"));
+    }
+
+    #[test]
+    fn accepts_pool_with_vesting() {
+        let info = negotiate("CDX", Some(POOL), INCENTIVE_POOL).unwrap();
+        assert!(info.supports(FEATURE_VESTING));
+    }
+
+    #[test]
+    fn rejects_contract_missing_required_features() {
+        let old = r#"{"contract_kind":"lafiya_attester_registry","interface_version":2,
+            "features":["pause","roles"],"schema_version":2,"event_version":1}"#;
+        let err = negotiate("CDX", Some(old), ATTESTER_REGISTRY).unwrap_err();
+        assert!(err.contains(FEATURE_BOND_RECONCILE), "{err}");
+        assert!(err.contains(FEATURE_PROBATION_PROMOTION), "{err}");
+    }
+
+    #[test]
+    fn rejects_pool_without_vesting() {
+        let old = r#"{"contract_kind":"lafiya_incentive_pool","interface_version":2,
+            "features":["pause"],"schema_version":2,"event_version":1}"#;
+        let err = negotiate("CDX", Some(old), INCENTIVE_POOL).unwrap_err();
+        assert!(err.contains(FEATURE_VESTING), "{err}");
     }
 
     #[test]
@@ -659,7 +279,7 @@ mod tests {
             ..ATTESTER_REGISTRY
         };
         let err = negotiate("CDX", Some(NEW), req).unwrap_err();
-        assert_eq!(err, "contract CDX is interface v1; this CLI requires >= v3");
+        assert_eq!(err, "contract CDX is interface v2; this CLI requires >= v3");
     }
 
     #[test]
