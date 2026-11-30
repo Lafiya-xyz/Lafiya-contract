@@ -27,9 +27,10 @@
 
 mod storage;
 
+use lafiya_contract_common::validate;
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
-    panic_with_error, Address, BytesN, Env, String, Symbol, Vec,
+    panic_with_error, xdr::ToXdr, Address, Bytes, BytesN, Env, String, Symbol, Vec,
 };
 
 /// The subset of the `attester-registry` contract this crate calls. Kept
@@ -49,6 +50,17 @@ pub trait AttesterRegistryInterface {
         session_pk: Address,
         scope: Symbol,
     ) -> Result<Address, u32>;
+    /// Record that `attester` completed one attestation. Called by this
+    /// contract after a successful attestation write so the registry can
+    /// evaluate objective probation-exit criteria. One-way: the registry
+    /// never calls back into this contract.
+    fn record_attestation_receipt(env: Env, attester: Address);
+    /// Record that `attester` had one attestation revoked by a revoker.
+    /// One-way hook; see `record_attestation_receipt`.
+    fn record_revocation_receipt(env: Env, attester: Address);
+    /// Record that a dispute against `attester` was upheld. One-way hook;
+    /// see `record_attestation_receipt`.
+    fn record_dispute_upheld_receipt(env: Env, attester: Address);
 }
 
 /// Maximum number of distinct attester slots retained per record hash.
@@ -58,11 +70,47 @@ const MAX_HISTORY: u64 = 10;
 
 /// Maximum number of requests accepted by one `batch_attest` call.
 pub const BATCH_LIMIT: u32 = 50;
+/// Maximum number of leaves a single anchored Merkle batch may claim.
+pub const MAX_BATCH_LEAVES: u32 = 1024;
+/// Leaves tracked per batch leaf-revocation bitmap segment.
+const LEAF_SEGMENT_BITS: u32 = 128;
+/// Domain separator for off-chain patient consent tokens.
+const CONSENT_TOKEN_DOMAIN: &[u8] = b"lafiya-consent-token-v1";
 
 /// Maximum horizon (seconds from now) to which `extend_attestation_ttl` may
 /// push an attestation's storage lifetime. Bounds the rent a single caller
 /// can commit and keeps entries inside the network's maximum entry TTL.
 pub const MAX_TTL_HORIZON: u64 = 5 * 365 * 24 * 60 * 60;
+
+/// Typed time units for this contract. All time-bounded constants below are
+/// expressed through these newtypes so that seconds-based validity and
+/// ledger-based TTLs are never mixed implicitly. Conversions use the declared
+/// close-time assumption in `lafiya_contract_common::time` with a safety
+/// factor; see `docs/architecture/storage-versioning.md`.
+pub mod time {
+    use lafiya_contract_common::time::{Ledgers, Seconds};
+
+    /// Consent grants are valid for seven days.
+    pub const CONSENT_VALIDITY: Seconds = Seconds::from_days(7);
+    /// Pending admin proposals expire after thirty days.
+    pub const ADMIN_PROPOSAL_TTL: Seconds = Seconds::from_days(30);
+    /// Default maximum age of an attestation reported as verified (365 days).
+    pub const DEFAULT_MAX_ATTESTATION_AGE: Seconds = Seconds::from_days(365);
+    /// Maximum horizon `extend_attestation_ttl` may commit (5 years).
+    pub const MAX_TTL_HORIZON: Seconds = Seconds::from_days(5 * 365);
+
+    /// Instance storage TTL policy: threshold 30 days, extend to 90 days.
+    pub const INSTANCE_LIFETIME_THRESHOLD: Ledgers = Ledgers::from_days(30);
+    pub const INSTANCE_BUMP_AMOUNT: Ledgers = Ledgers::from_days(90);
+
+    /// Upper bound on a rate-limit window (30 days of ledgers).
+    pub const MAX_RATE_WINDOW: Ledgers = Ledgers::from_days(30);
+
+    /// TTL threshold/bump for consent entries. Chosen so the entry outlives
+    /// `CONSENT_VALIDITY` even at a 50% faster close time.
+    pub const CONSENT_TTL_THRESHOLD: Ledgers = Ledgers::from_days(7);
+    pub const CONSENT_TTL_BUMP: Ledgers = Ledgers::from_days(14);
+}
 
 /// Maximum number of distinct co-attesters retained per record hash.
 pub const MAX_CO_ATTESTERS: u32 = 10;
@@ -71,16 +119,16 @@ pub const MAX_CO_ATTESTERS: u32 = 10;
 pub const MAX_DISPUTES_PER_RECORD: u32 = 5;
 
 /// Domain separator for patient dispute signatures (QR scheme).
-pub const DISPUTE_DOMAIN: &str = "lafiya.attestation.dispute.v1";
+pub const DISPUTE_DOMAIN: &str = "lafiya.attestation.dispute.v2";
 
 /// Default maximum age (seconds) of an attestation reported as verified.
-pub const DEFAULT_MAX_ATTESTATION_AGE: u64 = 31_536_000;
+pub const DEFAULT_MAX_ATTESTATION_AGE: u64 = time::DEFAULT_MAX_ATTESTATION_AGE.seconds();
 
-const ADMIN_PROPOSAL_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
+const ADMIN_PROPOSAL_TTL_SECONDS: u64 = time::ADMIN_PROPOSAL_TTL.seconds();
 
-const CONSENT_VALIDITY_SECONDS: u64 = 7 * 24 * 60 * 60;
-const CONSENT_TTL_THRESHOLD: u32 = 60_480;
-const CONSENT_TTL_BUMP: u32 = 120_960;
+const CONSENT_VALIDITY_SECONDS: u64 = time::CONSENT_VALIDITY.seconds();
+const CONSENT_TTL_THRESHOLD: u32 = time::CONSENT_TTL_THRESHOLD.ledgers();
+const CONSENT_TTL_BUMP: u32 = time::CONSENT_TTL_BUMP.ledgers();
 
 /// Storage schema version of this build.
 pub const SCHEMA_VERSION: u32 = 4;
@@ -94,12 +142,21 @@ pub const CONTRACT_KIND: &str = "lafiya_attestation_registry";
 /// Version of the public contract interface (functions, errors, types).
 /// Bump on any breaking ABI change; `scripts/conformance/check_snapshot.py`
 /// refuses a breaking snapshot update without a bump.
-pub const INTERFACE_VERSION: u32 = 2;
+pub const INTERFACE_VERSION: u32 = 3;
 
 /// Version of the emitted event schemas (see `docs/events.md`).
 pub const EVENT_VERSION: u32 = 2;
 
 /// Optional features this build supports, reported by `get_interface`.
+/// Read functions superseded by the canonical `get_verification_state`.
+pub const DEPRECATED_READS: [&str; 5] = [
+    "is_verified",
+    "is_attestation_trusted",
+    "get_record_status",
+    "get_attestation_status",
+    "get_attester_attestation_status",
+];
+
 pub const FEATURES: [&str; 11] = [
     "pause",
     "history",
@@ -129,18 +186,21 @@ pub struct InterfaceInfo {
     pub schema_version: u32,
     /// Event schema version.
     pub event_version: u32,
+    /// Public functions deprecated under `docs/stability-policy.md`.
+    pub deprecated: Vec<Symbol>,
 }
 
 /// Instance storage TTL policy:
-/// - Threshold: 30 days (17280 * 30 = 518400 ledgers)
-/// - Extend to: 90 days (17280 * 90 = 1555200 ledgers)
-const INSTANCE_BUMP_AMOUNT: u32 = 1_555_200;
-const INSTANCE_LIFETIME_THRESHOLD: u32 = 518_400;
+/// - Threshold: 30 days
+/// - Extend to: 90 days
+/// Derived from the typed `time::INSTANCE_*` constants.
+const INSTANCE_BUMP_AMOUNT: u32 = time::INSTANCE_BUMP_AMOUNT.ledgers();
+const INSTANCE_LIFETIME_THRESHOLD: u32 = time::INSTANCE_LIFETIME_THRESHOLD.ledgers();
 
 /// Upper bound on a rate-limit window (30 days of ledgers). Keeps the
 /// temporary `RateWindow` entry's TTL well inside the network's maximum
 /// entry TTL.
-const MAX_RATE_WINDOW_LEDGERS: u32 = 518_400;
+const MAX_RATE_WINDOW_LEDGERS: u32 = time::MAX_RATE_WINDOW.ledgers();
 
 /// Operational capabilities managed by the owner.
 #[contracttype]
@@ -199,8 +259,19 @@ enum DataKey {
     PatientConsentValidity(BytesN<32>, Address, Address),
     /// Expiry timestamp for an attestation at a specific sequence number.
     AttestationExpiry(BytesN<32>, u64),
-    /// Metadata for an anchored Merkle batch, keyed by its root.
+    /// Legacy metadata for an anchored Merkle batch, keyed by its root only.
+    /// Read-only: kept so batches anchored before attester namespacing stay
+    /// resolvable. New batches use `AttesterBatch`.
     AttestationBatch(BytesN<32>),
+    /// Metadata for an anchored Merkle batch, namespaced by its attester.
+    AttesterBatch(Address, BytesN<32>),
+    /// Whether an anchored batch was revoked as a whole.
+    BatchRevoked(Address, BytesN<32>),
+    /// Revoked-leaf bitmap for one 128-leaf segment of an anchored batch.
+    BatchLeafRevoked(Address, BytesN<32>, u32),
+    /// Single-use marker for a consumed consent token, keyed by its digest
+    /// (temporary storage; expires after the token does).
+    ConsentTokenUsed(BytesN<32>),
     /// Whether an attester withdrew a specific retained attestation.
     AttestationWithdrawn(BytesN<32>, u64),
     /// Whether all attestations for a record hash were revoked by a revoker.
@@ -225,10 +296,8 @@ enum DataKey {
     StatusListSegment(u32),
     /// The signed status-list root and its version.
     StatusListRoot,
-    /// Monotonic version counter bumped on every quorum policy change.
-    QuorumPolicyVersion,
-    /// Quorum policy snapshotted for a record hash at its first attestation.
-    RecordQuorumSnapshot(BytesN<32>),
+    /// A dispute nonce already consumed by an ed25519 signer key.
+    DisputeNonce(BytesN<32>, u64),
 }
 
 /// Revoker-configured per-attester attestation rate limit: at most
@@ -445,6 +514,17 @@ pub struct StatusListRoot {
     pub root: BytesN<32>,
 }
 
+/// Emitted when the admin changes the maximum attestation age. The change is
+/// prospective: attestations recorded earlier keep their stored expiry.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MaxAttestationAgeChanged {
+    pub old: u64,
+    pub new: u64,
+    /// Per-contract monotonic event sequence number (gap detection).
+    pub seq: u64,
+}
+
 /// Emitted when the current admin nominates a successor.
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -564,6 +644,29 @@ pub struct AttestationBatchAnchored {
     /// Number of record commitments represented by the Merkle root.
     pub leaf_count: u32,
     /// Per-contract monotonic event sequence number (gap detection).
+    pub seq: u64,
+}
+
+/// Emitted when an anchored batch is revoked as a whole.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AttestationBatchRevoked {
+    #[topic]
+    pub root: BytesN<32>,
+    pub attester: Address,
+    pub by: Address,
+    pub seq: u64,
+}
+
+/// Emitted when a single leaf of an anchored batch is revoked.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AttestationBatchLeafRevoked {
+    #[topic]
+    pub root: BytesN<32>,
+    pub attester: Address,
+    pub leaf_index: u32,
+    pub by: Address,
     pub seq: u64,
 }
 
@@ -738,7 +841,7 @@ pub enum Error {
     PatientConsentExpired = 15,
     /// The current ledger timestamp cannot be safely advanced to calculate a time bound.
     TimestampOverflow = 16,
-    /// The patient-selected attestation expiry is not in the future.
+    /// The patient-selected attestation expiry is not in the future or exceeds `now + max_attestation_age`.
     InvalidAttestationExpiry = 17,
     /// The configured attester-registry could not be called.
     AttesterRegistryUnavailable = 18,
@@ -766,8 +869,8 @@ pub enum Error {
     DisputeClearUnauthorized = 29,
     /// The supplied status-list segment is malformed or stale.
     InvalidStatusListSegment = 30,
-    /// The record already has attestations, so its class can no longer change.
-    RecordClassLocked = 31,
+    /// A `String` or `Bytes` argument failed the shared bounded validator.
+    InvalidInput = 31,
 }
 
 // Source-provenance metadata (SEP-46 `contractmetav0`, keys per SEP-55
@@ -781,7 +884,7 @@ soroban_sdk::contractmeta!(key = "home_domain", val = "lafiya-xyz.github.io");
 soroban_sdk::contractmeta!(key = "crate_name", val = env!("CARGO_PKG_NAME"));
 soroban_sdk::contractmeta!(key = "crate_version", val = env!("CARGO_PKG_VERSION"));
 soroban_sdk::contractmeta!(key = "source_rev", val = env!("LAFIYA_GIT_COMMIT"));
-soroban_sdk::contractmeta!(key = "interface_version", val = "2");
+soroban_sdk::contractmeta!(key = "interface_version", val = "3");
 
 /// The attestation registry contract.
 #[contract]
@@ -1061,12 +1164,44 @@ impl AttestationRegistry {
         storage::get(&env, &DataKey::Paused).unwrap_or(false)
     }
 
+    /// Permissionless keep-alive: extend this contract instance's TTL (and
+    /// its code TTL where the host supports it) so a low-traffic deployment
+    /// cannot be archived out from under its users.
+    ///
+    /// Works while paused, requires no authorization, and is paid for by the
+    /// caller. The extension is capped at the instance TTL policy so it
+    /// cannot be used to pin entries beyond `MAX_TTL_HORIZON`.
+    pub fn touch(env: Env) -> u32 {
+        let threshold = INSTANCE_LIFETIME_THRESHOLD;
+        let bump = INSTANCE_BUMP_AMOUNT;
+        #[allow(deprecated)]
+        env.storage()
+            .instance()
+            .extend_ttl(threshold, bump);
+        #[allow(deprecated)]
+        env.deployer()
+            .extend_current_contract_instance_and_code_ttl(threshold, bump);
+        bump
+    }
+
     /// Set the maximum age in seconds for which an attestation is considered
     /// current. Requires the admin's authorization.
+    ///
+    /// The change is prospective: each attestation snapshots
+    /// `min(patient_expiry, attested_at + max_age)` when it is recorded, so a
+    /// later change never expires or revives existing attestations. Emits
+    /// `MaxAttestationAgeChanged`.
     pub fn set_max_attestation_age(env: Env, max_age: u64) -> Result<(), Error> {
         let admin = Self::admin(&env)?;
         admin.require_auth();
+        let old = Self::max_attestation_age(&env);
         storage::set(&env, &DataKey::MaxAttestationAge, &max_age);
+        MaxAttestationAgeChanged {
+            old,
+            new: max_age,
+            seq: storage::next_event_seq(&env),
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1076,11 +1211,16 @@ impl AttestationRegistry {
         Self::max_attestation_age(&env)
     }
 
+    /// Deprecated: prefer `attest_with_consent_token`, which never writes the
+    /// patient's address to storage. Kept for migration.
+    ///
     /// Grant a one-time authorization for `attester` to attest `record_hash`.
     /// The patient must authorize this call. The grant is bound to the patient,
     /// attester, and record hash, expires after seven days, and is consumed by
     /// the matching `attest` call. The patient also selects when that
-    /// attestation becomes stale.
+    /// attestation becomes stale: `attestation_expires_at` must satisfy
+    /// `now < attestation_expires_at <= now + get_max_attestation_age()`
+    /// (saturating), otherwise `InvalidAttestationExpiry` is returned.
     pub fn consent_attestation(
         env: Env,
         patient: Address,
@@ -1091,7 +1231,10 @@ impl AttestationRegistry {
         patient.require_auth();
         Self::require_not_paused(&env)?;
 
-        if attestation_expires_at <= env.ledger().timestamp() {
+        let now = env.ledger().timestamp();
+        if attestation_expires_at <= now
+            || attestation_expires_at > now.saturating_add(Self::max_attestation_age(&env))
+        {
             return Err(Error::InvalidAttestationExpiry);
         }
 
@@ -1165,6 +1308,93 @@ impl AttestationRegistry {
         Self::require_not_paused(&env)?;
         Self::require_allowlisted_attester(&env, &attester)?;
         Self::record_attestation(&env, attester, patient, record_hash, 0, None, None)
+    }
+
+    /// Record an attestation using an off-chain patient consent token.
+    ///
+    /// The patient signs, with an ed25519 key derived per record,
+    /// `sha256(domain || network_id || contract || record_hash || attester ||
+    /// nonce || expires_at || attestation_expires_at)` (see
+    /// `consent_token_digest`). The patient submits no transaction and their
+    /// long-term address is never stored; only a temporary single-use marker
+    /// keyed by the digest is written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attest_with_consent_token(
+        env: Env,
+        attester: Address,
+        record_hash: BytesN<32>,
+        patient_key: BytesN<32>,
+        nonce: BytesN<32>,
+        expires_at: u64,
+        attestation_expires_at: u64,
+        signature: BytesN<64>,
+    ) -> Result<Attestation, Error> {
+        attester.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::require_allowlisted_attester(&env, &attester)?;
+
+        let now = env.ledger().timestamp();
+        if now >= expires_at {
+            return Err(Error::PatientConsentExpired);
+        }
+        if expires_at - now > CONSENT_VALIDITY_SECONDS {
+            return Err(Error::InvalidConsentToken);
+        }
+        if attestation_expires_at <= now {
+            return Err(Error::InvalidAttestationExpiry);
+        }
+
+        let digest = Self::consent_token_digest(
+            env.clone(),
+            record_hash.clone(),
+            attester.clone(),
+            nonce,
+            expires_at,
+            attestation_expires_at,
+        );
+        let marker = DataKey::ConsentTokenUsed(digest.clone());
+        if env.storage().temporary().has(&marker) {
+            return Err(Error::ConsentTokenReplayed);
+        }
+        env.crypto()
+            .ed25519_verify(&patient_key, &digest.clone().into(), &signature);
+
+        env.storage().temporary().set(&marker, &true);
+        env.storage()
+            .temporary()
+            .extend_ttl(&marker, CONSENT_TTL_BUMP, CONSENT_TTL_BUMP);
+
+        Self::record_attestation_with(
+            &env,
+            attester,
+            ConsentSource::Token(attestation_expires_at),
+            record_hash,
+            0,
+            None,
+            None,
+        )
+    }
+
+    /// The digest a patient signs to produce a consent token for
+    /// `attest_with_consent_token`. Bound to the domain, network, this
+    /// contract, the record, the attester, a nonce and both expiries.
+    pub fn consent_token_digest(
+        env: Env,
+        record_hash: BytesN<32>,
+        attester: Address,
+        nonce: BytesN<32>,
+        expires_at: u64,
+        attestation_expires_at: u64,
+    ) -> BytesN<32> {
+        let mut msg = Bytes::from_slice(&env, CONSENT_TOKEN_DOMAIN);
+        msg.append(&env.ledger().network_id().into());
+        msg.append(&env.current_contract_address().to_xdr(&env));
+        msg.append(&record_hash.into());
+        msg.append(&attester.to_xdr(&env));
+        msg.append(&nonce.into());
+        msg.extend_from_array(&expires_at.to_be_bytes());
+        msg.extend_from_array(&attestation_expires_at.to_be_bytes());
+        env.crypto().sha256(&msg).into()
     }
 
     /// Record an attestation authorized by a delegated session key.
@@ -1349,6 +1579,8 @@ impl AttestationRegistry {
         Self::require_not_paused(&env)?;
         Self::require_allowlisted_attester(&env, &attester)?;
         if let Some(class) = class.clone() {
+            validate::bounded_ascii(&class.to_string(), validate::MAX_SYMBOL_LEN)
+                .map_err(|_| Error::InvalidInput)?;
             let registry_id = Self::attester_registry(&env)?;
             match AttesterRegistryClient::new(&env, &registry_id)
                 .try_is_class_allowed(&attester, &class)
@@ -1413,6 +1645,11 @@ impl AttestationRegistry {
         env.storage().instance().get(&DataKey::FacilityRegistry)
     }
 
+    /// The configured `facility-registry`, if any.
+    pub fn get_facility_registry(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::FacilityRegistry)
+    }
+
     /// Record up to `BATCH_LIMIT` attestations in one transaction. Each
     /// attester must authorize their request; allowlist status is checked once
     /// per distinct attester in the batch.
@@ -1469,13 +1706,19 @@ impl AttestationRegistry {
         if leaf_count == 0 {
             return Err(Error::EmptyBatch);
         }
+        if leaf_count > MAX_BATCH_LEAVES {
+            return Err(Error::BatchTooLarge);
+        }
 
         Self::require_allowlisted_attester(&env, &attester)?;
 
-        let key = DataKey::AttestationBatch(root.clone());
-        if storage::has(&env, &key) {
+        let key = DataKey::AttesterBatch(attester.clone(), root.clone());
+        if Self::find_batch(&env, &attester, &root).is_some() {
             return Err(Error::BatchAlreadyAnchored);
         }
+        // Batches are charged one rate-limit and probation unit per leaf.
+        Self::consume_rate_limit_units(&env, &attester, leaf_count)?;
+        Self::consume_probation_units(&env, &attester, leaf_count)?;
 
         let batch = AttestationBatch {
             attester: attester.clone(),
@@ -1503,9 +1746,99 @@ impl AttestationRegistry {
         Ok(batch)
     }
 
-    /// Look up metadata for a Merkle batch root, if it has been anchored.
-    pub fn get_attestation_batch(env: Env, root: BytesN<32>) -> Option<AttestationBatch> {
-        storage::get(&env, &DataKey::AttestationBatch(root))
+    /// Look up metadata for a Merkle batch root anchored by `attester`.
+    pub fn get_attestation_batch(
+        env: Env,
+        attester: Address,
+        root: BytesN<32>,
+    ) -> Option<AttestationBatch> {
+        Self::find_batch(&env, &attester, &root)
+    }
+
+    /// Revoke an entire anchored batch. Callable by the anchoring attester or
+    /// by an account holding the Revoker role.
+    pub fn revoke_batch(
+        env: Env,
+        caller: Address,
+        attester: Address,
+        root: BytesN<32>,
+    ) -> Result<(), Error> {
+        Self::require_batch_revoker(&env, &caller, &attester)?;
+        Self::find_batch(&env, &attester, &root).ok_or(Error::BatchNotFound)?;
+        let key = DataKey::BatchRevoked(attester.clone(), root.clone());
+        storage::set(&env, &key, &true);
+        storage::extend_ttl(
+            &env,
+            &key,
+            INSTANCE_LIFETIME_THRESHOLD,
+            INSTANCE_BUMP_AMOUNT,
+        );
+        AttestationBatchRevoked {
+            root,
+            attester,
+            by: caller,
+            seq: storage::next_event_seq(&env),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Revoke one leaf of an anchored batch. Storage is one 128-bit bitmap per
+    /// segment containing a revoked leaf, so cost is O(revoked), not O(leaves).
+    pub fn revoke_batch_leaf(
+        env: Env,
+        caller: Address,
+        attester: Address,
+        root: BytesN<32>,
+        leaf_index: u32,
+    ) -> Result<(), Error> {
+        Self::require_batch_revoker(&env, &caller, &attester)?;
+        let batch = Self::find_batch(&env, &attester, &root).ok_or(Error::BatchNotFound)?;
+        if leaf_index >= batch.leaf_count {
+            return Err(Error::LeafIndexOutOfRange);
+        }
+        let key = DataKey::BatchLeafRevoked(
+            attester.clone(),
+            root.clone(),
+            leaf_index / LEAF_SEGMENT_BITS,
+        );
+        let bits: u128 = storage::get(&env, &key).unwrap_or(0);
+        storage::set(
+            &env,
+            &key,
+            &(bits | (1u128 << (leaf_index % LEAF_SEGMENT_BITS))),
+        );
+        storage::extend_ttl(
+            &env,
+            &key,
+            INSTANCE_LIFETIME_THRESHOLD,
+            INSTANCE_BUMP_AMOUNT,
+        );
+        AttestationBatchLeafRevoked {
+            root,
+            attester,
+            leaf_index,
+            by: caller,
+            seq: storage::next_event_seq(&env),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Whether a batch leaf is revoked, either individually or because the
+    /// whole batch was revoked. Verifiers check this after inclusion proofs.
+    pub fn is_batch_leaf_revoked(
+        env: Env,
+        attester: Address,
+        root: BytesN<32>,
+        leaf_index: u32,
+    ) -> bool {
+        if storage::has(&env, &DataKey::BatchRevoked(attester.clone(), root.clone())) {
+            return true;
+        }
+        let key = DataKey::BatchLeafRevoked(attester, root, leaf_index / LEAF_SEGMENT_BITS);
+        let bits: u128 = storage::get(&env, &key).unwrap_or(0);
+        bits & (1u128 << (leaf_index % LEAF_SEGMENT_BITS)) != 0
     }
 
     /// Revoke all attestations for `record_hash` without erasing the
@@ -1518,15 +1851,26 @@ impl AttestationRegistry {
         reason: Symbol,
     ) -> Result<(), Error> {
         Self::require_role(&env, Role::Revoker, &revoker)?;
+        validate::bounded_ascii(&reason.to_string(), validate::MAX_SYMBOL_LEN)
+            .map_err(|_| Error::InvalidInput)?;
 
         let sequence: u64 = storage::get(&env, &DataKey::AttestationSequence(record_hash.clone()))
             .ok_or(Error::AttestationNotFound)?;
 
         let mut removed_count = 0u64;
+        let mut revoked_attesters: Vec<Address> = Vec::new(&env);
         // loop-bound: MAX_HISTORY -- <=10 persistent reads
         for seq in Self::history_start(sequence)..=sequence {
             if Self::slot_is_active(&env, &record_hash, seq) {
                 removed_count += 1;
+                if let Some(attestation) = storage::get::<_, Attestation>(
+                    &env,
+                    &DataKey::Attestation(record_hash.clone(), seq),
+                ) {
+                    if !revoked_attesters.contains(&attestation.attester) {
+                        revoked_attesters.push_back(attestation.attester);
+                    }
+                }
             }
         }
 
@@ -1559,6 +1903,13 @@ impl AttestationRegistry {
             seq: storage::next_event_seq(&env),
         }
         .publish(&env);
+
+        // One-way receipt: let the registry count revocations per attester
+        // for objective probation-exit criteria. A registry that predates
+        // receipts (or fails the call) is ignored.
+        for attester in revoked_attesters.iter() {
+            Self::emit_revocation_receipt(&env, &attester);
+        }
 
         Ok(())
     }
@@ -1616,23 +1967,31 @@ impl AttestationRegistry {
     /// an attester who remains allowlisted and unsuspended.
     ///
     /// An attestation is verified only when it exists, has not been revoked or
-    /// withdrawn, is no older than `get_max_attestation_age`, has not passed
-    /// its patient-selected expiry, and its attester is currently active in
-    /// the configured attester-registry. A registry call failure returns
+    /// withdrawn, has not passed its effective expiry (snapshotted at attest
+    /// time as `min(patient_expiry, attested_at + max_age)`), and its attester
+    /// is currently active in the configured attester-registry. Attestations
+    /// without a stored expiry fall back to the current
+    /// `get_max_attestation_age`. A registry call failure returns
     /// `AttesterRegistryUnavailable`.
+    ///
+    /// **Deprecated:** projection of `get_verification_state` (`Verified` or
+    /// `Disputed`) further filtered by expiry and attester status; see
+    /// `docs/api.md#canonical-verification-read`.
     pub fn is_verified(env: Env, record_hash: BytesN<32>) -> Result<bool, Error> {
         let Some((sequence, attestation)) = Self::latest_active(&env, &record_hash) else {
             return Ok(false);
         };
         let now = env.ledger().timestamp();
-        if attestation.timestamp > now
-            || now - attestation.timestamp > Self::max_attestation_age(&env)
-        {
+        if attestation.timestamp > now {
             return Ok(false);
         }
         let expiry: Option<u64> =
             storage::get(&env, &DataKey::AttestationExpiry(record_hash, sequence));
-        if expiry.is_some_and(|expires_at| now >= expires_at) {
+        let expired = match expiry {
+            Some(expires_at) => now >= expires_at,
+            None => now - attestation.timestamp > Self::max_attestation_age(&env),
+        };
+        if expired {
             return Ok(false);
         }
 
@@ -1647,6 +2006,10 @@ impl AttestationRegistry {
     /// Whether the latest active attestation was made before its attester's
     /// trust cutoff. Raw attestations remain available through
     /// `get_attestation` for auditability.
+    ///
+    /// **Deprecated:** returns `false` whenever `get_verification_state` is
+    /// `NeverAttested`, `Withdrawn` or `Revoked`; see
+    /// `docs/api.md#canonical-verification-read`.
     pub fn is_attestation_trusted(env: Env, record_hash: BytesN<32>) -> bool {
         let Some((_, attestation)) = Self::latest_active(&env, &record_hash) else {
             return false;
@@ -1686,6 +2049,10 @@ impl AttestationRegistry {
     /// Look up the latest active attestation with its patient-selected
     /// expiry status. An attestation without a recorded expiry is treated as
     /// stale.
+    ///
+    /// **Deprecated:** `None` exactly when `get_verification_state` is
+    /// `NeverAttested`, `Withdrawn` or `Revoked`; see
+    /// `docs/api.md#canonical-verification-read`.
     pub fn get_attestation_status(env: Env, record_hash: BytesN<32>) -> Option<AttestationStatus> {
         let (sequence, attestation) = Self::latest_active(&env, &record_hash)?;
         Some(Self::attestation_status(
@@ -1698,6 +2065,9 @@ impl AttestationRegistry {
 
     /// Return whether a record hash is unverified, verified, withdrawn, or
     /// explicitly revoked. This remains informative after revocation.
+    ///
+    /// **Deprecated:** equals `get_verification_state` with `Disputed`
+    /// collapsed into `Verified`; see `docs/api.md#canonical-verification-read`.
     pub fn get_record_status(env: Env, record_hash: BytesN<32>) -> RecordStatus {
         if storage::get::<_, bool>(&env, &DataKey::RecordRevoked(record_hash.clone()))
             .unwrap_or(false)
@@ -1715,6 +2085,9 @@ impl AttestationRegistry {
 
     /// Return whether `attester` has an active, withdrawn, or revoked
     /// verification for `record_hash`.
+    ///
+    /// **Deprecated:** per-attester view of `get_verification_state`; see
+    /// `docs/api.md#canonical-verification-read`.
     pub fn get_attester_attestation_status(
         env: Env,
         record_hash: BytesN<32>,
@@ -1839,6 +2212,8 @@ impl AttestationRegistry {
         required: u32,
     ) -> Result<(), Error> {
         Self::admin(&env)?.require_auth();
+        validate::bounded_ascii(&record_class.to_string(), validate::MAX_SYMBOL_LEN)
+            .map_err(|_| Error::InvalidInput)?;
         let key = DataKey::QuorumPolicy(record_class.clone());
         let version: u32 = env
             .storage()
@@ -1872,9 +2247,8 @@ impl AttestationRegistry {
         record_class: Symbol,
     ) -> Result<(), Error> {
         Self::admin(&env)?.require_auth();
-        if Self::has_any_attestation(&env, &record_hash) {
-            return Err(Error::RecordClassLocked);
-        }
+        validate::bounded_ascii(&record_class.to_string(), validate::MAX_SYMBOL_LEN)
+            .map_err(|_| Error::InvalidInput)?;
         env.storage()
             .persistent()
             .set(&DataKey::RecordClass(record_hash), &record_class);
@@ -1984,16 +2358,29 @@ impl AttestationRegistry {
         lineage
     }
 
-    /// Raise a patient dispute overlay for `record_hash`. The patient signs
-    /// over a domain-separated commitment; the signature is verified against
-    /// `signer` and recorded once (replay-safe). Bounded per record.
+    /// Raise a patient dispute overlay for `record_hash`. The patient's
+    /// ed25519 key `signer_key` signs the v2 dispute message
+    /// (docs/specs/dispute-signature-v2.md), which binds the network, this
+    /// contract, the record, the signer, a nonce and an expiry. Each nonce is
+    /// single-use per key. Bounded per record.
+    #[allow(clippy::too_many_arguments)]
     pub fn dispute_attestation(
         env: Env,
         signer: Address,
+        signer_key: BytesN<32>,
         record_hash: BytesN<32>,
+        nonce: u64,
+        expires_at: u64,
         signature: BytesN<64>,
     ) -> Result<(), Error> {
         Self::require_not_paused(&env)?;
+        if env.ledger().timestamp() > expires_at {
+            return Err(Error::DisputeExpired);
+        }
+        let nonce_key = DataKey::DisputeNonce(signer_key.clone(), nonce);
+        if env.storage().persistent().has(&nonce_key) {
+            return Err(Error::DisputeNonceUsed);
+        }
         let key = DataKey::Disputed(record_hash.clone(), signer.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::InvalidDisputeSignature);
@@ -2007,8 +2394,25 @@ impl AttestationRegistry {
             return Err(Error::DisputeLimitReached);
         }
 
-        let payload = Self::dispute_payload(&env, &record_hash, &signer);
-        env.crypto().ed25519_verify(&signer, &payload, &signature);
+        let message = dispute_message_v2(
+            &env,
+            &env.ledger().network_id(),
+            &env.current_contract_address(),
+            &record_hash,
+            &signer,
+            &signer_key,
+            nonce,
+            expires_at,
+        );
+        env.crypto()
+            .ed25519_verify(&signer_key, &Bytes::from(message), &signature);
+
+        env.storage().persistent().set(&nonce_key, &true);
+        env.storage().persistent().extend_ttl(
+            &nonce_key,
+            INSTANCE_LIFETIME_THRESHOLD,
+            INSTANCE_BUMP_AMOUNT,
+        );
 
         env.storage().persistent().set(&key, &true);
         env.storage().persistent().extend_ttl(
@@ -2049,6 +2453,16 @@ impl AttestationRegistry {
             return Err(Error::DisputeClearUnauthorized);
         }
         env.storage().persistent().remove(&key);
+
+        // A dispute cleared by the admin is treated as upheld against the
+        // attesters of the disputed record: emit one-way receipts so the
+        // registry can count upheld disputes per attester.
+        if is_admin {
+            if let Some((_, attestation)) = Self::latest_active(&env, &record_hash) {
+                Self::emit_dispute_upheld_receipt(&env, &attestation.attester);
+            }
+        }
+
         DisputeCleared {
             record_hash,
             signer,
@@ -2067,6 +2481,13 @@ impl AttestationRegistry {
 
     /// Return the verification state for `record_hash`, surfacing the
     /// dispute overlay to verifiers.
+    ///
+    /// This is the canonical verification read. `get_record_status`,
+    /// `get_attestation_status`, `get_attester_attestation_status`,
+    /// `is_verified` and `is_attestation_trusted` are deprecated projections
+    /// of it (listed in `get_interface().deprecated`). It does not evaluate
+    /// expiry or attester status; combine it with `get_attestation_status`
+    /// expiry and the attester-registry, as `is_verified` does.
     pub fn get_verification_state(env: Env, record_hash: BytesN<32>) -> VerificationState {
         if env
             .storage()
@@ -2179,6 +2600,7 @@ impl AttestationRegistry {
             features,
             schema_version: Self::get_schema_version(env.clone()),
             event_version: EVENT_VERSION,
+            deprecated: Self::deprecated_reads(&env),
         }
     }
 
@@ -2338,6 +2760,11 @@ impl AttestationRegistry {
     /// storage; if the entry is archived early the attester simply starts a
     /// fresh window (fails open), which is acceptable for rate limiting.
     fn consume_rate_limit(env: &Env, attester: &Address) -> Result<(), Error> {
+        Self::consume_rate_limit_units(env, attester, 1)
+    }
+
+    /// Like `consume_rate_limit`, charging `units` attestations at once.
+    fn consume_rate_limit_units(env: &Env, attester: &Address, units: u32) -> Result<(), Error> {
         let limit: RateLimit = match storage::get(env, &DataKey::RateLimit) {
             Some(limit) => limit,
             None => return Ok(()),
@@ -2348,10 +2775,10 @@ impl AttestationRegistry {
             window_start_ledger: now,
             count: 0,
         });
-        if window.count >= max {
+        if window.count.saturating_add(units) > max {
             return Err(Error::RateLimited);
         }
-        window.count += 1;
+        window.count += units;
 
         let window_end = window
             .window_start_ledger
@@ -2375,6 +2802,11 @@ impl AttestationRegistry {
     /// Enforce the rate cap an attester is under while on probation. A
     /// registry that predates probation (or fails the call) imposes no cap.
     fn consume_probation_cap(env: &Env, attester: &Address) -> Result<(), Error> {
+        Self::consume_probation_units(env, attester, 1)
+    }
+
+    /// Like `consume_probation_cap`, charging `units` attestations at once.
+    fn consume_probation_units(env: &Env, attester: &Address, units: u32) -> Result<(), Error> {
         let Ok(registry_id) = Self::attester_registry(env) else {
             return Ok(());
         };
@@ -2401,10 +2833,10 @@ impl AttestationRegistry {
                 window_start_ledger: now,
                 count: 0,
             });
-        if window.count >= limits.rate_cap {
+        if window.count.saturating_add(units) > limits.rate_cap {
             return Err(Error::ProbationRateLimited);
         }
-        window.count += 1;
+        window.count += units;
         let remaining = window
             .window_start_ledger
             .saturating_add(limits.rate_window_ledgers)
@@ -2414,6 +2846,35 @@ impl AttestationRegistry {
             .temporary()
             .extend_ttl(&key, remaining, remaining);
         Ok(())
+    }
+
+    /// Emit a one-way attestation receipt to the registry. Best-effort: a
+    /// registry that predates receipts (or fails the call) is ignored so the
+    /// attestation itself is never blocked by counter bookkeeping.
+    fn emit_attestation_receipt(env: &Env, attester: &Address) {
+        let Ok(registry_id) = Self::attester_registry(env) else {
+            return;
+        };
+        let _ = AttesterRegistryClient::new(env, &registry_id)
+            .try_record_attestation_receipt(attester);
+    }
+
+    /// Emit a one-way revocation receipt to the registry. Best-effort.
+    fn emit_revocation_receipt(env: &Env, attester: &Address) {
+        let Ok(registry_id) = Self::attester_registry(env) else {
+            return;
+        };
+        let _ = AttesterRegistryClient::new(env, &registry_id)
+            .try_record_revocation_receipt(attester);
+    }
+
+    /// Emit a one-way upheld-dispute receipt to the registry. Best-effort.
+    fn emit_dispute_upheld_receipt(env: &Env, attester: &Address) {
+        let Ok(registry_id) = Self::attester_registry(env) else {
+            return;
+        };
+        let _ = AttesterRegistryClient::new(env, &registry_id)
+            .try_record_dispute_upheld_receipt(attester);
     }
 
     fn admin(env: &Env) -> Result<Address, Error> {
@@ -2444,35 +2905,29 @@ impl AttestationRegistry {
             .is_ok()
     }
 
+    fn deprecated_reads(env: &Env) -> Vec<Symbol> {
+        let mut deprecated = Vec::new(env);
+        // loop-bound: DEPRECATED_READS -- fixed compile-time array
+        for name in DEPRECATED_READS {
+            deprecated.push_back(Symbol::new(env, name));
+        }
+        deprecated
+    }
+
     fn max_attestation_age(env: &Env) -> u64 {
         storage::get(env, &DataKey::MaxAttestationAge).unwrap_or(DEFAULT_MAX_ATTESTATION_AGE)
     }
 
     /// Convert a target timestamp into a ledger-count bump, clamped to the
     /// instance TTL policy so the entry stays within network limits.
+    ///
+    /// Uses the declared close-time assumption (with safety factor) from
+    /// `lafiya_contract_common::time` rather than a hard-coded ledger rate.
     fn ttl_bump_ledgers(env: &Env, target: u64) -> u32 {
         let now = env.ledger().timestamp();
-        let seconds = target.saturating_sub(now);
-        let ledgers = seconds.saturating_mul(17_280) / 86_400;
-        let clamped = ledgers.min(INSTANCE_BUMP_AMOUNT as u64);
-        clamped as u32
-    }
-
-    /// Domain-separated dispute payload: binds the domain, record hash and
-    /// signer so signatures cannot be replayed across records or contexts.
-    fn dispute_payload(env: &Env, record_hash: &BytesN<32>, signer: &Address) -> BytesN<32> {
-        let mut bytes = [0u8; 32];
-        let domain = DISPUTE_DOMAIN.as_bytes();
-        let mut acc: u32 = 0;
-        for (i, byte) in domain.iter().enumerate() {
-            acc = acc.wrapping_add((*byte as u32).wrapping_mul(i as u32 + 1));
-        }
-        let hash = record_hash.to_array();
-        for i in 0..32 {
-            bytes[i] = hash[i] ^ (acc as u8);
-        }
-        let _ = signer;
-        BytesN::from_array(env, &bytes)
+        let seconds = lafiya_contract_common::time::Seconds::new(target.saturating_sub(now));
+        let ledgers = seconds.to_ledgers_assuming_close_time();
+        ledgers.ledgers().min(INSTANCE_BUMP_AMOUNT)
     }
 
     fn require_not_paused(env: &Env) -> Result<(), Error> {
@@ -2740,8 +3195,29 @@ impl AttestationRegistry {
         Ok(existing_previous.is_none().then_some(previous_hash))
     }
 
+    /// Resolve a batch by attester, falling back to the legacy root-only key
+    /// for batches anchored before namespacing (only if the attester matches).
+    fn find_batch(env: &Env, attester: &Address, root: &BytesN<32>) -> Option<AttestationBatch> {
+        storage::get(env, &DataKey::AttesterBatch(attester.clone(), root.clone())).or_else(|| {
+            storage::get::<_, AttestationBatch>(env, &DataKey::AttestationBatch(root.clone()))
+                .filter(|batch| &batch.attester == attester)
+        })
+    }
+
+    /// Batch revocation is allowed for the anchoring attester or a Revoker.
+    fn require_batch_revoker(env: &Env, caller: &Address, attester: &Address) -> Result<(), Error> {
+        if caller == attester {
+            caller.require_auth();
+            Ok(())
+        } else {
+            Self::require_role(env, Role::Revoker, caller)
+        }
+    }
+
     /// Consume the patient's consent grant for this attester and record,
-    /// returning the patient-selected attestation expiry.
+    /// returning the effective attestation expiry
+    /// `min(patient_expiry, now + max_age)`, snapshotted with the maximum age
+    /// in force at attest time.
     fn consume_consent(
         env: &Env,
         attester: &Address,
@@ -2759,12 +3235,13 @@ impl AttestationRegistry {
             DataKey::PatientConsentValidity(record_hash.clone(), patient, attester.clone());
         let attestation_expires_at: u64 =
             storage::get(env, &validity_key).ok_or(Error::PatientConsentRequired)?;
-        if env.ledger().timestamp() >= attestation_expires_at {
+        let now = env.ledger().timestamp();
+        if now >= attestation_expires_at {
             return Err(Error::InvalidAttestationExpiry);
         }
         storage::remove(env, &consent_key);
         storage::remove(env, &validity_key);
-        Ok(attestation_expires_at)
+        Ok(attestation_expires_at.min(now.saturating_add(Self::max_attestation_age(env))))
     }
 
     /// Shared write path for `attest`, `attest_versioned`, `attest_version`
@@ -2779,11 +3256,35 @@ impl AttestationRegistry {
         previous_record_hash: Option<BytesN<32>>,
         scope: Option<AttestationScope>,
     ) -> Result<Attestation, Error> {
+        Self::record_attestation_with(
+            env,
+            attester,
+            ConsentSource::Grant(patient),
+            record_hash,
+            commitment_version,
+            previous_record_hash,
+            scope,
+        )
+    }
+
+    fn record_attestation_with(
+        env: &Env,
+        attester: Address,
+        consent: ConsentSource,
+        record_hash: BytesN<32>,
+        commitment_version: u32,
+        previous_record_hash: Option<BytesN<32>>,
+        scope: Option<AttestationScope>,
+    ) -> Result<Attestation, Error> {
         let new_previous_link = Self::check_version_link(env, &record_hash, previous_record_hash)?;
         Self::consume_rate_limit(env, &attester)?;
         Self::consume_probation_cap(env, &attester)?;
-        let attestation_expires_at = Self::consume_consent(env, &attester, patient, &record_hash)?;
-        Self::snapshot_quorum_if_absent(env, &record_hash);
+        let attestation_expires_at = match consent {
+            ConsentSource::Grant(patient) => {
+                Self::consume_consent(env, &attester, patient, &record_hash)?
+            }
+            ConsentSource::Token(expires_at) => expires_at,
+        };
         env.storage()
             .persistent()
             .remove(&DataKey::AttestationCoverage(
@@ -2975,7 +3476,7 @@ impl AttestationRegistry {
 
         AttestationRecorded {
             record_hash,
-            attester,
+            attester: attester.clone(),
             timestamp: attestation.timestamp,
             expires_at: attestation_expires_at,
             commitment_version,
@@ -2987,10 +3488,17 @@ impl AttestationRegistry {
         }
         .publish(env);
 
+        // One-way receipt: let the registry count attestations per attester
+        // for objective probation-exit criteria.
+        Self::emit_attestation_receipt(env, &attester);
+
         Ok(attestation)
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod dispute_test;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod fuzz_test;
@@ -3001,3 +3509,7 @@ mod test;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod scope_test;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod time_test;
