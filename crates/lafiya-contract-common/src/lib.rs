@@ -12,12 +12,14 @@ pub mod invariants;
 pub mod migration;
 pub mod pausable;
 pub mod storage;
+pub mod time;
 pub mod ttl;
 pub mod validate;
 
 pub use admin::Admin;
 pub use invariants::InvariantReport;
 pub use pausable::Pausable;
+pub use time::{Ledgers, Seconds, TimeBound};
 pub use ttl::{extend_instance_ttl, INSTANCE_BUMP_AMOUNT, INSTANCE_LIFETIME_THRESHOLD};
 pub use validate::{bounded_ascii, bounded_bytes, region_code, ValidationError};
 

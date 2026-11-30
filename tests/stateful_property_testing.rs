@@ -1,4 +1,4 @@
-//! Model-based stateful property testing for attestation-registry
+//! Cross-contract model-based stateful property testing.
 //!
 //! Uses proptest-state-machine to verify that any sequence of contract operations
 //! leaves the contract in a state matching a simple reference model.
@@ -16,7 +16,9 @@
 //! Failing cases are persisted to `tests/proptest-regressions/` and must be
 //! committed so CI and nightly runs replay them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
 // Bond / slashing accounting model (issue #677)

@@ -145,6 +145,30 @@ impl<'tcx> LateLintPass<'tcx> for LafiyaLints {
             }
         }
     }
+
+    fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx rustc_hir::Item<'tcx>) {
+        let rustc_hir::ItemKind::Const(ident, _, body_id) = item.kind else { return };
+        let body = cx.tcx.hir_body(body_id);
+        let ExprKind::Lit(lit) = body.value.kind else { return };
+        let rustc_hir::LitKind::Int(value, _) = lit.node else { return };
+        let ty = cx.typeck_results().expr_ty(&body.value);
+        let is_raw_time_int = matches!(
+            ty.kind(),
+            TyKind::Uint(rustc_middle::ty::UintTy::U32) | TyKind::Uint(rustc_middle::ty::UintTy::U64)
+        );
+        if !is_raw_time_int {
+            return;
+        }
+        let name = ident.name.as_str();
+        if name_looks_like_time(&name) || value_looks_like_time(value.get()) {
+            span_lint(
+                cx,
+                RAW_TIME_CONSTANT,
+                item.span,
+                "raw integer time constant; use `lafiya_contract_common::time::Seconds` or `Ledgers`",
+            );
+        }
+    }
 }
 
 #[test]

@@ -490,9 +490,10 @@ impl MultisigAccount {
                 role_requirements,
             },
         );
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        env.storage().instance().extend_ttl(
+            INSTANCE_LIFETIME_THRESHOLD.to_u32(),
+            INSTANCE_BUMP_AMOUNT.to_u32(),
+        );
         MultisigConfigured {
             threshold: minimum_signers,
             signers: Self::sorted_signers(&env, &typed_signers),
@@ -896,9 +897,10 @@ impl CustomAccountInterface for MultisigAccount {
             }
         }
 
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        env.storage().instance().extend_ttl(
+            INSTANCE_LIFETIME_THRESHOLD.to_u32(),
+            INSTANCE_BUMP_AMOUNT.to_u32(),
+        );
 
         AuthorizationApproved {
             timestamp: env.ledger().timestamp(),
@@ -911,6 +913,8 @@ impl CustomAccountInterface for MultisigAccount {
     }
 }
 
+#[cfg(test)]
+mod time_test;
 #[cfg(test)]
 mod fuzz_test;
 #[cfg(test)]

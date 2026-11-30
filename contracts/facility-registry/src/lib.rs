@@ -45,6 +45,8 @@ enum DataKey {
     Affiliation(u64, Address),
     /// Number of attesters currently affiliated with a facility.
     AffiliateCount(u64),
+    /// Ledger sequence of the last successful `touch()` (instance storage).
+    LastTouch,
 }
 
 /// A licensed facility.
@@ -164,9 +166,10 @@ impl FacilityRegistry {
         env.storage()
             .instance()
             .set(&DataKey::SchemaVersion, &SCHEMA_VERSION);
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        env.storage().instance().extend_ttl(
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
+        );
     }
 
     pub fn get_admin(env: Env) -> Result<Address, Error> {
@@ -385,6 +388,42 @@ impl FacilityRegistry {
             .get(&DataKey::MutationSeq)
             .unwrap_or(0)
     }
+
+    /// Permissionless TTL keep-alive (issue #717).
+    ///
+    /// Extends the instance and code TTLs so a low-traffic deployment does
+    /// not archive. Works regardless of any paused state (this contract has
+    /// none today, but the entry point is deliberately unconditional) and
+    /// requires no auth: the caller pays the extension fees.
+    ///
+    /// Returns `true` when the TTLs were extended, `false` when the call was
+    /// throttled because `TOUCH_MIN_INTERVAL_LEDGERS` has not elapsed since
+    /// the previous `touch()`. Throttling bounds griefing: an attacker cannot
+    /// force repeated paid extensions more often than the interval.
+    pub fn touch(env: Env) -> bool {
+        let now = env.ledger().sequence();
+        let last: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::LastTouch)
+            .unwrap_or(0);
+        if now.saturating_sub(last) < TOUCH_MIN_INTERVAL_LEDGERS.get() {
+            return false;
+        }
+        env.storage().instance().set(&DataKey::LastTouch, &now);
+        env.storage().instance().extend_ttl(
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD.get(), INSTANCE_BUMP_AMOUNT.get());
+        env.deployer().extend_current_contract_instance_and_code_ttl(
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
+        );
+        true
+    }
 }
 
 impl FacilityRegistry {
@@ -412,8 +451,8 @@ impl FacilityRegistry {
         env.storage().persistent().set(&key, info);
         env.storage().persistent().extend_ttl(
             &key,
-            INSTANCE_LIFETIME_THRESHOLD,
-            INSTANCE_BUMP_AMOUNT,
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
         );
     }
 
@@ -434,8 +473,8 @@ impl FacilityRegistry {
         env.storage().persistent().set(&key, periods);
         env.storage().persistent().extend_ttl(
             &key,
-            INSTANCE_LIFETIME_THRESHOLD,
-            INSTANCE_BUMP_AMOUNT,
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
         );
     }
 
@@ -451,8 +490,8 @@ impl FacilityRegistry {
         env.storage().persistent().set(&key, &count);
         env.storage().persistent().extend_ttl(
             &key,
-            INSTANCE_LIFETIME_THRESHOLD,
-            INSTANCE_BUMP_AMOUNT,
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
         );
     }
 
@@ -460,9 +499,10 @@ impl FacilityRegistry {
     fn bump_seq(env: &Env) -> u64 {
         let next = Self::get_mutation_seq(env.clone()) + 1;
         env.storage().instance().set(&DataKey::MutationSeq, &next);
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        env.storage().instance().extend_ttl(
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
+        );
         next
     }
 }
