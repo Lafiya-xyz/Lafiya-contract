@@ -9,12 +9,16 @@
 #![no_std]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use lafiya_contract_common::validate;
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, BytesN, Env,
     String, Vec,
 };
 
 const SCHEMA_VERSION: u32 = 1;
+
+/// Maximum length of the optional ISO 3166-2 region code stored on a facility.
+pub const MAX_REGION_LEN: u32 = 8;
 
 /// Instance storage TTL policy, matching the other registries.
 const INSTANCE_BUMP_AMOUNT: u32 = 1_555_200;
@@ -31,7 +35,6 @@ pub const MAX_PERIODS: u32 = 8;
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
-    Admin,
     SchemaVersion,
     /// Highest facility id allocated (instance storage).
     FacilityCount,
@@ -42,6 +45,8 @@ enum DataKey {
     Affiliation(u64, Address),
     /// Number of attesters currently affiliated with a facility.
     AffiliateCount(u64),
+    /// Ledger sequence of the last successful `touch()` (instance storage).
+    LastTouch,
 }
 
 /// A licensed facility.
@@ -89,6 +94,10 @@ pub enum Error {
     AffiliateLimitReached = 8,
     /// The pair already has `MAX_PERIODS` retained affiliation periods.
     PeriodLimitReached = 9,
+    /// A `String` / `Bytes` input exceeded its documented bound.
+    InputTooLong = 10,
+    /// A `String` input contained characters outside its allowed set.
+    InvalidCharset = 11,
 }
 
 #[contractevent]
@@ -153,13 +162,14 @@ pub struct FacilityRegistry;
 impl FacilityRegistry {
     /// Configure the admin at deployment.
     pub fn __constructor(env: Env, admin: Address) {
-        env.storage().instance().set(&DataKey::Admin, &admin);
+        lafiya_contract_common::admin::set_admin(&env, &admin);
         env.storage()
             .instance()
             .set(&DataKey::SchemaVersion, &SCHEMA_VERSION);
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        env.storage().instance().extend_ttl(
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
+        );
     }
 
     pub fn get_admin(env: Env) -> Result<Address, Error> {
@@ -188,6 +198,9 @@ impl FacilityRegistry {
             + 1;
         if id > MAX_FACILITIES {
             return Err(Error::FacilityLimitReached);
+        }
+        if let Some(region) = region.as_ref() {
+            validate::region_code(region).map_err(Self::map_validation_error)?;
         }
         env.storage().instance().set(&DataKey::FacilityCount, &id);
         Self::save_facility(
@@ -375,14 +388,55 @@ impl FacilityRegistry {
             .get(&DataKey::MutationSeq)
             .unwrap_or(0)
     }
+
+    /// Permissionless TTL keep-alive (issue #717).
+    ///
+    /// Extends the instance and code TTLs so a low-traffic deployment does
+    /// not archive. Works regardless of any paused state (this contract has
+    /// none today, but the entry point is deliberately unconditional) and
+    /// requires no auth: the caller pays the extension fees.
+    ///
+    /// Returns `true` when the TTLs were extended, `false` when the call was
+    /// throttled because `TOUCH_MIN_INTERVAL_LEDGERS` has not elapsed since
+    /// the previous `touch()`. Throttling bounds griefing: an attacker cannot
+    /// force repeated paid extensions more often than the interval.
+    pub fn touch(env: Env) -> bool {
+        let now = env.ledger().sequence();
+        let last: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::LastTouch)
+            .unwrap_or(0);
+        if now.saturating_sub(last) < TOUCH_MIN_INTERVAL_LEDGERS.get() {
+            return false;
+        }
+        env.storage().instance().set(&DataKey::LastTouch, &now);
+        env.storage().instance().extend_ttl(
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD.get(), INSTANCE_BUMP_AMOUNT.get());
+        env.deployer().extend_current_contract_instance_and_code_ttl(
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
+        );
+        true
+    }
 }
 
 impl FacilityRegistry {
+    /// Map a shared validation failure onto this contract's typed error.
+    fn map_validation_error(err: validate::ValidationError) -> Error {
+        match err {
+            validate::ValidationError::TooLong => Error::InputTooLong,
+            validate::ValidationError::InvalidCharset => Error::InvalidCharset,
+        }
+    }
+
     fn admin(env: &Env) -> Result<Address, Error> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(Error::NotInitialized)
+        lafiya_contract_common::admin::get_admin(env).ok_or(Error::NotInitialized)
     }
 
     fn facility(env: &Env, facility_id: u64) -> Result<FacilityInfo, Error> {
@@ -397,8 +451,8 @@ impl FacilityRegistry {
         env.storage().persistent().set(&key, info);
         env.storage().persistent().extend_ttl(
             &key,
-            INSTANCE_LIFETIME_THRESHOLD,
-            INSTANCE_BUMP_AMOUNT,
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
         );
     }
 
@@ -419,8 +473,8 @@ impl FacilityRegistry {
         env.storage().persistent().set(&key, periods);
         env.storage().persistent().extend_ttl(
             &key,
-            INSTANCE_LIFETIME_THRESHOLD,
-            INSTANCE_BUMP_AMOUNT,
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
         );
     }
 
@@ -436,8 +490,8 @@ impl FacilityRegistry {
         env.storage().persistent().set(&key, &count);
         env.storage().persistent().extend_ttl(
             &key,
-            INSTANCE_LIFETIME_THRESHOLD,
-            INSTANCE_BUMP_AMOUNT,
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
         );
     }
 
@@ -445,9 +499,10 @@ impl FacilityRegistry {
     fn bump_seq(env: &Env) -> u64 {
         let next = Self::get_mutation_seq(env.clone()) + 1;
         env.storage().instance().set(&DataKey::MutationSeq, &next);
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        env.storage().instance().extend_ttl(
+            INSTANCE_LIFETIME_THRESHOLD.get(),
+            INSTANCE_BUMP_AMOUNT.get(),
+        );
         next
     }
 }
