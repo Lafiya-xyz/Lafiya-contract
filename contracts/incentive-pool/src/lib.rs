@@ -1389,11 +1389,17 @@ impl IncentivePool {
     }
 
         // Verify attester is currently allowlisted (memoized per call).
+        // A misbehaving registry (trap, wrong type, budget exhaustion) must
+        // fail closed with a typed error, never trap and never fail open.
         let allowed = match ctx.allowlisted.get(attester.clone()) {
             Some(v) => v,
             None => {
-                let v =
-                    AttesterRegistryClient::new(env, &ctx.attester_registry).is_attester(&attester);
+                let v = match AttesterRegistryClient::new(env, &ctx.attester_registry)
+                    .try_is_attester(&attester)
+                {
+                    Ok(Ok(v)) => v,
+                    _ => return Err(Error::DependencyError),
+                };
                 ctx.allowlisted.set(attester.clone(), v);
                 v
             }
@@ -1407,19 +1413,23 @@ impl IncentivePool {
         Ok(())
     }
 
-        // Proof of work: an active attestation by this attester.
-        let status = AttestationRegistryClient::new(env, &ctx.attestation_registry)
-            .get_attester_attestation_status(&record_hash, &attester);
+        // Proof of work: an active attestation by this attester. A
+        // misbehaving registry fails closed with a typed error.
+        let status = match AttestationRegistryClient::new(env, &ctx.attestation_registry)
+            .try_get_attester_attestation_status(&record_hash, &attester)
+        {
+            Ok(Ok(s)) => s,
+            _ => return Err(Error::DependencyError),
+        };
         if status != AttesterAttestationStatus::Active {
             return Err(Error::AttestationNotActive);
         }
 
-        // Epoch budget.
+        // Epoch budget (pure arithmetic; overflow fails closed).
         if let Some(epoch) = ctx.epoch.as_mut() {
-            if epoch.approved + payout_amount > epoch.available {
-                return Err(Error::EpochBudgetExceeded);
-            }
-            epoch.approved += payout_amount;
+            let next = accounting::epoch_check(epoch.approved, payout_amount, epoch.available)
+                .map_err(|_| Error::EpochBudgetExceeded)?;
+            epoch.approved = next;
         }
         .publish(&env);
 
@@ -1668,14 +1678,16 @@ impl IncentivePool {
             return Err(Error::AttesterClaimCapExceeded);
         }
 
-        // Verify pool has sufficient unallocated balance.
+        // Verify pool has sufficient unallocated balance (pure accounting;
+        // preserves `reserved + paid <= deposited`).
         let total_paid = Self::total_paid(&env);
-        let new_paid = total_paid
-            .checked_add(work_item.payout_amount)
-            .ok_or(Error::ArithmeticOverflow)?;
-        if new_paid > Self::total_deposited(&env) {
-            return Err(Error::InsufficientPoolBalance);
-        }
+        let new_paid = accounting::pay(
+            Self::total_deposited(&env),
+            total_paid,
+            Self::total_reserved(&env),
+            work_item.payout_amount,
+        )
+        .map_err(|_| Error::InsufficientPoolBalance)?;
 
         // Custody check: refuse to pay out while accounting and the actual
         // token balance disagree (fee-on-transfer, clawback, rebasing).
@@ -2097,9 +2109,8 @@ impl IncentivePool {
             .persistent()
             .set(&DataKey::WorkItemV2(work_item_id.clone()), &work_item);
 
-        let reserved = Self::total_reserved(env)
-            .checked_add(payout_amount)
-            .ok_or(Error::ArithmeticOverflow)?;
+        let reserved = accounting::reserve(Self::total_reserved(env), payout_amount)
+            .map_err(|_| Error::ArithmeticOverflow)?;
         env.storage()
             .instance()
             .set(&DataKey::TotalReserved, &reserved);
@@ -2181,10 +2192,8 @@ impl IncentivePool {
     /// Decrease `TotalReserved`, flooring at zero: legacy items were never
     /// added to the reservation counter.
     fn release_reservation(env: &Env, amount: i128) -> Result<(), Error> {
-        let reserved = Self::total_reserved(env)
-            .checked_sub(amount)
-            .ok_or(Error::ArithmeticOverflow)?
-            .max(0);
+        let reserved = accounting::release(Self::total_reserved(env), amount)
+            .map_err(|_| Error::ArithmeticOverflow)?;
         env.storage()
             .instance()
             .set(&DataKey::TotalReserved, &reserved);
@@ -2411,11 +2420,12 @@ impl EpochState {
     fn load(env: &Env) -> Option<Self> {
         let c: EpochConfig = env.storage().instance().get(&DataKey::EpochConfig)?;
         let start = env.ledger().timestamp() / c.epoch_length * c.epoch_length;
-        let mut available = c.epoch_budget;
-        if c.rollover && start >= c.epoch_length {
-            let prev = IncentivePool::epoch_approved(env, start - c.epoch_length);
-            available = available.saturating_add((c.epoch_budget - prev).max(0));
-        }
+        let prev = if c.rollover && start >= c.epoch_length {
+            Some(IncentivePool::epoch_approved(env, start - c.epoch_length))
+        } else {
+            None
+        };
+        let available = accounting::apply_rate(c.epoch_budget, prev);
         Some(Self {
             start,
             available,

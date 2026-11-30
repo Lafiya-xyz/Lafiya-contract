@@ -10,7 +10,7 @@
 
 use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
 use soroban_sdk::token::StellarAssetClient;
-use soroban_sdk::{Address, Env, Event};
+use soroban_sdk::{Address, Env, Event, IntoVal, Symbol, Val, Vec};
 
 /// Network-realistic budget limits, as published in `config/network-limits.json`.
 ///
