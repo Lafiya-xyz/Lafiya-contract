@@ -533,6 +533,69 @@
       ]
     },
     {
+      "contract": "attestation-registry",
+      "name": "ConsentRevoked",
+      "prefix_topics": [
+        "consent_revoked"
+      ],
+      "data_format": "map",
+      "params": [
+        {
+          "name": "record_hash",
+          "type": {
+            "bytes_n": {
+              "n": 32
+            }
+          },
+          "location": "topic_list"
+        },
+        {
+          "name": "patient",
+          "type": "address",
+          "location": "topic_list"
+        },
+        {
+          "name": "attester",
+          "type": "address",
+          "location": "data"
+        }
+      ]
+    },
+    {
+      "contract": "attestation-registry",
+      "name": "RecordQuorumReevaluated",
+      "prefix_topics": [
+        "record_quorum_reevaluated"
+      ],
+      "data_format": "map",
+      "params": [
+        {
+          "name": "record_hash",
+          "type": {
+            "bytes_n": {
+              "n": 32
+            }
+          },
+          "location": "topic_list"
+        },
+        {
+          "name": "old_policy_version",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "new_policy_version",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "required",
+          "type": "u32",
+          "location": "data"
+        }
+      ]
+    },
+    {
       "contract": "attester-registry",
       "name": "AttesterRemovalScheduled",
       "prefix_topics": [
@@ -579,6 +642,171 @@
           "name": "attester",
           "type": "address",
           "location": "topic_list"
+        }
+      ]
+    },
+    {
+      "contract": "attester-registry",
+      "name": "AttesterRotated",
+      "prefix_topics": [
+        "attester_rotated"
+      ],
+      "data_format": "map",
+      "params": [
+        {
+          "name": "previous",
+          "type": "address",
+          "location": "topic_list"
+        },
+        {
+          "name": "new",
+          "type": "address",
+          "location": "topic_list"
+        },
+        {
+          "name": "rotated_at",
+          "type": "u64",
+          "location": "data"
+        },
+        {
+          "name": "removal_migrated",
+          "type": "bool",
+          "location": "data"
+        }
+      ]
+    },
+    {
+      "contract": "attester-registry",
+      "name": "AttesterRemovalMigrated",
+      "prefix_topics": [
+        "attester_removal_migrated"
+      ],
+      "data_format": "map",
+      "params": [
+        {
+          "name": "previous",
+          "type": "address",
+          "location": "topic_list"
+        },
+        {
+          "name": "new",
+          "type": "address",
+          "location": "topic_list"
+        },
+        {
+          "name": "effective_at",
+          "type": "u64",
+          "location": "data"
+        }
+      ]
+    },
+    {
+      "contract": "attester-registry",
+      "name": "ScheduledRemovalOverdue",
+      "prefix_topics": [
+        "scheduled_removal_overdue"
+      ],
+      "data_format": "map",
+      "params": [
+        {
+          "name": "attester",
+          "type": "address",
+          "location": "topic_list"
+        },
+        {
+          "name": "effective_at",
+          "type": "u64",
+          "location": "data"
+        },
+        {
+          "name": "observed_at",
+          "type": "u64",
+          "location": "data"
+        }
+      ]
+    },
+    {
+      "contract": "attester-registry",
+      "name": "RegistrarQuotaConsumed",
+      "prefix_topics": [
+        "registrar_quota_consumed"
+      ],
+      "data_format": "map",
+      "params": [
+        {
+          "name": "registrar",
+          "type": "address",
+          "location": "topic_list"
+        },
+        {
+          "name": "active_count",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "active_cap",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "lifetime_enrollments",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "window_enrollments",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "window_cap",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "window_ledgers",
+          "type": "u32",
+          "location": "data"
+        }
+      ]
+    },
+    {
+      "contract": "attester-registry",
+      "name": "RegistrarQuotaThresholdReached",
+      "prefix_topics": [
+        "registrar_quota_threshold_reached"
+      ],
+      "data_format": "map",
+      "params": [
+        {
+          "name": "registrar",
+          "type": "address",
+          "location": "topic_list"
+        },
+        {
+          "name": "active_count",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "active_cap",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "window_enrollments",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "window_cap",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "threshold_bps",
+          "type": "u32",
+          "location": "data"
         }
       ]
     },
@@ -657,90 +885,50 @@
       ]
     },
     {
-      "contract": "incentive-pool",
-      "name": "AssetAllowed",
+      "contract": "attester-registry",
+      "name": "ProbationCompleted",
       "prefix_topics": [
-        "asset_allowed"
+        "probation_completed"
       ],
       "data_format": "map",
       "params": [
         {
-          "name": "asset",
+          "name": "attester",
           "type": "address",
           "location": "topic_list"
         },
         {
-          "name": "decimals",
+          "name": "policy_version",
           "type": "u32",
           "location": "data"
         },
         {
-          "name": "added_by",
-          "type": "address",
+          "name": "attestation_count",
+          "type": "u32",
+          "location": "data"
+        },
+        {
+          "name": "tenure_ledgers",
+          "type": "u32",
           "location": "data"
         }
       ]
     },
     {
-      "contract": "incentive-pool",
-      "name": "AssetRemoved",
+      "contract": "attester-registry",
+      "name": "BondSwept",
       "prefix_topics": [
-        "asset_removed"
+        "bond_swept"
       ],
       "data_format": "map",
       "params": [
         {
-          "name": "asset",
+          "name": "attester",
           "type": "address",
           "location": "topic_list"
         },
         {
-          "name": "removed_by",
-          "type": "address",
-          "location": "data"
-        }
-      ]
-    },
-    {
-      "contract": "incentive-pool",
-      "name": "AssetCapSet",
-      "prefix_topics": [
-        "asset_cap_set"
-      ],
-      "data_format": "map",
-      "params": [
-        {
-          "name": "asset",
-          "type": "address",
-          "location": "topic_list"
-        },
-        {
-          "name": "max_total_deposited",
-          "type": "i128",
-          "location": "data"
-        },
-        {
-          "name": "max_per_attester",
-          "type": "i128",
-          "location": "data"
-        }
-      ]
-    },
-    {
-      "contract": "incentive-pool",
-      "name": "Deposited",
-      "prefix_topics": [
-        "deposited"
-      ],
-      "data_format": "map",
-      "params": [
-        {
-          "name": "asset",
-          "type": "address",
-          "location": "topic_list"
-        },
-        {
-          "name": "depositor",
+          "name": "destination",
           "type": "address",
           "location": "topic_list"
         },
@@ -750,7 +938,32 @@
           "location": "data"
         },
         {
-          "name": "total_deposited",
+          "name": "by",
+          "type": "address",
+          "location": "data"
+        }
+      ]
+    },
+    {
+      "contract": "attester-registry",
+      "name": "BondReconciled",
+      "prefix_topics": [
+        "bond_reconciled"
+      ],
+      "data_format": "map",
+      "params": [
+        {
+          "name": "expected",
+          "type": "i128",
+          "location": "data"
+        },
+        {
+          "name": "actual",
+          "type": "i128",
+          "location": "data"
+        },
+        {
+          "name": "drift",
           "type": "i128",
           "location": "data"
         }
@@ -758,137 +971,59 @@
     },
     {
       "contract": "incentive-pool",
-      "name": "Withdrawn",
+      "name": "VestingGrantCreated",
       "prefix_topics": [
-        "withdrawn"
+        "vesting_grant_created"
       ],
       "data_format": "map",
       "params": [
         {
-          "name": "asset",
+          "name": "grant_id",
+          "type": "u64",
+          "location": "topic_list"
+        },
+        {
+          "name": "attester",
           "type": "address",
           "location": "topic_list"
         },
         {
-          "name": "recipient",
-          "type": "address",
-          "location": "topic_list"
-        },
-        {
-          "name": "amount",
+          "name": "total",
           "type": "i128",
           "location": "data"
         },
         {
-          "name": "total_deposited",
-          "type": "i128",
-          "location": "data"
-        }
-      ]
-    },
-    {
-      "contract": "incentive-pool",
-      "name": "WorkItemDisbursed",
-      "prefix_topics": [
-        "work_item_disbursed"
-      ],
-      "data_format": "map",
-      "params": [
-        {
-          "name": "work_item_id",
-          "type": {
-            "bytes_n": {
-              "n": 32
-            }
-          },
-          "location": "topic_list"
-        },
-        {
-          "name": "asset",
-          "type": "address",
-          "location": "topic_list"
-        },
-        {
-          "name": "payout_address",
-          "type": "address",
-          "location": "topic_list"
-        },
-        {
-          "name": "amount",
-          "type": "i128",
-          "location": "data"
-        },
-        {
-          "name": "disbursed_by",
-          "type": "address",
-          "location": "data"
-        }
-      ]
-    },
-    {
-      "contract": "incentive-pool",
-      "name": "ApprovalsVoided",
-      "prefix_topics": [
-        "approvals_voided"
-      ],
-      "data_format": "map",
-      "params": [
-        {
-          "name": "approver",
-          "type": "address",
-          "location": "topic_list"
-        },
-        {
-          "name": "since",
+          "name": "start",
           "type": "u64",
           "location": "data"
         },
         {
-          "name": "voided_by",
-          "type": "address",
+          "name": "cliff",
+          "type": "u64",
+          "location": "data"
+        },
+        {
+          "name": "duration",
+          "type": "u64",
           "location": "data"
         }
       ]
     },
     {
       "contract": "incentive-pool",
-      "name": "IdentityCapSet",
+      "name": "VestingGrantClaimed",
       "prefix_topics": [
-        "identity_cap_set"
+        "vesting_grant_claimed"
       ],
       "data_format": "map",
       "params": [
         {
-          "name": "asset",
-          "type": "address",
+          "name": "grant_id",
+          "type": "u64",
           "location": "topic_list"
         },
         {
-          "name": "max_per_identity",
-          "type": "i128",
-          "location": "data"
-        }
-      ]
-    },
-    {
-      "contract": "incentive-pool",
-      "name": "IdentityClaimed",
-      "prefix_topics": [
-        "identity_claimed"
-      ],
-      "data_format": "map",
-      "params": [
-        {
-          "name": "identity_key",
-          "type": {
-            "bytes_n": {
-              "n": 32
-            }
-          },
-          "location": "topic_list"
-        },
-        {
-          "name": "asset",
+          "name": "attester",
           "type": "address",
           "location": "topic_list"
         },
@@ -898,8 +1033,38 @@
           "location": "data"
         },
         {
-          "name": "cumulative_claimed",
+          "name": "claimed_total",
           "type": "i128",
+          "location": "data"
+        }
+      ]
+    },
+    {
+      "contract": "incentive-pool",
+      "name": "VestingGrantForfeited",
+      "prefix_topics": [
+        "vesting_grant_forfeited"
+      ],
+      "data_format": "map",
+      "params": [
+        {
+          "name": "grant_id",
+          "type": "u64",
+          "location": "topic_list"
+        },
+        {
+          "name": "attester",
+          "type": "address",
+          "location": "topic_list"
+        },
+        {
+          "name": "unvested_amount",
+          "type": "i128",
+          "location": "data"
+        },
+        {
+          "name": "by",
+          "type": "address",
           "location": "data"
         }
       ]

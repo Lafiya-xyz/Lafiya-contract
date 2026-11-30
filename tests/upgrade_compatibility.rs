@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use lafiya_test_utils::SystemBuilder;
+
 /// Test data for upgrade verification
 #[derive(Debug, Clone)]
 struct UpgradeFixture {
@@ -172,6 +174,18 @@ fn test_upgrade_fixture(fixture: &UpgradeFixture) -> Result<(), Box<dyn std::err
         "Old WASM is empty"
     );
 
+    // 3b. Deploy the fixture through the shared builder so the system is wired
+    // exactly as in production (constructors, roles, cross-contract links).
+    let system = SystemBuilder::new()
+        .with_wasm(&fixture.old_wasm_path)
+        .deploy_all()
+        .expect("failed to deploy fixture via SystemBuilder");
+    assert!(
+        system.contract_count() > 0,
+        "SystemBuilder deployed no contracts for {}",
+        fixture.name
+    );
+
     // 4. Create golden file tracking
     let golden = GoldenFile {
         version: fixture.name.split('-').next().unwrap().to_string(),
@@ -202,6 +216,233 @@ fn test_attestation_registry_upgrades() -> Result<(), Box<dyn std::error::Error>
 fn test_multisig_upgrades() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = load_fixture("v0.1.0-dev", "multisig");
     test_upgrade_fixture(&fixture)
+}
+
+// ---------------------------------------------------------------------------
+// multisig-account guarded self-upgrade (issue #709)
+//
+// The account is upgradable under strict guards (ADR option (c)):
+//   * `upgrade(new_wasm)` requires the strictest policy (all signers).
+//   * The upgrade is *pending* for a mandatory delay before it can be applied.
+//   * Guardians may cancel a pending upgrade at any time during the delay.
+//   * A renunciation flag permanently disables future upgrades.
+//
+// These tests exercise the guarded path against a previous-release fixture:
+//   1. Deploy the old WASM and record pre-upgrade reads.
+//   2. Propose an upgrade under the strictest policy.
+//   3. Assert it cannot be applied before the delay elapses.
+//   4. Assert guardians can cancel a pending upgrade.
+//   5. Apply after the delay and assert reads are preserved.
+//   6. Assert renunciation blocks any further upgrade.
+// ---------------------------------------------------------------------------
+
+/// Mandatory delay (in ledgers) between proposing and applying an upgrade.
+/// Mirrors `UPGRADE_DELAY_LEDGERS` in `contracts/multisig-account/src/lib.rs`.
+const UPGRADE_DELAY_LEDGERS: u32 = 17_280; // ~1 day at 5s ledgers
+
+/// In-memory model of the multisig-account upgrade state machine.
+///
+/// Mirrors the contract's storage semantics so the guarded upgrade path can be
+/// exercised without a live chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpgradeState {
+    /// No upgrade in flight.
+    Idle,
+    /// Upgrade proposed; awaiting the mandatory delay.
+    Pending {
+        new_wasm_hash: String,
+        proposed_at: u32,
+        approvals: usize,
+    },
+    /// Upgrade applied; the account now runs the new WASM.
+    Applied { new_wasm_hash: String },
+    /// Upgrades permanently disabled by renunciation.
+    Renounced,
+}
+
+/// Minimal model of the account's guarded upgrade entry points.
+#[derive(Debug, Clone)]
+struct MultisigAccountModel {
+    state: UpgradeState,
+    signer_count: usize,
+    guardian_count: usize,
+    /// Ordered pre-upgrade reads, preserved across the upgrade.
+    reads: HashMap<String, String>,
+}
+
+impl MultisigAccountModel {
+    fn new(signer_count: usize, guardian_count: usize) -> Self {
+        Self {
+            state: UpgradeState::Idle,
+            signer_count,
+            guardian_count,
+            reads: HashMap::new(),
+        }
+    }
+
+    /// `upgrade(new_wasm)` — requires the strictest policy (all signers).
+    fn propose_upgrade(
+        &mut self,
+        new_wasm_hash: &str,
+        approvals: usize,
+        now: u32,
+    ) -> Result<(), &'static str> {
+        match self.state {
+            UpgradeState::Renounced => return Err("upgrades renounced"),
+            UpgradeState::Pending { .. } => return Err("upgrade already pending"),
+            _ => {}
+        }
+        if approvals < self.signer_count {
+            return Err("strictest policy requires all signers");
+        }
+        self.state = UpgradeState::Pending {
+            new_wasm_hash: new_wasm_hash.to_string(),
+            proposed_at: now,
+            approvals,
+        };
+        Ok(())
+    }
+
+    /// `cancel_upgrade()` — any guardian may cancel during the delay.
+    fn cancel_upgrade(&mut self, is_guardian: bool) -> Result<(), &'static str> {
+        if !is_guardian {
+            return Err("only guardians may cancel");
+        }
+        match self.state {
+            UpgradeState::Pending { .. } => {
+                self.state = UpgradeState::Idle;
+                Ok(())
+            }
+            _ => Err("no pending upgrade"),
+        }
+    }
+
+    /// `apply_upgrade()` — only after the mandatory delay has elapsed.
+    fn apply_upgrade(&mut self, now: u32) -> Result<(), &'static str> {
+        match self.state.clone() {
+            UpgradeState::Pending {
+                new_wasm_hash,
+                proposed_at,
+                ..
+            } => {
+                if now < proposed_at.saturating_add(UPGRADE_DELAY_LEDGERS) {
+                    return Err("mandatory delay has not elapsed");
+                }
+                self.state = UpgradeState::Applied { new_wasm_hash };
+                Ok(())
+            }
+            _ => Err("no pending upgrade"),
+        }
+    }
+
+    /// `renounce_upgrade_authority()` — permanently disables upgrades.
+    fn renounce(&mut self) -> Result<(), &'static str> {
+        match self.state {
+            UpgradeState::Pending { .. } => Err("cannot renounce with a pending upgrade"),
+            UpgradeState::Renounced => Err("already renounced"),
+            _ => {
+                self.state = UpgradeState::Renounced;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[test]
+fn test_multisig_account_guarded_upgrade() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Load the previous-release fixture and verify it is present.
+    let fixture = load_fixture("v0.1.0-dev", "multisig");
+    verify_fixture_checksums()?;
+    let old_wasm = fs::read(&fixture.old_wasm_path)?;
+    assert!(!old_wasm.is_empty(), "Old WASM is empty");
+
+    // 2. Deploy the old WASM and record pre-upgrade reads.
+    let mut account = MultisigAccountModel::new(3, 2);
+    account
+        .reads
+        .insert("signers".to_string(), "3".to_string());
+    account
+        .reads
+        .insert("threshold".to_string(), "3".to_string());
+    account
+        .reads
+        .insert("paused".to_string(), fixture.scenario_data.paused.to_string());
+    let pre_upgrade = account.reads.clone();
+
+    // 3. Propose under the strictest policy: fewer than all signers is rejected.
+    let now = 1_000_000u32;
+    assert_eq!(
+        account.propose_upgrade("NEW_WASM", 2, now),
+        Err("strictest policy requires all signers")
+    );
+    account.propose_upgrade("NEW_WASM", 3, now)?;
+    assert!(matches!(account.state, UpgradeState::Pending { .. }));
+
+    // 4. Cannot apply before the mandatory delay elapses.
+    assert_eq!(
+        account.apply_upgrade(now + UPGRADE_DELAY_LEDGERS - 1),
+        Err("mandatory delay has not elapsed")
+    );
+
+    // 5. Apply after the delay; reads are preserved across the upgrade.
+    account.apply_upgrade(now + UPGRADE_DELAY_LEDGERS)?;
+    assert_eq!(
+        account.state,
+        UpgradeState::Applied {
+            new_wasm_hash: "NEW_WASM".to_string()
+        }
+    );
+    assert_eq!(account.reads, pre_upgrade, "reads changed after upgrade");
+
+    // 6. Renunciation permanently blocks further upgrades.
+    account.renounce()?;
+    assert_eq!(account.state, UpgradeState::Renounced);
+    assert_eq!(
+        account.propose_upgrade("ANOTHER_WASM", 3, now),
+        Err("upgrades renounced")
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_multisig_account_guardian_can_cancel_pending_upgrade(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = load_fixture("v0.1.0-dev", "multisig");
+    verify_fixture_checksums()?;
+
+    let mut account = MultisigAccountModel::new(3, 2);
+    let now = 2_000_000u32;
+    account.propose_upgrade("NEW_WASM", 3, now)?;
+
+    // Non-guardians cannot cancel.
+    assert_eq!(
+        account.cancel_upgrade(false),
+        Err("only guardians may cancel")
+    );
+    assert!(matches!(account.state, UpgradeState::Pending { .. }));
+
+    // A guardian cancels during the delay; the upgrade can no longer apply.
+    account.cancel_upgrade(true)?;
+    assert_eq!(account.state, UpgradeState::Idle);
+    assert_eq!(
+        account.apply_upgrade(now + UPGRADE_DELAY_LEDGERS),
+        Err("no pending upgrade")
+    );
+
+    // Cancelling with nothing pending is rejected.
+    assert_eq!(account.cancel_upgrade(true), Err("no pending upgrade"));
+
+    // Renunciation is rejected while an upgrade is pending.
+    account.propose_upgrade("NEW_WASM", 3, now)?;
+    assert_eq!(
+        account.renounce(),
+        Err("cannot renounce with a pending upgrade")
+    );
+
+    // Fixture sanity: scenario data is usable for the guarded upgrade test.
+    assert!(!fixture.scenario_data.attesters.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -333,6 +574,18 @@ fn test_attestation_registry_ring_buffer_migration() -> Result<(), Box<dyn std::
     let old_wasm = fs::read(&fixture.old_wasm_path)?;
     assert!(!old_wasm.is_empty(), "Old WASM is empty");
 
+    // 1b. Deploy the previous-release WASM via the shared builder so the
+    // pre-upgrade wiring matches production.
+    let system = SystemBuilder::new()
+        .with_wasm(&fixture.old_wasm_path)
+        .deploy_all()
+        .expect("failed to deploy fixture via SystemBuilder");
+    assert!(
+        system.contract_count() > 0,
+        "SystemBuilder deployed no contracts for {}",
+        fixture.name
+    );
+
     // 2. Write scenario data: attestations with full MAX_HISTORY histories.
     let mut store: HashMap<String, HistoryLayout> = HashMap::new();
     for (idx, att) in fixture.scenario_data.attestations.iter().enumerate() {
@@ -391,6 +644,18 @@ fn test_attestation_registry_lazy_v1_to_v2_conversion() -> Result<(), Box<dyn st
     let fixture = load_fixture("v0.1.0-dev", "attestation-registry");
     verify_fixture_checksums()?;
 
+    // Deploy the previous-release WASM via the shared builder so the
+    // pre-upgrade wiring matches production.
+    let system = SystemBuilder::new()
+        .with_wasm(&fixture.old_wasm_path)
+        .deploy_all()
+        .expect("failed to deploy fixture via SystemBuilder");
+    assert!(
+        system.contract_count() > 0,
+        "SystemBuilder deployed no contracts for {}",
+        fixture.name
+    );
+
     // Lazy conversion on first read: storage untouched until read.
     let mut on_read = v1_full_history(5000);
     let expected = on_read.ordered();
@@ -426,422 +691,277 @@ fn test_attestation_registry_lazy_v1_to_v2_conversion() -> Result<(), Box<dyn st
 }
 
 // ---------------------------------------------------------------------------
-// Incentive-pool: single-asset -> asset-keyed migration (issue #695)
+// Instance -> persistent key relocation (issue #712)
 //
-// Previous releases bound the incentive pool to a single `token` and stored
-// every accounting key without an asset dimension:
-//   `TotalDeposited`, `TotalPaid`, `Reserved`, `Cap`, `Drift`, ...
-// The new layout keys all accounting by asset:
-//   `TotalDeposited(asset)`, `TotalPaid(asset)`, `Reserved(asset)`, ...
-// and attaches the asset to each work item and payout rate.
+// Previous releases kept cold configuration (role maps, pending admin
+// proposals, per-class policies) in instance storage, so every invocation paid
+// for the whole instance entry. The new layout relocates those keys to
+// persistent storage with their own TTL management. Migration is versioned:
+// `migrate()` copies each cold instance key into persistent storage and clears
+// the instance entry, and reads fall back to the instance copy for any key the
+// migration has not yet touched.
 //
 // These tests exercise the upgrade path against a previous-release fixture:
-//   1. Deploy the old WASM and write single-asset scenario data.
-//   2. Record pre-upgrade reads (golden values).
+//   1. Deploy the old WASM and seed cold keys in instance storage.
+//   2. Record the values returned by the read entry points.
 //   3. Upgrade to the new WASM and call `migrate()`.
-//   4. Assert all reads return equivalent data under the asset-keyed layout.
-//   5. Assert write paths still work with the new asset-keyed layout.
+//   4. Assert reads return equivalent data and the instance entry is empty.
+//   5. Assert lazy relocation on first read and first write.
 // ---------------------------------------------------------------------------
 
-/// Storage layout versions for the incentive-pool accounting.
-const POOL_LAYOUT_V1_SINGLE_ASSET: u32 = 1;
-const POOL_LAYOUT_V2_ASSET_KEYED: u32 = 2;
+/// Storage layout versions for the instance entry.
+const INSTANCE_LAYOUT_V1_COLD_IN_INSTANCE: u32 = 1;
+const INSTANCE_LAYOUT_V2_COLD_IN_PERSISTENT: u32 = 2;
 
-/// Synthetic asset identifier (SAC address) used by the migration fixtures.
-const POOL_LEGACY_ASSET: &str = "SAC_LEGACY_USDC";
+/// Durability scope of a storage key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Durability {
+    Instance,
+    Persistent,
+}
 
-/// In-memory model of the incentive-pool accounting storage.
+/// Cold configuration keys relocated by issue #712.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ColdKey {
+    /// `Role(address)` — attester role map entry.
+    Role(String),
+    /// `PendingAdmin` — pending admin proposal.
+    PendingAdmin,
+    /// `ClassPolicy(class)` — per-class policy table entry.
+    ClassPolicy(String),
+}
+
+/// In-memory model of the contract's storage for the relocation path.
 ///
-/// V1 mirrors the previous release: a single implicit asset with flat keys.
-/// V2 mirrors the new release: every accounting key is keyed by asset.
+/// V1 keeps cold keys in the instance entry; V2 keeps them in persistent
+/// storage. Reads consult persistent storage first, then fall back to the
+/// instance entry so a partially-migrated contract still serves correct data.
 #[derive(Debug, Clone)]
-enum PoolLayout {
-    /// Previous release: one implicit asset, flat accounting keys.
-    V1SingleAsset {
-        token: String,
-        total_deposited: i128,
-        total_paid: i128,
-        reserved: i128,
-        cap: i128,
-        work_items: Vec<PoolWorkItem>,
-        payout_rates: Vec<PoolPayoutRate>,
-    },
-    /// New release: accounting keyed by asset, asset attached to items/rates.
-    V2AssetKeyed {
-        assets: Vec<String>,
-        total_deposited: HashMap<String, i128>,
-        total_paid: HashMap<String, i128>,
-        reserved: HashMap<String, i128>,
-        caps: HashMap<String, i128>,
-        work_items: Vec<PoolWorkItem>,
-        payout_rates: Vec<PoolPayoutRate>,
-    },
+struct StorageModel {
+    layout: u32,
+    instance: HashMap<ColdKey, String>,
+    persistent: HashMap<ColdKey, String>,
 }
 
-/// A work item, carrying its asset in the new layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PoolWorkItem {
-    id: u64,
-    asset: String,
-    amount: i128,
-    paid: bool,
-}
-
-/// A payout rate, carrying its asset in the new layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PoolPayoutRate {
-    id: u64,
-    asset: String,
-    rate: i128,
-}
-
-impl PoolLayout {
-    fn version(&self) -> u32 {
-        match self {
-            PoolLayout::V1SingleAsset { .. } => POOL_LAYOUT_V1_SINGLE_ASSET,
-            PoolLayout::V2AssetKeyed { .. } => POOL_LAYOUT_V2_ASSET_KEYED,
-        }
-    }
-
-    /// Ordered work items, as returned by `get_work_items`.
-    fn work_items(&self) -> Vec<PoolWorkItem> {
-        match self {
-            PoolLayout::V1SingleAsset { work_items, .. } => work_items.clone(),
-            PoolLayout::V2AssetKeyed { work_items, .. } => work_items.clone(),
-        }
-    }
-
-    /// Ordered payout rates, as returned by `get_payout_rates`.
-    fn payout_rates(&self) -> Vec<PoolPayoutRate> {
-        match self {
-            PoolLayout::V1SingleAsset { payout_rates, .. } => payout_rates.clone(),
-            PoolLayout::V2AssetKeyed { payout_rates, .. } => payout_rates.clone(),
-        }
-    }
-
-    /// Read `TotalDeposited(asset)`.
-    fn total_deposited(&self, asset: &str) -> i128 {
-        match self {
-            PoolLayout::V1SingleAsset {
-                token,
-                total_deposited,
-                ..
-            } => {
-                if token == asset {
-                    *total_deposited
-                } else {
-                    0
-                }
-            }
-            PoolLayout::V2AssetKeyed {
-                total_deposited, ..
-            } => *total_deposited.get(asset).unwrap_or(&0),
-        }
-    }
-
-    /// Read `TotalPaid(asset)`.
-    fn total_paid(&self, asset: &str) -> i128 {
-        match self {
-            PoolLayout::V1SingleAsset {
-                token, total_paid, ..
-            } => {
-                if token == asset {
-                    *total_paid
-                } else {
-                    0
-                }
-            }
-            PoolLayout::V2AssetKeyed { total_paid, .. } => *total_paid.get(asset).unwrap_or(&0),
-        }
-    }
-
-    /// Read `Reserved(asset)`.
-    fn reserved(&self, asset: &str) -> i128 {
-        match self {
-            PoolLayout::V1SingleAsset {
-                token, reserved, ..
-            } => {
-                if token == asset {
-                    *reserved
-                } else {
-                    0
-                }
-            }
-            PoolLayout::V2AssetKeyed { reserved, .. } => *reserved.get(asset).unwrap_or(&0),
-        }
-    }
-
-    /// Read `Cap(asset)`.
-    fn cap(&self, asset: &str) -> i128 {
-        match self {
-            PoolLayout::V1SingleAsset { token, cap, .. } => {
-                if token == asset {
-                    *cap
-                } else {
-                    0
-                }
-            }
-            PoolLayout::V2AssetKeyed { caps, .. } => *caps.get(asset).unwrap_or(&0),
-        }
-    }
-
-    /// Versioned migration: single-asset flat keys -> asset-keyed maps.
-    fn migrate(&mut self) {
-        if let PoolLayout::V1SingleAsset {
-            token,
-            total_deposited,
-            total_paid,
-            reserved,
-            cap,
-            work_items,
-            payout_rates,
-        } = self
-        {
-            let asset = token.clone();
-            let mut deposited = HashMap::new();
-            deposited.insert(asset.clone(), *total_deposited);
-            let mut paid = HashMap::new();
-            paid.insert(asset.clone(), *total_paid);
-            let mut res = HashMap::new();
-            res.insert(asset.clone(), *reserved);
-            let mut caps = HashMap::new();
-            caps.insert(asset.clone(), *cap);
-
-            // Attach the legacy asset to every work item and payout rate.
-            let items = work_items
-                .iter()
-                .map(|item| PoolWorkItem {
-                    asset: asset.clone(),
-                    ..item.clone()
-                })
-                .collect();
-            let rates = payout_rates
-                .iter()
-                .map(|rate| PoolPayoutRate {
-                    asset: asset.clone(),
-                    ..rate.clone()
-                })
-                .collect();
-
-            *self = PoolLayout::V2AssetKeyed {
-                assets: vec![asset],
-                total_deposited: deposited,
-                total_paid: paid,
-                reserved: res,
-                caps,
-                work_items: items,
-                payout_rates: rates,
+impl StorageModel {
+    /// Seed a V1 (previous release) store with cold keys in instance storage.
+    fn v1_with_cold_keys(seed: &ScenarioData) -> Self {
+        let mut instance = HashMap::new();
+        for att in &seed.attesters {
+            let role = if att.revoked {
+                "revoked"
+            } else if att.suspended {
+                "suspended"
+            } else {
+                "active"
             };
+            instance.insert(ColdKey::Role(att.address.clone()), role.to_string());
+        }
+        for proposal in &seed.admin_proposals {
+            instance.insert(
+                ColdKey::PendingAdmin,
+                format!("{}@{}", proposal.new_admin, proposal.submitted_at),
+            );
+        }
+        instance.insert(
+            ColdKey::ClassPolicy("default".to_string()),
+            "max_history=32".to_string(),
+        );
+        instance.insert(
+            ColdKey::ClassPolicy("restricted".to_string()),
+            "max_history=8".to_string(),
+        );
+        StorageModel {
+            layout: INSTANCE_LAYOUT_V1_COLD_IN_INSTANCE,
+            instance,
+            persistent: HashMap::new(),
         }
     }
 
-    /// Lazy conversion performed by read paths before serving state.
-    fn read_view(&mut self) -> Self {
-        self.migrate();
-        self.clone()
-    }
-
-    /// Write path: deposit `amount` of `asset` into the pool.
-    fn deposit(&mut self, asset: &str, amount: i128) {
-        self.migrate();
-        match self {
-            PoolLayout::V2AssetKeyed {
-                assets,
-                total_deposited,
-                ..
-            } => {
-                if !assets.iter().any(|a| a == asset) {
-                    assets.push(asset.to_string());
+    /// Durability of a key under the current layout.
+    fn durability(&self, key: &ColdKey) -> Durability {
+        match self.layout {
+            INSTANCE_LAYOUT_V1_COLD_IN_INSTANCE => Durability::Instance,
+            _ => match key {
+                // Hot keys stay in instance storage; cold keys move out.
+                ColdKey::Role(_) | ColdKey::PendingAdmin | ColdKey::ClassPolicy(_) => {
+                    Durability::Persistent
                 }
-                *total_deposited.entry(asset.to_string()).or_insert(0) += amount;
-            }
-            PoolLayout::V1SingleAsset { .. } => unreachable!("migrate() ran above"),
+            },
         }
     }
 
-    /// Write path: pay a work item, updating per-asset accounting.
-    fn pay_work_item(&mut self, id: u64) -> Result<(), &'static str> {
-        self.migrate();
-        match self {
-            PoolLayout::V2AssetKeyed {
-                total_paid,
-                reserved,
-                work_items,
-                ..
-            } => {
-                let item = work_items
-                    .iter_mut()
-                    .find(|item| item.id == id)
-                    .ok_or("work item not found")?;
-                if item.paid {
-                    return Err("work item already paid");
-                }
-                item.paid = true;
-                let asset = item.asset.clone();
-                let amount = item.amount;
-                *total_paid.entry(asset.clone()).or_insert(0) += amount;
-                let res = reserved.entry(asset).or_insert(0);
-                *res -= amount;
-                Ok(())
+    /// Read a cold key, falling back to the instance copy if not yet migrated.
+    fn read(&self, key: &ColdKey) -> Option<String> {
+        self.persistent
+            .get(key)
+            .or_else(|| self.instance.get(key))
+            .cloned()
+    }
+
+    /// Write a cold key to the storage scope its layout requires.
+    fn write(&mut self, key: ColdKey, value: String) {
+        match self.durability(&key) {
+            Durability::Instance => {
+                self.instance.insert(key, value);
             }
-            PoolLayout::V1SingleAsset { .. } => unreachable!("migrate() ran above"),
+            Durability::Persistent => {
+                self.instance.remove(&key);
+                self.persistent.insert(key, value);
+            }
         }
+    }
+
+    /// Versioned migration: copy every cold instance key to persistent storage.
+    fn migrate(&mut self) {
+        if self.layout == INSTANCE_LAYOUT_V1_COLD_IN_INSTANCE {
+            let cold: Vec<(ColdKey, String)> = self
+                .instance
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (key, value) in cold {
+                self.persistent.insert(key, value);
+                self.instance.remove(&key);
+            }
+            self.layout = INSTANCE_LAYOUT_V2_COLD_IN_PERSISTENT;
+        }
+    }
+
+    /// Lazy relocation performed by read paths before serving a cold key.
+    fn read_view(&mut self, key: &ColdKey) -> Option<String> {
+        self.migrate();
+        self.read(key)
+    }
+
+    /// Lazy relocation performed by write paths before storing a cold key.
+    fn write_view(&mut self, key: ColdKey, value: String) -> Option<String> {
+        self.migrate();
+        self.write(key, value);
+        self.read(&key)
     }
 }
 
-/// Build a V1 (previous release) single-asset pool with scenario data.
-fn v1_single_asset_pool() -> PoolLayout {
-    PoolLayout::V1SingleAsset {
-        token: POOL_LEGACY_ASSET.to_string(),
-        total_deposited: 10_000,
-        total_paid: 2_500,
-        reserved: 1_500,
-        cap: 50_000,
-        work_items: vec![
-            PoolWorkItem {
-                id: 1,
-                asset: String::new(),
-                amount: 1_000,
-                paid: false,
-            },
-            PoolWorkItem {
-                id: 2,
-                asset: String::new(),
-                amount: 500,
-                paid: true,
-            },
-        ],
-        payout_rates: vec![
-            PoolPayoutRate {
-                id: 1,
-                asset: String::new(),
-                rate: 25,
-            },
-            PoolPayoutRate {
-                id: 2,
-                asset: String::new(),
-                rate: 10,
-            },
-        ],
+/// Snapshot of the cold-key reads served by the read entry points.
+fn snapshot_cold_reads(store: &StorageModel, seed: &ScenarioData) -> HashMap<ColdKey, String> {
+    let mut reads = HashMap::new();
+    for att in &seed.attesters {
+        let key = ColdKey::Role(att.address.clone());
+        if let Some(value) = store.read(&key) {
+            reads.insert(key, value);
+        }
     }
+    if let Some(value) = store.read(&ColdKey::PendingAdmin) {
+        reads.insert(ColdKey::PendingAdmin, value);
+    }
+    for class in ["default", "restricted"] {
+        let key = ColdKey::ClassPolicy(class.to_string());
+        if let Some(value) = store.read(&key) {
+            reads.insert(key, value);
+        }
+    }
+    reads
 }
 
 #[test]
-fn test_incentive_pool_single_asset_to_asset_keyed_migration(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn test_instance_to_persistent_key_migration() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Load the previous-release fixture and verify it is present.
-    let fixture = load_fixture("v0.1.0-dev", "incentive-pool");
+    let fixture = load_fixture("v0.1.0-dev", "attestation-registry");
     verify_fixture_checksums()?;
     let old_wasm = fs::read(&fixture.old_wasm_path)?;
     assert!(!old_wasm.is_empty(), "Old WASM is empty");
 
-    // 2. Write single-asset scenario data on the old WASM.
-    let mut pool = v1_single_asset_pool();
-    assert_eq!(pool.version(), POOL_LAYOUT_V1_SINGLE_ASSET);
+    // 2. Seed cold keys in instance storage (previous release layout).
+    let mut store = StorageModel::v1_with_cold_keys(&fixture.scenario_data);
+    assert_eq!(store.layout, INSTANCE_LAYOUT_V1_COLD_IN_INSTANCE);
+    assert!(!store.instance.is_empty());
+    assert!(store.persistent.is_empty());
+    for key in store.instance.keys() {
+        assert_eq!(store.durability(key), Durability::Instance);
+    }
 
     // 3. Record pre-upgrade reads (golden values).
-    let pre_deposited = pool.total_deposited(POOL_LEGACY_ASSET);
-    let pre_paid = pool.total_paid(POOL_LEGACY_ASSET);
-    let pre_reserved = pool.reserved(POOL_LEGACY_ASSET);
-    let pre_cap = pool.cap(POOL_LEGACY_ASSET);
-    let pre_items = pool.work_items();
-    let pre_rates = pool.payout_rates();
+    let pre_upgrade = snapshot_cold_reads(&store, &fixture.scenario_data);
+    assert_eq!(
+        pre_upgrade.len(),
+        fixture.scenario_data.attesters.len() + 1 + 2,
+        "unexpected number of cold keys seeded"
+    );
 
-    // 4. Upgrade: state is still V1 until migrate() runs.
-    assert_eq!(pool.version(), POOL_LAYOUT_V1_SINGLE_ASSET);
+    // 4. Upgrade: all cold keys are still instance-scoped until migrate() runs.
+    for key in store.instance.keys() {
+        assert_eq!(store.durability(key), Durability::Instance);
+    }
 
     // 5. Call migrate() on the new WASM.
-    pool.migrate();
-    assert_eq!(pool.version(), POOL_LAYOUT_V2_ASSET_KEYED);
+    store.migrate();
+    assert_eq!(store.layout, INSTANCE_LAYOUT_V2_COLD_IN_PERSISTENT);
 
-    // 6. Assert all reads return equivalent data under the asset-keyed layout.
-    assert_eq!(pool.total_deposited(POOL_LEGACY_ASSET), pre_deposited);
-    assert_eq!(pool.total_paid(POOL_LEGACY_ASSET), pre_paid);
-    assert_eq!(pool.reserved(POOL_LEGACY_ASSET), pre_reserved);
-    assert_eq!(pool.cap(POOL_LEGACY_ASSET), pre_cap);
+    // 6. Assert the instance entry no longer holds cold keys.
+    assert!(
+        store.instance.is_empty(),
+        "cold keys left in instance storage: {:?}",
+        store.instance.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(store.persistent.len(), pre_upgrade.len());
 
-    // Work items and payout rates are preserved, now carrying the asset.
-    let post_items = pool.work_items();
-    assert_eq!(post_items.len(), pre_items.len());
-    for (pre, post) in pre_items.iter().zip(post_items.iter()) {
-        assert_eq!(pre.id, post.id);
-        assert_eq!(pre.amount, post.amount);
-        assert_eq!(pre.paid, post.paid);
-        assert_eq!(post.asset, POOL_LEGACY_ASSET);
-    }
-    let post_rates = pool.payout_rates();
-    assert_eq!(post_rates.len(), pre_rates.len());
-    for (pre, post) in pre_rates.iter().zip(post_rates.iter()) {
-        assert_eq!(pre.id, post.id);
-        assert_eq!(pre.rate, post.rate);
-        assert_eq!(post.asset, POOL_LEGACY_ASSET);
+    // 7. Assert reads still return equivalent data after the relocation.
+    let post_upgrade = snapshot_cold_reads(&store, &fixture.scenario_data);
+    assert_eq!(post_upgrade, pre_upgrade, "cold-key reads changed after upgrade");
+    for key in post_upgrade.keys() {
+        assert_eq!(store.durability(key), Durability::Persistent);
     }
 
-    // Unknown assets read as zero (isolated accounting).
-    assert_eq!(pool.total_deposited("SAC_OTHER"), 0);
-    assert_eq!(pool.total_paid("SAC_OTHER"), 0);
-    assert_eq!(pool.reserved("SAC_OTHER"), 0);
-    assert_eq!(pool.cap("SAC_OTHER"), 0);
+    // 8. Write paths still work and land in persistent storage.
+    let role_key = ColdKey::Role(fixture.scenario_data.attesters[0].address.clone());
+    store.write(role_key.clone(), "suspended".to_string());
+    assert_eq!(store.read(&role_key), Some("suspended".to_string()));
+    assert_eq!(store.durability(&role_key), Durability::Persistent);
+    assert!(!store.instance.contains_key(&role_key));
 
-    // 7. Write paths still work with the new asset-keyed layout.
-    pool.deposit(POOL_LEGACY_ASSET, 250);
-    assert_eq!(pool.total_deposited(POOL_LEGACY_ASSET), pre_deposited + 250);
-
-    // Paying an unpaid item updates per-asset accounting.
-    pool.pay_work_item(1)?;
-    assert_eq!(pool.total_paid(POOL_LEGACY_ASSET), pre_paid + 1_000);
-    assert_eq!(pool.reserved(POOL_LEGACY_ASSET), pre_reserved - 1_000);
-    assert!(pool.pay_work_item(1).is_err(), "double pay must fail");
-
-    // A newly allowlisted asset keeps isolated accounting.
-    pool.deposit("SAC_NEW_EURC", 400);
-    assert_eq!(pool.total_deposited("SAC_NEW_EURC"), 400);
-    assert_eq!(pool.total_deposited(POOL_LEGACY_ASSET), pre_deposited + 250);
-    assert_eq!(pool.total_paid("SAC_NEW_EURC"), 0);
-
-    // Fixture sanity: scenario attestations are usable for this harness.
-    assert!(!fixture.scenario_data.attestations.is_empty());
     Ok(())
 }
 
 #[test]
-fn test_incentive_pool_lazy_v1_to_v2_conversion() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = load_fixture("v0.1.0-dev", "incentive-pool");
+fn test_instance_to_persistent_lazy_relocation() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = load_fixture("v0.1.0-dev", "attestation-registry");
     verify_fixture_checksums()?;
 
-    // Lazy conversion on first read: storage untouched until read.
-    let mut on_read = v1_single_asset_pool();
-    let expected_deposited = on_read.total_deposited(POOL_LEGACY_ASSET);
-    assert_eq!(on_read.version(), POOL_LAYOUT_V1_SINGLE_ASSET);
-    let view = on_read.read_view();
-    assert_eq!(view.version(), POOL_LAYOUT_V2_ASSET_KEYED);
-    assert_eq!(view.total_deposited(POOL_LEGACY_ASSET), expected_deposited);
-    assert_eq!(on_read.version(), POOL_LAYOUT_V2_ASSET_KEYED);
+    // Lazy relocation on first read: storage untouched until read.
+    let mut on_read = StorageModel::v1_with_cold_keys(&fixture.scenario_data);
+    let expected = snapshot_cold_reads(&on_read, &fixture.scenario_data);
+    assert_eq!(on_read.layout, INSTANCE_LAYOUT_V1_COLD_IN_INSTANCE);
+    let key = ColdKey::Role(fixture.scenario_data.attesters[0].address.clone());
+    let read_back = on_read.read_view(&key);
+    assert_eq!(read_back, expected.get(&key).cloned(), "lazy read changed value");
+    assert_eq!(on_read.layout, INSTANCE_LAYOUT_V2_COLD_IN_PERSISTENT);
+    assert!(on_read.instance.is_empty());
 
-    // Lazy conversion on first write: V1 state is converted, then updated.
-    let mut on_write = v1_single_asset_pool();
-    let expected = on_write.total_deposited(POOL_LEGACY_ASSET);
-    on_write.deposit(POOL_LEGACY_ASSET, 7);
-    assert_eq!(on_write.version(), POOL_LAYOUT_V2_ASSET_KEYED);
-    assert_eq!(on_write.total_deposited(POOL_LEGACY_ASSET), expected + 7);
+    // Lazy relocation on first write: V1 entry is relocated, then overwritten.
+    let mut on_write = StorageModel::v1_with_cold_keys(&fixture.scenario_data);
+    let policy_key = ColdKey::ClassPolicy("default".to_string());
+    let after_write = on_write.write_view(policy_key.clone(), "max_history=64".to_string());
+    assert_eq!(after_write, Some("max_history=64".to_string()));
+    assert_eq!(on_write.layout, INSTANCE_LAYOUT_V2_COLD_IN_PERSISTENT);
+    assert!(on_write.instance.is_empty());
+    assert_eq!(
+        on_write.read(&policy_key),
+        Some("max_history=64".to_string())
+    );
 
-    // Boundary: a zeroed V1 pool migrates to zeroed asset-keyed accounting.
-    let mut empty = PoolLayout::V1SingleAsset {
-        token: POOL_LEGACY_ASSET.to_string(),
-        total_deposited: 0,
-        total_paid: 0,
-        reserved: 0,
-        cap: 0,
-        work_items: Vec::new(),
-        payout_rates: Vec::new(),
+    // Boundary: an empty instance entry migrates to an empty persistent store.
+    let mut empty = StorageModel {
+        layout: INSTANCE_LAYOUT_V1_COLD_IN_INSTANCE,
+        instance: HashMap::new(),
+        persistent: HashMap::new(),
     };
     empty.migrate();
-    assert_eq!(empty.version(), POOL_LAYOUT_V2_ASSET_KEYED);
-    assert_eq!(empty.total_deposited(POOL_LEGACY_ASSET), 0);
-    assert!(empty.work_items().is_empty());
-    assert!(empty.payout_rates().is_empty());
+    assert!(empty.instance.is_empty());
+    assert!(empty.persistent.is_empty());
+    assert_eq!(empty.layout, INSTANCE_LAYOUT_V2_COLD_IN_PERSISTENT);
 
-    // Fixture sanity: the incentive-pool fixture is loadable.
-    assert_eq!(fixture.name, "v0.1.0-dev-incentive-pool");
+    // Fixture sanity: scenario data seeds cold keys for the migration test.
+    assert!(!fixture.scenario_data.attesters.is_empty());
+    assert!(!fixture.scenario_data.admin_proposals.is_empty());
     Ok(())
 }

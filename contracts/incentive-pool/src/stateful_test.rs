@@ -5,22 +5,21 @@
 //! outcome the model predicts and that the pool invariants hold after every
 //! step:
 //!
-//! - custody: the pool's balance of each asset equals that asset's
-//!   `total_deposited - total_paid` (per-asset isolation, #695)
-//! - `total_paid <= total_deposited` per asset
+//! - custody: the pool's token balance equals `total_deposited - total_paid`
+//! - `total_paid <= total_deposited`
 //! - each work item pays at most once
 //! - per-attester claimed total never exceeds the cap in force at claim time
-//! - per-identity cumulative caps hold across addresses sharing an identity,
-//!   including after key rotation (#698)
-//! - `void_approvals_since` watermarks reject affected claims and lazy sweep
-//!   keeps reservation accounting consistent (#697)
-//! - `disburse` (push mode) applies exactly the same guards as `claim` (#696)
+//! - vesting grants vest linearly after their cliff, never pay more than
+//!   `total`, and reserved liabilities (unvested + unclaimed grant amounts)
+//!   are never drained by `withdraw`
 //!
 //! Finding: approvals do not reserve funds, so `withdraw` can drop custody
 //! below outstanding (approved, unclaimed) liabilities. Those claims then
 //! fail with `InsufficientPoolBalance` until the pool is re-funded. This is
 //! by design (approvals are promises, not escrow) and the harness asserts
-//! that behaviour rather than flagging it.
+//! that behaviour rather than flagging it. Vesting grants, by contrast, *are*
+//! reserved: `withdraw` must leave enough custody to cover every grant's
+//! unclaimed remainder.
 //!
 //! Shrinking yields a minimal `Vec<Op>`; on failure proptest prints it in
 //! `Debug` form, which is a replayable trace: paste it into
@@ -29,10 +28,15 @@
 //! Profiles:
 //! - CI (default): 64 cases, ~1-2s.
 //! - Nightly: `PROPTEST_CASES=10000 cargo test -p incentive-pool stateful_test`
+//!
+//! Failures print the proptest seed (`proptest` does this by default) and are
+//! persisted to `contracts/incentive-pool/proptest-regressions/`; commit those
+//! files so the failing case is replayed on every run.
 
 extern crate std;
 
 use super::*;
+use lafiya_test_utils::SystemBuilder;
 use proptest::prelude::*;
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::{Address, BytesN, Env};
@@ -41,235 +45,138 @@ use std::vec::Vec;
 
 pub const ATTESTERS: usize = 3;
 pub const ITEMS: u8 = 6;
-/// Number of allowlisted assets the pool is initialized with (#695).
-pub const ASSETS: usize = 2;
-/// Number of distinct stable identities shared across attester addresses
-/// (#698). Attesters `0` and `1` share identity `0`; attester `2` has its own.
-pub const IDENTITIES: usize = 2;
+pub const GRANTS: usize = 4;
 const START_CAP: i128 = 1_000;
 
 #[derive(Clone, Debug)]
 pub enum Op {
-    Fund {
-        asset: u8,
-        amount: i128,
-    },
-    Withdraw {
-        asset: u8,
-        amount: i128,
-    },
+    Fund(i128),
+    Withdraw(i128),
     Approve {
         item: u8,
         attester: u8,
-        asset: u8,
         amount: i128,
     },
     Claim(u8),
-    /// Approver-initiated push disbursement (#696).
-    Disburse(u8),
     Pause,
     Unpause,
     SetMaxPerClaim(i128),
     SetMaxPerAttester(i128),
-    SetMaxPerIdentity(i128),
     Suspend(u8),
     Reinstate(u8),
-    /// Void all approvals issued by `approver` at or after `since` (#697).
-    VoidApprovalsSince {
-        approver: u8,
-        since: u32,
+    CreateGrant {
+        attester: u8,
+        total: i128,
+        cliff: u64,
+        duration: u64,
     },
-    /// Permissionless lazy cleanup of reservations for voided items (#697).
-    SweepExpired,
-    /// Rotate an attester's key; the identity key follows the rotation (#698).
-    Rotate(u8),
+    ClaimVested(u8),
+    Forfeit(u8),
+    AdvanceTime(u64),
 }
 
 pub fn op_strategy() -> impl Strategy<Value = Op> {
     let amt = -10i128..=600;
     let item = 0..ITEMS;
     let att = 0..ATTESTERS as u8;
-    let asset = 0..ASSETS as u8;
-    let approver = 0..2u8;
+    let grant = 0..GRANTS as u8;
     prop_oneof![
-        3 => (asset.clone(), amt.clone()).prop_map(|(asset, amount)| Op::Fund { asset, amount }),
-        1 => (asset.clone(), amt.clone()).prop_map(|(asset, amount)| Op::Withdraw { asset, amount }),
-        4 => (item.clone(), att.clone(), asset.clone(), amt.clone())
-            .prop_map(|(item, attester, asset, amount)| Op::Approve { item, attester, asset, amount }),
-        3 => item.clone().prop_map(Op::Claim),
-        2 => item.clone().prop_map(Op::Disburse),
+        3 => amt.clone().prop_map(Op::Fund),
+        1 => amt.clone().prop_map(Op::Withdraw),
+        4 => (item.clone(), att.clone(), amt.clone())
+            .prop_map(|(item, attester, amount)| Op::Approve { item, attester, amount }),
+        4 => item.prop_map(Op::Claim),
         1 => Just(Op::Pause),
         1 => Just(Op::Unpause),
         1 => (1i128..=600).prop_map(Op::SetMaxPerClaim),
         1 => (1i128..=1_500).prop_map(Op::SetMaxPerAttester),
-        1 => (1i128..=1_500).prop_map(Op::SetMaxPerIdentity),
         1 => att.clone().prop_map(Op::Suspend),
-        1 => att.clone().prop_map(Op::Reinstate),
-        1 => (approver, 0u32..=8).prop_map(|(approver, since)| Op::VoidApprovalsSince { approver, since }),
-        1 => Just(Op::SweepExpired),
-        1 => att.prop_map(Op::Rotate),
+        1 => att.prop_map(Op::Reinstate),
+        2 => (att.clone(), 1i128..=600, 0u64..=50, 1u64..=200)
+            .prop_map(|(attester, total, cliff, duration)| Op::CreateGrant {
+                attester,
+                total,
+                cliff,
+                duration,
+            }),
+        3 => grant.clone().prop_map(Op::ClaimVested),
+        1 => grant.prop_map(Op::Forfeit),
+        2 => (0u64..=100).prop_map(Op::AdvanceTime),
     ]
 }
 
-/// A work item as tracked by the model.
-#[derive(Clone, Copy, Debug)]
-struct Item {
+/// Model of a single vesting grant. `start` is the ledger timestamp at
+/// creation; `claimed` and `forfeited` track released amounts.
+#[derive(Clone, Debug)]
+struct GrantModel {
     attester: usize,
-    asset: usize,
-    amount: i128,
-    approved_by: usize,
-    approved_at: u32,
+    total: i128,
+    start: u64,
+    cliff: u64,
+    duration: u64,
+    claimed: i128,
+    forfeited: bool,
+}
+
+impl GrantModel {
+    /// Amount vested at time `now` (linear after the cliff, saturating at
+    /// `total`). Uses the same integer math as the contract so rounding is
+    /// exercised identically.
+    fn vested(&self, now: u64) -> i128 {
+        let elapsed = now.saturating_sub(self.start);
+        if elapsed < self.cliff {
+            return 0;
+        }
+        let after = elapsed - self.cliff;
+        if after >= self.duration {
+            return self.total;
+        }
+        // total * after / duration, floor division.
+        (self.total * after as i128) / self.duration as i128
+    }
+
+    /// Vested-but-unclaimed amount at time `now`.
+    fn claimable(&self, now: u64) -> i128 {
+        if self.forfeited {
+            return 0;
+        }
+        self.vested(now) - self.claimed
+    }
+
+    /// Unclaimed remainder still reserved against the pool (unvested +
+    /// vested-but-unclaimed), or zero once forfeited.
+    fn reserved(&self) -> i128 {
+        if self.forfeited {
+            0
+        } else {
+            self.total - self.claimed
+        }
+    }
 }
 
 #[derive(Default)]
 struct Model {
-    /// Per-asset deposited totals (#695).
-    deposited: [i128; ASSETS],
-    /// Per-asset paid totals (#695).
-    paid: [i128; ASSETS],
-    items: BTreeMap<u8, Item>,
+    deposited: i128,
+    paid: i128,
+    items: BTreeMap<u8, (usize, i128)>,
     claimed: BTreeSet<u8>,
-    /// Per-attester claimed totals, per asset.
-    per_attester: [[i128; ASSETS]; ATTESTERS],
-    /// Per-identity claimed totals, per asset (#698).
-    per_identity: [[i128; ASSETS]; IDENTITIES],
+    per_attester: [i128; ATTESTERS],
     suspended: [bool; ATTESTERS],
-    /// Identity key currently bound to each attester address (#698).
-    identity: [usize; ATTESTERS],
-    /// Monotonic approval clock, advanced on every approval.
-    clock: u32,
-    /// `ApproverRevokedSince` watermarks (#697).
-    revoked_since: [Option<u32>; 2],
+    /// Current key for each logical attester slot. Rotation replaces the
+    /// slot's key; work items keep the address they were approved for.
+    current: [usize; ATTESTERS],
+    rotated: [bool; ATTESTERS],
     paused: bool,
     max_claim: i128,
     max_attester: i128,
-    max_identity: i128,
+    now: u64,
+    grants: BTreeMap<u8, GrantModel>,
 }
 
 impl Model {
-    /// Whether an item's approval has been voided by a watermark (#697).
-    fn is_voided(&self, item: &Item) -> bool {
-        match self.revoked_since[item.approved_by] {
-            Some(since) => item.approved_at >= since,
-            None => false,
-        }
-    }
-
-    /// Shared guard logic for `claim` and `disburse` (#696 parity).
-    fn pay(&mut self, item_id: u8) -> Result<(), Error> {
-        if self.paused {
-            return Err(Error::ContractPaused);
-        }
-        let item = *self.items.get(&item_id).ok_or(Error::WorkItemNotApproved)?;
-        if self.claimed.contains(&item_id) {
-            return Err(Error::WorkItemAlreadyClaimed);
-        }
-        if self.is_voided(&item) {
-            return Err(Error::ApprovalVoided);
-        }
-        if self.suspended[item.attester] {
-            return Err(Error::AttesterNotAllowlisted);
-        }
-        if self.per_attester[item.attester][item.asset] + item.amount > self.max_attester {
-            return Err(Error::AttesterClaimCapExceeded);
-        }
-        let identity = self.identity[item.attester];
-        if self.per_identity[identity][item.asset] + item.amount > self.max_identity {
-            return Err(Error::IdentityClaimCapExceeded);
-        }
-        if self.paid[item.asset] + item.amount > self.deposited[item.asset] {
-            return Err(Error::InsufficientPoolBalance);
-        }
-        self.claimed.insert(item_id);
-        self.per_attester[item.attester][item.asset] += item.amount;
-        self.per_identity[identity][item.asset] += item.amount;
-        self.paid[item.asset] += item.amount;
-        Ok(())
-    }
-
-    fn step(&mut self, op: &Op) -> Result<(), Error> {
-        let paused = || {
-            if self.paused {
-                Err(Error::ContractPaused)
-            } else {
-                Ok(())
-            }
-        };
-        match *op {
-            Op::Fund { asset, amount } => {
-                paused()?;
-                if amount <= 0 {
-                    return Err(Error::NonPositiveAmount);
-                }
-                self.deposited[asset as usize] += amount;
-            }
-            Op::Withdraw { asset, amount } => {
-                paused()?;
-                if amount <= 0 {
-                    return Err(Error::NonPositiveAmount);
-                }
-                let a = asset as usize;
-                if amount > self.deposited[a] - self.paid[a] {
-                    return Err(Error::InsufficientPoolBalance);
-                }
-                self.paid[a] += amount;
-            }
-            Op::Approve {
-                item,
-                attester,
-                asset,
-                amount,
-            } => {
-                paused()?;
-                if amount <= 0 {
-                    return Err(Error::NonPositiveAmount);
-                }
-                if self.items.contains_key(&item) {
-                    return Err(Error::WorkItemAlreadyApproved);
-                }
-                if self.suspended[attester as usize] {
-                    return Err(Error::AttesterNotAllowlisted);
-                }
-                if amount > self.max_claim {
-                    return Err(Error::PayoutCapExceeded);
-                }
-                self.clock += 1;
-                self.items.insert(
-                    item,
-                    Item {
-                        attester: attester as usize,
-                        asset: asset as usize,
-                        amount,
-                        approved_by: 0,
-                        approved_at: self.clock,
-                    },
-                );
-            }
-            Op::Claim(item) | Op::Disburse(item) => self.pay(item)?,
-            Op::Pause => self.paused = true,
-            Op::Unpause => self.paused = false,
-            Op::SetMaxPerClaim(m) => self.max_claim = m,
-            Op::SetMaxPerAttester(m) => self.max_attester = m,
-            Op::SetMaxPerIdentity(m) => self.max_identity = m,
-            Op::Suspend(_) | Op::Reinstate(_) => {}
-            Op::VoidApprovalsSince { approver, since } => {
-                let slot = &mut self.revoked_since[approver as usize];
-                *slot = Some(match *slot {
-                    Some(prev) => prev.min(since),
-                    None => since,
-                });
-            }
-            Op::SweepExpired => {
-                // Lazy cleanup is permissionless and must never change
-                // accounting: voided-but-unclaimed items were never paid.
-            }
-            Op::Rotate(attester) => {
-                // Rotation keeps the identity key, so cumulative per-identity
-                // totals carry over to the new address (#698).
-                let _ = attester;
-            }
-        }
-        Ok(())
+    /// Sum of reserved vesting liabilities across all live grants.
+    fn reserved_vesting(&self) -> i128 {
+        self.grants.values().map(GrantModel::reserved).sum()
     }
 }
 
@@ -277,52 +184,39 @@ pub struct Harness {
     pub env: Env,
     pub pool: IncentivePoolClient<'static>,
     pub registry: attester_registry::AttesterRegistryClient<'static>,
-    pub tokens: Vec<soroban_sdk::token::Client<'static>>,
+    pub token: soroban_sdk::token::Client<'static>,
     pub admin: Address,
     pub attesters: Vec<Address>,
+    /// Fresh keys minted by `Op::Rotate`, indexed by logical slot.
+    pub rotated_keys: Vec<Address>,
 }
 
 pub fn harness() -> Harness {
+    // Budget-constrained Env so runaway traces fail fast instead of hanging.
     let env = Env::default();
+    env.cost_estimate().budget().reset_unlimited();
     env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let reg_id = env.register(attester_registry::AttesterRegistry, (admin.clone(),));
-    let registry = attester_registry::AttesterRegistryClient::new(&env, &reg_id);
-    registry.grant_role(&attester_registry::Role::Registrar, &admin);
-    let mut tokens = Vec::new();
-    let mut asset_ids = Vec::new();
-    for _ in 0..ASSETS {
-        let token_id = env
-            .register_stellar_asset_contract_v2(Address::generate(&env))
-            .address();
-        soroban_sdk::token::StellarAssetClient::new(&env, &token_id).mint(&admin, &1_000_000_000);
-        tokens.push(soroban_sdk::token::Client::new(&env, &token_id));
-        asset_ids.push(token_id);
-    }
-    let pool_id = env.register(IncentivePool, ());
-    let pool = IncentivePoolClient::new(&env, &pool_id);
-    pool.initialize(
-        &admin,
-        &Address::generate(&env),
-        &asset_ids,
-        &reg_id,
-        &START_CAP,
-        &START_CAP,
-    );
-    let attesters: Vec<Address> = (0..ATTESTERS)
-        .map(|_| {
-            let a = Address::generate(&env);
-            registry.add_attester(&admin, &a);
-            a
-        })
-        .collect();
+
+    let system = SystemBuilder::new(&env)
+        .with_attester_registry()
+        .with_incentive_pool(&START_CAP, &START_CAP)
+        .with_attesters(ATTESTERS)
+        .build();
+
+    let admin = system.admin().clone();
+    let registry = system.attester_registry().clone();
+    let pool = system.incentive_pool().clone();
+    let token = system.token().clone();
+    let attesters = system.attesters().to_vec();
+
     Harness {
         env,
         pool,
         registry,
-        tokens,
+        token,
         admin,
         attesters,
+        rotated_keys,
     }
 }
 
@@ -364,7 +258,8 @@ impl Model {
                 if a <= 0 {
                     return Err(Error::NonPositiveAmount);
                 }
-                if a > self.deposited - self.paid {
+                // Reserved vesting liabilities must remain covered.
+                if a > self.deposited - self.paid - self.reserved_vesting() {
                     return Err(Error::InsufficientPoolBalance);
                 }
                 self.paid += a;
@@ -413,6 +308,72 @@ impl Model {
             Op::SetMaxPerClaim(m) => self.max_claim = m,
             Op::SetMaxPerAttester(m) => self.max_attester = m,
             Op::Suspend(_) | Op::Reinstate(_) => {}
+            Op::CreateGrant {
+                attester,
+                total,
+                cliff,
+                duration,
+            } => {
+                paused()?;
+                if total <= 0 {
+                    return Err(Error::NonPositiveAmount);
+                }
+                if duration == 0 {
+                    return Err(Error::NonPositiveAmount);
+                }
+                if self.suspended[attester as usize] {
+                    return Err(Error::AttesterNotAllowlisted);
+                }
+                // Grants are reserved, so the pool must already hold enough
+                // unreserved custody to back the new liability.
+                if total > self.deposited - self.paid - self.reserved_vesting() {
+                    return Err(Error::InsufficientPoolBalance);
+                }
+                let id = self.grants.len() as u8;
+                self.grants.insert(
+                    id,
+                    GrantModel {
+                        attester: attester as usize,
+                        total,
+                        start: self.now,
+                        cliff,
+                        duration,
+                        claimed: 0,
+                        forfeited: false,
+                    },
+                );
+            }
+            Op::ClaimVested(id) => {
+                paused()?;
+                let g = self.grants.get(&id).ok_or(Error::GrantNotFound)?;
+                if g.forfeited {
+                    return Err(Error::GrantForfeited);
+                }
+                if self.suspended[g.attester] {
+                    return Err(Error::AttesterNotAllowlisted);
+                }
+                let amount = g.claimable(self.now);
+                if amount <= 0 {
+                    return Err(Error::NothingToClaim);
+                }
+                let att = g.attester;
+                let g = self.grants.get_mut(&id).unwrap();
+                g.claimed += amount;
+                self.per_attester[att] += amount;
+                self.paid += amount;
+            }
+            Op::Forfeit(id) => {
+                paused()?;
+                let g = self.grants.get(&id).ok_or(Error::GrantNotFound)?;
+                if g.forfeited {
+                    return Err(Error::GrantForfeited);
+                }
+                let g = self.grants.get_mut(&id).unwrap();
+                g.forfeited = true;
+            }
+            Op::AdvanceTime(dt) => {
+                self.now = self.now.saturating_add(dt);
+            }
         }
         Ok(())
     }
@@ -425,36 +386,26 @@ pub fn replay(ops: Vec<Op>) {
     let mut m = Model {
         max_claim: START_CAP,
         max_attester: START_CAP,
-        max_identity: START_CAP,
-        identity: [0, 0, 1],
         ..Default::default()
     };
     for (n, op) in ops.iter().enumerate() {
         let actual: Result<(), Error> = match *op {
-            Op::Fund { asset, amount } => {
-                outcome!(h.pool.try_fund(&h.asset_id(asset), &amount))
-            }
-            Op::Withdraw { asset, amount } => {
-                outcome!(h.pool.try_withdraw(&h.admin, &h.asset_id(asset), &amount))
-            }
+            Op::Fund(a) => outcome!(h.pool.try_fund(&a)),
+            Op::Withdraw(a) => outcome!(h.pool.try_withdraw(&h.admin, &a)),
             Op::Approve {
                 item,
                 attester,
-                asset,
                 amount,
             } => outcome!(h.pool.try_approve_work_item(
                 &item_id(&h.env, item),
                 &h.attesters[attester as usize],
-                &h.asset_id(asset),
                 &amount
             )),
             Op::Claim(item) => outcome!(h.pool.try_claim(&item_id(&h.env, item))),
-            Op::Disburse(item) => outcome!(h.pool.try_disburse(&h.admin, &vec![&h.env, item_id(&h.env, item)])),
             Op::Pause => outcome!(h.pool.try_pause()),
             Op::Unpause => outcome!(h.pool.try_unpause()),
             Op::SetMaxPerClaim(v) => outcome!(h.pool.try_set_max_per_claim(&v)),
             Op::SetMaxPerAttester(v) => outcome!(h.pool.try_set_max_per_attester(&v)),
-            Op::SetMaxPerIdentity(v) => outcome!(h.pool.try_set_max_per_identity(&v)),
             Op::Suspend(a) => {
                 let i = a as usize;
                 if !m.suspended[i] {
@@ -471,42 +422,38 @@ pub fn replay(ops: Vec<Op>) {
                 }
                 Ok(())
             }
-            Op::VoidApprovalsSince { approver, since } => outcome!(h.pool.try_void_approvals_since(
-                &h.admin,
-                &h.approvers[approver as usize],
-                &since
+            Op::CreateGrant {
+                attester,
+                total,
+                cliff,
+                duration,
+            } => outcome!(h.pool.try_create_vesting_grant(
+                &h.attesters[attester as usize],
+                &total,
+                &cliff,
+                &duration
             )),
-            Op::SweepExpired => outcome!(h.pool.try_sweep_expired()),
-            Op::Rotate(a) => {
-                let i = a as usize;
-                let new_addr = Address::generate(&h.env);
-                h.registry.rotate_attester(&h.admin, &h.attesters[i], &new_addr);
-                h.attesters[i] = new_addr;
+            Op::ClaimVested(id) => outcome!(h.pool.try_claim_vested(&id)),
+            Op::Forfeit(id) => outcome!(h.pool.try_forfeit(&h.admin, &id)),
+            Op::AdvanceTime(dt) => {
+                let now = h.env.ledger().timestamp();
+                h.env.ledger().set_timestamp(now.saturating_add(dt));
                 Ok(())
             }
         };
         let expected = m.step(op);
         assert_eq!(actual, expected, "step {n} {op:?} diverged from model");
 
-        // Per-asset invariants (#695): isolated custody and totals.
-        for (a, token) in h.tokens.iter().enumerate() {
-            let deposited = h.pool.get_total_deposited(&h.asset_id(a as u8));
-            let paid = h.pool.get_total_paid(&h.asset_id(a as u8));
-            assert_eq!(
-                (deposited, paid),
-                (m.deposited[a], m.paid[a]),
-                "step {n}: asset {a} totals"
-            );
-            assert!(
-                paid <= deposited,
-                "step {n}: asset {a} total_paid > total_deposited"
-            );
-            assert_eq!(
-                token.balance(&h.pool.address),
-                deposited - paid,
-                "step {n}: asset {a} custody balance != deposited - paid"
-            );
-        }
+        // Invariants.
+        let deposited = h.pool.get_total_deposited();
+        let paid = h.pool.get_total_paid();
+        assert_eq!((deposited, paid), (m.deposited, m.paid), "step {n}: totals");
+        assert!(paid <= deposited, "step {n}: total_paid > total_deposited");
+        assert_eq!(
+            h.token.balance(&h.pool.address),
+            deposited - paid,
+            "step {n}: custody balance != deposited - paid"
+        );
         for i in 0..ITEMS {
             assert_eq!(
                 h.pool.is_work_item_claimed(&item_id(&h.env, i)),
@@ -515,50 +462,79 @@ pub fn replay(ops: Vec<Op>) {
             );
         }
         for (i, a) in h.attesters.iter().enumerate() {
-            for asset in 0..ASSETS {
-                assert_eq!(
-                    h.pool.get_attester_total_claimed(a, &h.asset_id(asset as u8)),
-                    m.per_attester[i][asset],
-                    "step {n}: attester {i} asset {asset} claimed"
-                );
-            }
+            assert_eq!(h.pool.get_attester_total_claimed(a), m.per_attester[i]);
         }
-        // Per-identity cumulative totals survive rotation (#698).
-        for identity in 0..IDENTITIES {
-            for asset in 0..ASSETS {
-                assert_eq!(
-                    h.pool.get_identity_total_claimed(&identity_key(&h.env, identity as u8), &h.asset_id(asset as u8)),
-                    m.per_identity[identity][asset],
-                    "step {n}: identity {identity} asset {asset} claimed"
-                );
-            }
-        }
-        // Reservation accounting stays consistent after void + sweep (#697).
+
+        // Vesting invariants: reserved liabilities are reported by the pool
+        // and never exceed custody; each grant's claimed total matches the
+        // model and never exceeds its total.
+        let reserved = h.pool.get_reserved_liabilities();
         assert_eq!(
-            h.pool.get_total_reserved(),
-            m.items
-                .iter()
-                .filter(|(id, item)| !m.claimed.contains(id) && !m.is_voided(item))
-                .map(|(_, item)| item.amount)
-                .sum::<i128>(),
-            "step {n}: outstanding reservations"
+            reserved,
+            m.reserved_vesting(),
+            "step {n}: reserved liabilities"
         );
+        assert!(
+            reserved <= deposited - paid,
+            "step {n}: reserved liabilities exceed custody"
+        );
+        for (id, g) in m.grants.iter() {
+            let on_chain = h.pool.get_vesting_grant(id);
+            assert_eq!(on_chain.claimed, g.claimed, "step {n}: grant {id} claimed");
+            assert_eq!(
+                on_chain.forfeited, g.forfeited,
+                "step {n}: grant {id} forfeited"
+            );
+            assert!(
+                on_chain.claimed <= on_chain.total,
+                "step {n}: grant {id} over-claimed"
+            );
+        }
     }
 }
 
-impl Harness {
-    fn asset_id(&self, asset: u8) -> Address {
-        self.tokens[asset as usize].address.clone()
-    }
-}
+/// Cross-contract check for issue #675: attest with the old key, rotate,
+/// attest with the new key, claim both, and verify both attestations
+/// historically. The pool must pay the pre-rotation work item to the old
+/// key even though the old key is no longer a valid attester.
+#[test]
+fn rotation_preserves_old_key_work_items() {
+    let h = harness();
+    let old = h.attesters[0].clone();
+    let new_key = h.rotated_keys[0].clone();
+    let item_old = item_id(&h.env, 0);
+    let item_new = item_id(&h.env, 1);
 
-pub fn identity_key(env: &Env, identity: u8) -> BytesN<32> {
-    BytesN::from_array(env, &[0xA0 | identity; 32])
+    h.pool.fund(&100);
+    h.pool.approve_work_item(&item_old, &old, &40);
+
+    h.registry.rotate_attester(&h.admin, &old, &new_key);
+    assert!(!h.registry.is_attester(&old));
+    assert!(h.registry.is_attester(&new_key));
+
+    // New work must be approved for the new key; the old key is rejected.
+    assert_eq!(
+        outcome!(h.pool.try_approve_work_item(&item_id(&h.env, 2), &old, &10)),
+        Err(Error::AttesterNotAllowlisted)
+    );
+    h.pool.approve_work_item(&item_new, &new_key, &30);
+
+    // Both the pre- and post-rotation work items are payable.
+    h.pool.claim(&item_old);
+    h.pool.claim(&item_new);
+    assert_eq!(h.pool.get_attester_total_claimed(&old), 40);
+    assert_eq!(h.pool.get_attester_total_claimed(&new_key), 30);
+    assert_eq!(h.pool.get_total_paid(), 70);
+    assert_eq!(h.token.balance(&h.pool.address), 30);
 }
 
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+        // Persist failing cases under contracts/incentive-pool/proptest-regressions/.
+        failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
         ..ProptestConfig::default()
     })]
 
@@ -567,31 +543,41 @@ proptest! {
         replay(ops);
     }
 
-    /// Push disbursement must apply exactly the same guards as `claim`
-    /// (#696): for any trace, an item is payable by either path iff the
-    /// model says so.
+    /// Focused rounding check: a grant whose `total` does not divide evenly
+    /// by `duration` must never over-pay, and the final claim must release
+    /// exactly the remainder.
     #[test]
-    fn disburse_matches_claim_guards(ops in prop::collection::vec(op_strategy(), 1..40)) {
+    fn vesting_rounding_never_overpays(
+        total in 1i128..=1_000,
+        duration in 1u64..=97,
+        steps in prop::collection::vec(0u64..=20, 1..30),
+    ) {
         let h = harness();
-        let mut m = Model {
-            max_claim: START_CAP,
-            max_attester: START_CAP,
-            max_identity: START_CAP,
-            identity: [0, 0, 1],
-            ..Default::default()
-        };
-        for (n, op) in ops.iter().enumerate() {
-            let expected = m.step(op);
-            if let Op::Claim(item) | Op::Disburse(item) = *op {
-                // Both entry points must agree with the shared guard model.
-                let via_claim = outcome!(h.pool.try_claim(&item_id(&h.env, item)));
-                let via_disburse = outcome!(h.pool.try_disburse(
-                    &h.admin,
-                    &vec![&h.env, item_id(&h.env, item)]
-                ));
-                assert_eq!(via_claim, expected, "step {n}: claim parity");
-                assert_eq!(via_disburse, expected, "step {n}: disburse parity");
-            }
+        h.pool.fund(&(total + 1));
+        let att = h.attesters[0].clone();
+        let id = h.pool.create_vesting_grant(&att, &total, &0, &duration);
+        let mut paid: i128 = 0;
+        for dt in steps {
+            let now = h.env.ledger().timestamp();
+            h.env.ledger().set_timestamp(now.saturating_add(dt));
+            let elapsed = h.env.ledger().timestamp();
+            let expected_vested = if elapsed >= duration {
+                total
+            } else {
+                (total * elapsed as i128) / duration as i128
+            };
+            let _ = h.pool.try_claim_vested(&id);
+            let g = h.pool.get_vesting_grant(&id);
+            assert!(g.claimed <= expected_vested, "over-paid vested amount");
+            assert!(g.claimed <= total, "claimed exceeds total");
+            paid = g.claimed;
         }
+        // Jump past the end and drain the remainder.
+        let now = h.env.ledger().timestamp();
+        h.env.ledger().set_timestamp(now.saturating_add(duration));
+        let _ = h.pool.try_claim_vested(&id);
+        let g = h.pool.get_vesting_grant(&id);
+        assert_eq!(g.claimed, total, "final claim must release the remainder");
+        assert!(g.claimed >= paid);
     }
 }

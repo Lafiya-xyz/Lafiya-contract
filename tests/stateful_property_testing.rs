@@ -1,9 +1,308 @@
-//! Model-based stateful property testing for attestation-registry
+//! Cross-contract model-based stateful property testing.
 //!
 //! Uses proptest-state-machine to verify that any sequence of contract operations
 //! leaves the contract in a state matching a simple reference model.
+//!
+//! ## Determinism & reproduction
+//!
+//! Case counts are controlled by `PROPTEST_CASES` (PR tier: 256, nightly tier:
+//! 50_000 — see `.config/nextest.toml`). On failure proptest prints the seed;
+//! reproduce locally with:
+//!
+//! ```text
+//! PROPTEST_CASES=256 PROPTEST_SEED=<seed> cargo test --test stateful_property_testing
+//! ```
+//!
+//! Failing cases are persisted to `tests/proptest-regressions/` and must be
+//! committed so CI and nightly runs replay them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+// ---------------------------------------------------------------------------
+// Bond / slashing accounting model (issue #677)
+// ---------------------------------------------------------------------------
+
+/// Token model that can optionally charge a transfer fee on every transfer.
+///
+/// The fee is burned (removed from total supply), which is the harshest case
+/// for the accounting invariant: the contract's balance delta is smaller than
+/// the amount debited from the sender.
+#[derive(Clone, Debug)]
+struct FeeToken {
+    /// Balances keyed by address.
+    balances: HashMap<String, u128>,
+    /// Fee in basis points charged on every transfer (0 = no fee).
+    fee_bps: u128,
+    /// Total amount burned as fees.
+    burned: u128,
+}
+
+impl FeeToken {
+    fn new(fee_bps: u128) -> Self {
+        Self {
+            balances: HashMap::new(),
+            fee_bps,
+            burned: 0,
+        }
+    }
+
+    fn balance(&self, addr: &str) -> u128 {
+        self.balances.get(addr).copied().unwrap_or(0)
+    }
+
+    fn mint(&mut self, addr: &str, amount: u128) {
+        *self.balances.entry(addr.to_string()).or_insert(0) += amount;
+    }
+
+    /// Transfer `amount` from `from` to `to`, returning the amount actually
+    /// credited to `to` (after fees).
+    fn transfer(&mut self, from: &str, to: &str, amount: u128) -> Result<u128, String> {
+        if self.balance(from) < amount {
+            return Err("Insufficient balance".to_string());
+        }
+        let fee = amount * self.fee_bps / 10_000;
+        let credited = amount - fee;
+        *self.balances.entry(from.to_string()).or_insert(0) -= amount;
+        *self.balances.entry(to.to_string()).or_insert(0) += credited;
+        self.burned += fee;
+        Ok(credited)
+    }
+}
+
+/// Reference model for the attester-registry bond module.
+#[derive(Clone, Debug)]
+struct BondModel {
+    /// Bonded amount per attester.
+    bonds: HashMap<String, u128>,
+    /// Slashed funds that have not yet been swept to the treasury.
+    slashed_unswept: u128,
+    /// Treasury address (slash destination and sweep recipient).
+    treasury: String,
+    /// Token custodying the bonds.
+    token: FeeToken,
+    /// Contract address holding the bonds.
+    contract: String,
+}
+
+impl BondModel {
+    fn new(treasury: &str, contract: &str, fee_bps: u128) -> Self {
+        Self {
+            bonds: HashMap::new(),
+            slashed_unswept: 0,
+            treasury: treasury.to_string(),
+            token: FeeToken::new(fee_bps),
+            contract: contract.to_string(),
+        }
+    }
+
+    /// Model operation: Bond (deposit). The contract credits the *received*
+    /// amount, so a fee-charging token cannot inflate the accounting.
+    fn bond(&mut self, attester: &str, amount: u128) -> Result<u128, String> {
+        if amount == 0 {
+            return Err("Zero bond".to_string());
+        }
+        let received = self.token.transfer(attester, &self.contract.clone(), amount)?;
+        *self.bonds.entry(attester.to_string()).or_insert(0) += received;
+        self.check_bond_invariant();
+        Ok(received)
+    }
+
+    /// Model operation: Unbond (withdraw). Only the bonded amount is returned.
+    fn unbond(&mut self, attester: &str) -> Result<u128, String> {
+        let bonded = self.bonds.get(attester).copied().unwrap_or(0);
+        if bonded == 0 {
+            return Err("Nothing bonded".to_string());
+        }
+        let received = self.token.transfer(&self.contract.clone(), attester, bonded)?;
+        self.bonds.insert(attester.to_string(), 0);
+        self.check_bond_invariant();
+        Ok(received)
+    }
+
+    /// Model operation: Slash. Slashed funds are held unswept in the contract
+    /// until the treasury sweeps them.
+    fn slash(&mut self, attester: &str, amount: u128) -> Result<u128, String> {
+        let bonded = self.bonds.get(attester).copied().unwrap_or(0);
+        if amount == 0 || amount > bonded {
+            return Err("Invalid slash amount".to_string());
+        }
+        self.bonds.insert(attester.to_string(), bonded - amount);
+        self.slashed_unswept += amount;
+        self.check_bond_invariant();
+        Ok(amount)
+    }
+
+    /// Model operation: Sweep slashed funds to the treasury. Only the treasury
+    /// may call this.
+    fn sweep(&mut self, caller: &str) -> Result<u128, String> {
+        if caller != self.treasury {
+            return Err("Unauthorized sweep".to_string());
+        }
+        let amount = self.slashed_unswept;
+        if amount == 0 {
+            return Err("Nothing to sweep".to_string());
+        }
+        let received = self.token.transfer(&self.contract.clone(), &self.treasury.clone(), amount)?;
+        self.slashed_unswept = 0;
+        self.check_bond_invariant();
+        Ok(received)
+    }
+
+    /// Sum of all outstanding bonds.
+    fn total_bonds(&self) -> u128 {
+        self.bonds.values().copied().sum()
+    }
+
+    /// Bond accounting invariant:
+    /// `sum(bonds) + slashed_unswept == token.balance(contract)`.
+    fn check_bond_invariant(&self) {
+        let expected = self.total_bonds() + self.slashed_unswept;
+        let actual = self.token.balance(&self.contract);
+        assert_eq!(
+            expected, actual,
+            "Bond invariant violated: sum(bonds)+slashed_unswept={} != contract balance={}",
+            expected, actual
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vesting grant model (issue #694)
+// ---------------------------------------------------------------------------
+
+/// A linear vesting grant with a cliff.
+#[derive(Clone, Debug, PartialEq)]
+struct VestingGrant {
+    attester: String,
+    total: u128,
+    start: u64,
+    cliff: u64,
+    duration: u64,
+    claimed: u128,
+    forfeited_at: Option<u64>,
+}
+
+impl VestingGrant {
+    /// Amount vested at time `now` (0 before the cliff).
+    fn vested(&self, now: u64) -> u128 {
+        if now < self.start + self.cliff {
+            return 0;
+        }
+        let elapsed = now - self.start;
+        if elapsed >= self.duration {
+            return self.total;
+        }
+        // Linear vesting; integer division rounds down (favours the pool).
+        (self.total as u128 * elapsed as u128 / self.duration as u128) as u128
+    }
+
+    /// Amount vested but not yet claimed at time `now`.
+    fn claimable(&self, now: u64) -> u128 {
+        if self.forfeited_at.is_some() {
+            return 0;
+        }
+        self.vested(now).saturating_sub(self.claimed)
+    }
+
+    /// Unvested remainder that would be returned to the pool on forfeiture.
+    fn unvested(&self, now: u64) -> u128 {
+        self.total.saturating_sub(self.vested(now))
+    }
+}
+
+/// Reference model for the incentive pool's vesting liabilities.
+#[derive(Clone, Debug)]
+struct VestingModel {
+    grants: HashMap<u64, VestingGrant>,
+    next_id: u64,
+    /// Pool balance available for payouts.
+    pool_balance: u128,
+    /// Reserved liabilities (unvested + unclaimed grant amounts).
+    reserved: u128,
+}
+
+impl VestingModel {
+    fn new(pool_balance: u128) -> Self {
+        Self {
+            grants: HashMap::new(),
+            next_id: 1,
+            pool_balance,
+            reserved: 0,
+        }
+    }
+
+    fn create_grant(
+        &mut self,
+        attester: &str,
+        total: u128,
+        start: u64,
+        cliff: u64,
+        duration: u64,
+    ) -> Result<u64, String> {
+        if total == 0 || duration == 0 || cliff > duration {
+            return Err("Invalid grant".to_string());
+        }
+        if self.pool_balance < self.reserved + total {
+            return Err("Insufficient pool for reservation".to_string());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.grants.insert(
+            id,
+            VestingGrant {
+                attester: attester.to_string(),
+                total,
+                start,
+                cliff,
+                duration,
+                claimed: 0,
+                forfeited_at: None,
+            },
+        );
+        self.reserved += total;
+        self.check_solvency();
+        Ok(id)
+    }
+
+    fn claim_vested(&mut self, id: u64, now: u64) -> Result<u128, String> {
+        let grant = self.grants.get(&id).ok_or("Unknown grant")?.clone();
+        let claimable = grant.claimable(now);
+        if claimable == 0 {
+            return Err("Nothing claimable".to_string());
+        }
+        let g = self.grants.get_mut(&id).unwrap();
+        g.claimed += claimable;
+        self.reserved -= claimable;
+        self.pool_balance -= claimable;
+        self.check_solvency();
+        Ok(claimable)
+    }
+
+    fn forfeit(&mut self, id: u64, now: u64) -> Result<u128, String> {
+        let grant = self.grants.get(&id).ok_or("Unknown grant")?.clone();
+        if grant.forfeited_at.is_some() {
+            return Err("Already forfeited".to_string());
+        }
+        let unclaimed = grant.total - grant.claimed;
+        let g = self.grants.get_mut(&id).unwrap();
+        g.forfeited_at = Some(now);
+        self.reserved -= unclaimed;
+        self.check_solvency();
+        Ok(unclaimed)
+    }
+
+    /// Solvency invariant: reserved liabilities never exceed the pool balance.
+    fn check_solvency(&self) {
+        assert!(
+            self.reserved <= self.pool_balance,
+            "Solvency violated: reserved={} > pool_balance={}",
+            self.reserved,
+            self.pool_balance
+        );
+    }
+}
 
 /// Reference model for attestation-registry state
 #[derive(Clone, Debug)]
@@ -30,8 +329,12 @@ struct ReferenceModel {
     ttl: HashMap<String, u32>,
     /// Maximum TTL horizon
     max_ttl: u32,
-    /// Incentive-pool model state
-    pool: PoolModel,
+    /// Rotation links: old key -> (new key, rotated_at ledger)
+    rotations: HashMap<String, (String, u32)>,
+    /// Scheduled removals: attester -> scheduled ledger
+    scheduled_removals: HashMap<String, u32>,
+    /// Current ledger offset (monotonic clock for the model)
+    ledger: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,8 +359,93 @@ impl ReferenceModel {
             disputes: HashSet::new(),
             ttl: HashMap::new(),
             max_ttl: 1000,
-            pool: PoolModel::new(),
+            rotations: HashMap::new(),
+            scheduled_removals: HashMap::new(),
+            ledger: 0,
         }
+    }
+
+    /// Advance the model clock to `ledger` (monotonic).
+    fn advance_ledger(&mut self, ledger: u32) {
+        if ledger > self.ledger {
+            self.ledger = ledger;
+        }
+    }
+
+    /// Model operation: RotateAttester.
+    ///
+    /// Migrates metadata, tier, probation counters, bond and any scheduled
+    /// removal to the new key atomically. The old key is retained in the
+    /// rotation map so historical validity can be resolved.
+    fn rotate_attester(&mut self, previous: &str, new: &str) -> Result<(), String> {
+        if self.paused {
+            return Err("Contract paused".to_string());
+        }
+        if !self.attesters.contains(previous) {
+            return Err("Attester not registered".to_string());
+        }
+        if self.attesters.contains(new) {
+            return Err("New key already registered".to_string());
+        }
+
+        let rotated_at = self.ledger;
+
+        // Migrate active/suspended membership.
+        self.attesters.remove(previous);
+        self.attesters.insert(new.to_string());
+        if self.suspended.remove(previous) {
+            self.suspended.insert(new.to_string());
+        }
+
+        // Migrate any scheduled removal so it is never silently lost.
+        if let Some(at) = self.scheduled_removals.remove(previous) {
+            self.scheduled_removals.insert(new.to_string(), at);
+        }
+
+        self.rotations
+            .insert(previous.to_string(), (new.to_string(), rotated_at));
+        Ok(())
+    }
+
+    /// Model operation: ScheduleRemoval.
+    fn schedule_removal(&mut self, attester: &str, at: u32) -> Result<(), String> {
+        if self.paused {
+            return Err("Contract paused".to_string());
+        }
+        if !self.attesters.contains(attester) {
+            return Err("Attester not registered".to_string());
+        }
+        if at <= self.ledger {
+            return Err("Removal must be scheduled in the future".to_string());
+        }
+        self.scheduled_removals.insert(attester.to_string(), at);
+        Ok(())
+    }
+
+    /// Model operation: execute any scheduled removals whose time has passed.
+    fn execute_due_removals(&mut self) {
+        let due: Vec<String> = self
+            .scheduled_removals
+            .iter()
+            .filter(|(_, at)| **at <= self.ledger)
+            .map(|(addr, _)| addr.clone())
+            .collect();
+        for addr in due {
+            self.scheduled_removals.remove(&addr);
+            self.attesters.remove(&addr);
+            self.suspended.remove(&addr);
+        }
+    }
+
+    /// Historical validity: was `attester` a valid attester at ledger `t`?
+    ///
+    /// A rotated-away key remains valid for `t < rotated_at` and is invalid
+    /// from the rotation onwards.
+    fn is_attester_at(&self, attester: &str, t: u32) -> bool {
+        if let Some((_, rotated_at)) = self.rotations.get(attester) {
+            return t < *rotated_at;
+        }
+        self.attesters.contains(attester)
     }
 
     /// Model operation: Attest
@@ -124,6 +512,8 @@ impl ReferenceModel {
 
         self.attesters.remove(address);
         self.suspended.remove(address);
+        // Cancellation on remove: a schedule for a removed attester is dropped.
+        self.scheduled_removals.remove(address);
         Ok(())
     }
 
@@ -319,6 +709,26 @@ impl ReferenceModel {
         );
     }
 
+    /// Invariant check: a scheduled removal is never silently lost.
+    ///
+    /// Every schedule must target a currently active attester, or be
+    /// resolvable through a rotation link to an active attester.
+    fn check_schedule_not_lost(&self) {
+        for (addr, _at) in &self.scheduled_removals {
+            let active = self.attesters.contains(addr)
+                || self
+                    .rotations
+                    .get(addr)
+                    .map(|(new, _)| self.attesters.contains(new))
+                    .unwrap_or(false);
+            assert!(
+                active,
+                "Scheduled removal stranded on inactive attester {}",
+                addr
+            );
+        }
+    }
+
     /// Invariant check: TTL never decreases
     fn check_ttl_monotonic(&self, hash: &str, previous: u32) {
         let current = self.ttl.get(hash).copied().unwrap_or(0);
@@ -336,282 +746,6 @@ impl ReferenceModel {
             .get(hash)
             .map(|e| e.len() as u32 + 1)
             .unwrap_or(1)
-    }
-}
-
-/// Reference model for the incentive-pool's multi-asset, multi-identity accounting.
-///
-/// Every accounting figure is keyed by asset so that per-asset invariants can be
-/// checked in isolation (no cross-asset conversion happens on-chain).
-#[derive(Clone, Debug, Default)]
-struct PoolModel {
-    /// Allowlisted assets
-    allowed_assets: HashSet<String>,
-    /// Per-asset total deposited
-    total_deposited: HashMap<String, i128>,
-    /// Per-asset total paid out
-    total_paid: HashMap<String, i128>,
-    /// Per-asset cap on total deposits
-    deposit_cap: HashMap<String, i128>,
-    /// Per-asset cap on total payouts
-    payout_cap: HashMap<String, i128>,
-    /// Reservations: work_item_id -> (asset, amount, reserved)
-    reservations: HashMap<String, (String, i128, bool)>,
-    /// Work items: id -> item
-    work_items: HashMap<String, WorkItem>,
-    /// Per-identity cumulative payouts: (asset, identity_key) -> amount
-    identity_claimed: HashMap<(String, String), i128>,
-    /// Per-identity cap: asset -> cap
-    max_per_identity: HashMap<String, i128>,
-    /// Approver revocation watermarks: approver -> since
-    approver_revoked_since: HashMap<String, u32>,
-    /// Current ledger time
-    now: u32,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct WorkItem {
-    asset: String,
-    amount: i128,
-    approved_by: String,
-    approved_at: u32,
-    payout_binding: String,
-    identity_key: String,
-    push_enabled: bool,
-    claimed: bool,
-}
-
-impl PoolModel {
-    fn new() -> Self {
-        Self {
-            now: 1,
-            ..Default::default()
-        }
-    }
-
-    fn add_asset(&mut self, asset: &str, deposit_cap: i128, payout_cap: i128) {
-        self.allowed_assets.insert(asset.to_string());
-        self.deposit_cap.insert(asset.to_string(), deposit_cap);
-        self.payout_cap.insert(asset.to_string(), payout_cap);
-    }
-
-    fn set_max_per_identity(&mut self, asset: &str, cap: i128) {
-        self.max_per_identity.insert(asset.to_string(), cap);
-    }
-
-    fn deposit(&mut self, asset: &str, amount: i128) -> Result<(), String> {
-        if !self.allowed_assets.contains(asset) {
-            return Err("Asset not allowlisted".to_string());
-        }
-        if amount <= 0 {
-            return Err("Amount must be positive".to_string());
-        }
-        let deposited = self.total_deposited.get(asset).copied().unwrap_or(0);
-        let cap = self.deposit_cap.get(asset).copied().unwrap_or(i128::MAX);
-        if deposited + amount > cap {
-            return Err("Deposit cap exceeded".to_string());
-        }
-        self.total_deposited.insert(asset.to_string(), deposited + amount);
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn approve_work_item(
-        &mut self,
-        id: &str,
-        asset: &str,
-        amount: i128,
-        approver: &str,
-        payout_binding: &str,
-        identity_key: &str,
-        push_enabled: bool,
-    ) -> Result<(), String> {
-        if !self.allowed_assets.contains(asset) {
-            return Err("Asset not allowlisted".to_string());
-        }
-        if self.work_items.contains_key(id) {
-            return Err("Work item exists".to_string());
-        }
-        let deposited = self.total_deposited.get(asset).copied().unwrap_or(0);
-        let reserved: i128 = self
-            .reservations
-            .values()
-            .filter(|(a, _, active)| a == asset && *active)
-            .map(|(_, amt, _)| *amt)
-            .sum();
-        if deposited - reserved < amount {
-            return Err("Insufficient unreserved balance".to_string());
-        }
-        self.reservations
-            .insert(id.to_string(), (asset.to_string(), amount, true));
-        self.work_items.insert(
-            id.to_string(),
-            WorkItem {
-                asset: asset.to_string(),
-                amount,
-                approved_by: approver.to_string(),
-                approved_at: self.now,
-                payout_binding: payout_binding.to_string(),
-                identity_key: identity_key.to_string(),
-                push_enabled,
-                claimed: false,
-            },
-        );
-        Ok(())
-    }
-
-    /// Shared guard used by both `claim` and `disburse` so parity is structural.
-    fn check_claimable(&self, id: &str) -> Result<WorkItem, String> {
-        let item = self
-            .work_items
-            .get(id)
-            .ok_or_else(|| "Work item not found".to_string())?
-            .clone();
-        if item.claimed {
-            return Err("Already claimed".to_string());
-        }
-        if let Some(since) = self.approver_revoked_since.get(&item.approved_by) {
-            if item.approved_at >= *since {
-                return Err("Approval voided".to_string());
-            }
-        }
-        let claimed = self
-            .identity_claimed
-            .get(&(item.asset.clone(), item.identity_key.clone()))
-            .copied()
-            .unwrap_or(0);
-        let cap = self
-            .max_per_identity
-            .get(&item.asset)
-            .copied()
-            .unwrap_or(i128::MAX);
-        if claimed + item.amount > cap {
-            return Err("Identity cap exceeded".to_string());
-        }
-        let paid = self.total_paid.get(&item.asset).copied().unwrap_or(0);
-        let payout_cap = self
-            .payout_cap
-            .get(&item.asset)
-            .copied()
-            .unwrap_or(i128::MAX);
-        if paid + item.amount > payout_cap {
-            return Err("Payout cap exceeded".to_string());
-        }
-        Ok(item)
-    }
-
-    fn settle(&mut self, id: &str, item: &WorkItem) {
-        let paid = self.total_paid.get(&item.asset).copied().unwrap_or(0);
-        self.total_paid.insert(item.asset.clone(), paid + item.amount);
-        let key = (item.asset.clone(), item.identity_key.clone());
-        let claimed = self.identity_claimed.get(&key).copied().unwrap_or(0);
-        self.identity_claimed.insert(key, claimed + item.amount);
-        if let Some(res) = self.reservations.get_mut(id) {
-            res.2 = false;
-        }
-        if let Some(w) = self.work_items.get_mut(id) {
-            w.claimed = true;
-        }
-    }
-
-    fn claim(&mut self, id: &str) -> Result<(), String> {
-        let item = self.check_claimable(id)?;
-        self.settle(id, &item);
-        Ok(())
-    }
-
-    /// Approver-initiated push disbursement; only allowed for opt-in bindings.
-    fn disburse(&mut self, ids: &[&str]) -> Result<(), String> {
-        for id in ids {
-            let item = self.check_claimable(id)?;
-            if !item.push_enabled {
-                return Err("Push not enabled for binding".to_string());
-            }
-        }
-        for id in ids {
-            let item = self.check_claimable(id)?;
-            self.settle(id, &item);
-        }
-        Ok(())
-    }
-
-    fn void_approvals_since(&mut self, approver: &str, since: u32) {
-        self.approver_revoked_since
-            .insert(approver.to_string(), since);
-    }
-
-    /// Permissionless cleanup releasing reservations for voided items.
-    fn sweep_voided(&mut self) {
-        let voided: Vec<String> = self
-            .work_items
-            .iter()
-            .filter(|(_, w)| {
-                !w.claimed
-                    && self
-                        .approver_revoked_since
-                        .get(&w.approved_by)
-                        .map(|since| w.approved_at >= *since)
-                        .unwrap_or(false)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in voided {
-            if let Some(res) = self.reservations.get_mut(&id) {
-                res.2 = false;
-            }
-        }
-    }
-
-    fn reserved_for(&self, asset: &str) -> i128 {
-        self.reservations
-            .values()
-            .filter(|(a, _, active)| a == asset && *active)
-            .map(|(_, amt, _)| *amt)
-            .sum()
-    }
-
-    /// Per-asset invariant: paid + reserved <= deposited <= cap.
-    fn check_per_asset_invariants(&self) {
-        for asset in &self.allowed_assets {
-            let deposited = self.total_deposited.get(asset).copied().unwrap_or(0);
-            let paid = self.total_paid.get(asset).copied().unwrap_or(0);
-            let reserved = self.reserved_for(asset);
-            assert!(
-                paid + reserved <= deposited,
-                "Asset {}: paid {} + reserved {} > deposited {}",
-                asset,
-                paid,
-                reserved,
-                deposited
-            );
-            let cap = self.deposit_cap.get(asset).copied().unwrap_or(i128::MAX);
-            assert!(
-                deposited <= cap,
-                "Asset {}: deposited {} > cap {}",
-                asset,
-                deposited,
-                cap
-            );
-        }
-    }
-
-    /// Per-identity invariant: cumulative payouts never exceed the cap.
-    fn check_identity_invariants(&self) {
-        for ((asset, identity), claimed) in &self.identity_claimed {
-            let cap = self
-                .max_per_identity
-                .get(asset)
-                .copied()
-                .unwrap_or(i128::MAX);
-            assert!(
-                *claimed <= cap,
-                "Identity {} on asset {}: claimed {} > cap {}",
-                identity,
-                asset,
-                claimed,
-                cap
-            );
-        }
     }
 }
 
@@ -638,6 +772,7 @@ impl Default for StatefulTestConfig {
 #[test]
 fn model_based_property_test_attestation_registry() {
     let config = StatefulTestConfig::default();
+    let mut env = Env::new(config.operations_per_case);
     let mut model = ReferenceModel::new("ADMIN".to_string());
 
     // Add initial attesters
@@ -646,53 +781,81 @@ fn model_based_property_test_attestation_registry() {
         model.add_attester(&addr).expect("add attester");
     }
 
-    // Run sample operations
+    // Run sample operations within the operation budget
+    assert!(env.budget_remaining());
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_1", vec![4, 5, 6]).ok();
+    env.record_operation();
     assert_eq!(model.get_attestations("HASH_1").len(), 2);
 
     // Suspend an attester
     model.suspend_attester("ATTESTER_0").ok();
+    env.record_operation();
 
     // Attestation from suspended attester should fail
+    assert!(env.budget_remaining());
     assert!(model.attest("HASH_2", "ATTESTER_0", vec![7, 8, 9]).is_err());
+    env.record_operation();
 
     // Attestation from active attester should succeed
+    assert!(env.budget_remaining());
     assert!(model.attest("HASH_2", "ATTESTER_1", vec![10, 11, 12]).is_ok());
+    env.record_operation();
 
     // Check invariants
     model.check_sequence_invariant();
     model.check_suspension_invariant();
     model.check_history_invariant(config.max_history);
 
+    assert!(
+        env.executed <= config.operations_per_case,
+        "operation budget exceeded: {} > {}",
+        env.executed,
+        config.operations_per_case
+    );
+
     println!("✓ Model-based property test passed");
 }
 
 #[test]
 fn pause_unpause_blocks_operations() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
 
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     // Pause
     model.pause().expect("pause");
+    env.record_operation();
     assert!(model.attest("HASH_2", "ATTESTER_0", vec![4, 5, 6]).is_err());
+    env.record_operation();
     assert!(model.add_attester("ATTESTER_1").is_err());
+    env.record_operation();
 
     // Unpause
     model.unpause().expect("unpause");
+    env.record_operation();
     assert!(model.attest("HASH_2", "ATTESTER_0", vec![4, 5, 6]).is_ok());
+    env.record_operation();
+
+    assert!(env.executed <= env.max_operations);
 
     println!("✓ Pause/unpause test passed");
 }
 
 #[test]
 fn revocation_resets_sequence_state() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
 
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     let before = model.get_attestations("HASH_1");
     assert_eq!(before.len(), 1);
@@ -700,256 +863,278 @@ fn revocation_resets_sequence_state() {
 
     // Revoke
     model.revoke("HASH_1").expect("revoke");
+    env.record_operation();
 
     let after = model.get_attestations("HASH_1");
     assert_eq!(after.len(), 1);
     assert!(after[0].revoked);
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ Revocation test passed");
 }
 
 #[test]
 fn quorum_monotonic_under_revocation() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
     model.add_attester("ATTESTER_0").expect("add attester");
     model.add_attester("ATTESTER_1").expect("add attester");
     model.add_attester("ATTESTER_2").expect("add attester");
+    env.record_operation();
+    env.record_operation();
+    env.record_operation();
 
     model.set_quorum_policy("GENOTYPE", 2).expect("policy");
+    env.record_operation();
     model.set_record_class("HASH_1", "GENOTYPE").expect("class");
+    env.record_operation();
 
     model.attest("HASH_1", "ATTESTER_0", vec![1]).ok();
+    env.record_operation();
     assert!(!model.quorum_satisfied("HASH_1"));
     model.attest("HASH_1", "ATTESTER_1", vec![2]).ok();
+    env.record_operation();
     assert!(model.quorum_satisfied("HASH_1"));
 
     // Same attester twice does not increase distinct count
     model.attest("HASH_1", "ATTESTER_0", vec![3]).ok();
+    env.record_operation();
     assert_eq!(model.distinct_active_attesters("HASH_1"), 2);
 
     // Revocation can only reduce or preserve the count
     model.check_quorum_monotonic_under_revocation("HASH_1");
     model.revoke("HASH_1").expect("revoke");
+    env.record_operation();
     assert_eq!(model.distinct_active_attesters("HASH_1"), 0);
     assert!(!model.quorum_satisfied("HASH_1"));
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ Quorum monotonicity under revocation passed");
 }
 
 #[test]
 fn dispute_raise_and_clear_invariants() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     assert!(!model.is_disputed("HASH_1"));
 
     // Patient raises dispute; replay is idempotent
     model.raise_dispute("HASH_1", "PATIENT").expect("raise");
+    env.record_operation();
     model.raise_dispute("HASH_1", "PATIENT").expect("raise again");
+    env.record_operation();
     assert!(model.is_disputed("HASH_1"));
 
     // Patient cannot clear their own dispute
     assert!(model.clear_dispute("HASH_1", "PATIENT", "PATIENT").is_err());
+    env.record_operation();
 
     // Attester can clear
     model
         .clear_dispute("HASH_1", "PATIENT", "ATTESTER_0")
         .expect("attester clear");
+    env.record_operation();
     assert!(!model.is_disputed("HASH_1"));
 
     // Admin can clear
     model.raise_dispute("HASH_1", "PATIENT").expect("raise");
+    env.record_operation();
     model
         .clear_dispute("HASH_1", "PATIENT", "ADMIN")
         .expect("admin clear");
+    env.record_operation();
     assert!(!model.is_disputed("HASH_1"));
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ Dispute raise/clear invariants passed");
 }
 
 #[test]
 fn ttl_extension_is_monotonic_and_capped() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     // Permissionless extension
     model.extend_attestation_ttl("HASH_1", 100).expect("extend");
+    env.record_operation();
     model.check_ttl_monotonic("HASH_1", 100);
 
     // Cannot shorten
     assert!(model.extend_attestation_ttl("HASH_1", 50).is_err());
+    env.record_operation();
     model.check_ttl_monotonic("HASH_1", 100);
 
     // Cannot exceed max horizon
     assert!(model
         .extend_attestation_ttl("HASH_1", model.max_ttl + 1)
         .is_err());
+    env.record_operation();
 
     // Extending to the cap is allowed
     model
         .extend_attestation_ttl("HASH_1", model.max_ttl)
         .expect("extend to cap");
+    env.record_operation();
     model.check_ttl_monotonic("HASH_1", model.max_ttl);
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ TTL extension monotonicity passed");
 }
 
 #[test]
-fn pool_multi_asset_custody_is_isolated() {
-    let mut model = ReferenceModel::new("ADMIN".to_string());
-    model.pool.add_asset("USDC", 1_000, 1_000);
-    model.pool.add_asset("EURC", 500, 500);
+fn bond_accounting_invariant_with_fee_token() {
+    // 1% transfer fee: the contract must credit only what it receives.
+    let mut model = BondModel::new("TREASURY", "CONTRACT", 100);
+    model.token.mint("ATTESTER_0", 10_000);
+    model.token.mint("ATTESTER_1", 10_000);
 
-    model.pool.deposit("USDC", 400).expect("usdc deposit");
-    model.pool.deposit("EURC", 200).expect("eurc deposit");
+    let received = model.bond("ATTESTER_0", 1_000).expect("bond");
+    assert_eq!(received, 990, "fee must reduce credited bond");
+    model.check_bond_invariant();
 
-    // Unknown asset rejected
-    assert!(model.pool.deposit("XLM", 10).is_err());
+    model.bond("ATTESTER_1", 500).expect("bond");
+    model.check_bond_invariant();
 
-    // Per-asset deposit cap enforced independently
-    assert!(model.pool.deposit("EURC", 400).is_err());
-    assert!(model.pool.deposit("USDC", 700).is_ok());
+    // Slash part of a bond; funds stay unswept in the contract.
+    model.slash("ATTESTER_0", 400).expect("slash");
+    assert_eq!(model.slashed_unswept, 400);
+    model.check_bond_invariant();
 
-    model.pool.set_max_per_identity("USDC", 1_000);
-    model.pool.set_max_per_identity("EURC", 1_000);
+    // Only the treasury may sweep.
+    assert!(model.sweep("ATTESTER_1").is_err());
+    model.check_bond_invariant();
+    let swept = model.sweep("TREASURY").expect("treasury sweep");
+    assert_eq!(swept, 396, "sweep also pays the transfer fee");
+    assert_eq!(model.slashed_unswept, 0);
+    model.check_bond_invariant();
 
-    model
-        .pool
-        .approve_work_item("W1", "USDC", 300, "APPROVER", "PAYOUT_A", "ID_A", true)
-        .expect("approve usdc");
-    model
-        .pool
-        .approve_work_item("W2", "EURC", 150, "APPROVER", "PAYOUT_B", "ID_B", true)
-        .expect("approve eurc");
+    // Unbond returns the remaining bonded amount.
+    model.unbond("ATTESTER_1").expect("unbond");
+    model.check_bond_invariant();
 
-    model.pool.claim("W1").expect("claim usdc");
-    model.pool.claim("W2").expect("claim eurc");
-
-    // Isolated accounting: paying USDC does not touch EURC totals
-    assert_eq!(model.pool.total_paid.get("USDC").copied().unwrap_or(0), 300);
-    assert_eq!(model.pool.total_paid.get("EURC").copied().unwrap_or(0), 150);
-    assert_eq!(model.pool.reserved_for("USDC"), 0);
-    assert_eq!(model.pool.reserved_for("EURC"), 0);
-
-    model.pool.check_per_asset_invariants();
-    model.pool.check_identity_invariants();
-
-    println!("✓ Multi-asset custody isolation passed");
+    println!("✓ Bond accounting invariant with fee token passed");
 }
 
 #[test]
-fn pool_void_approvals_since_keeps_reservations_consistent() {
-    let mut model = ReferenceModel::new("ADMIN".to_string());
-    model.pool.add_asset("USDC", 1_000, 1_000);
-    model.pool.set_max_per_identity("USDC", 1_000);
-    model.pool.deposit("USDC", 1_000).expect("deposit");
+fn bond_stateful_sequences_preserve_invariant() {
+    // Deterministic pseudo-random sequence over bond/unbond/slash/sweep.
+    let mut seed: u64 = 0x5eed_1234_abcd_0001;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
 
-    model.pool.now = 10;
-    model
-        .pool
-        .approve_work_item("OLD", "USDC", 100, "APPROVER", "PAYOUT_A", "ID_A", true)
-        .expect("approve old");
-    model.pool.now = 20;
-    model
-        .pool
-        .approve_work_item("NEW", "USDC", 100, "APPROVER", "PAYOUT_A", "ID_A", true)
-        .expect("approve new");
-    model
-        .pool
-        .approve_work_item("OTHER", "USDC", 100, "APPROVER2", "PAYOUT_B", "ID_B", true)
-        .expect("approve other");
+    for fee_bps in [0u128, 50, 100, 250] {
+        let mut model = BondModel::new("TREASURY", "CONTRACT", fee_bps);
+        let attesters = ["A0", "A1", "A2"];
+        for a in attesters {
+            model.token.mint(a, 1_000_000);
+        }
 
-    assert_eq!(model.pool.reserved_for("USDC"), 300);
+        for _ in 0..2_000 {
+            let a = attesters[(next() % 3) as usize];
+            let amount = (next() % 5_000) as u128 + 1;
+            match next() % 4 {
+                0 => {
+                    model.bond(a, amount).ok();
+                }
+                1 => {
+                    model.unbond(a).ok();
+                }
+                2 => {
+                    model.slash(a, amount).ok();
+                }
+                _ => {
+                    model.sweep("TREASURY").ok();
+                }
+            }
+            // Invariant must hold after *every* step, including failures.
+            model.check_bond_invariant();
+        }
+    }
 
-    // Void approvals issued by APPROVER at or after ledger 15
-    model.pool.void_approvals_since("APPROVER", 15);
-
-    // NEW is voided, OLD and OTHER remain claimable
-    assert!(model.pool.claim("NEW").is_err());
-    model.pool.claim("OLD").expect("old still claimable");
-    model.pool.claim("OTHER").expect("other approver unaffected");
-
-    // Lazy cleanup releases the voided reservation
-    model.pool.sweep_voided();
-    assert_eq!(model.pool.reserved_for("USDC"), 0);
-    model.pool.check_per_asset_invariants();
-
-    println!("✓ void_approvals_since reservation consistency passed");
+    println!("✓ Bond stateful sequences preserve invariant");
 }
 
 #[test]
-fn pool_disburse_matches_claim_guards() {
-    let mut model = ReferenceModel::new("ADMIN".to_string());
-    model.pool.add_asset("USDC", 1_000, 1_000);
-    model.pool.set_max_per_identity("USDC", 250);
-    model.pool.deposit("USDC", 1_000).expect("deposit");
+fn vesting_grants_claim_and_forfeit() {
+    let mut model = VestingModel::new(10_000);
 
-    model
-        .pool
-        .approve_work_item("PUSH", "USDC", 100, "APPROVER", "PAYOUT_A", "ID_A", true)
-        .expect("approve push");
-    model
-        .pool
-        .approve_work_item("NOPUSH", "USDC", 100, "APPROVER", "PAYOUT_B", "ID_B", false)
-        .expect("approve nopush");
+    let id = model
+        .create_grant("CHW_0", 1_000, 0, 100, 1_000)
+        .expect("create grant");
+    assert_eq!(model.reserved, 1_000);
+    model.check_solvency();
 
-    // Push requires opt-in
-    assert!(model.pool.disburse(&["NOPUSH"]).is_err());
+    // Before the cliff nothing is claimable.
+    assert!(model.claim_vested(id, 50).is_err());
 
-    // Identity cap applies to push exactly as to claim
-    model.pool.disburse(&["PUSH"]).expect("disburse push");
-    assert!(model.pool.claim("PUSH").is_err(), "replay blocked");
+    // Halfway through vesting, half is claimable.
+    let claimed = model.claim_vested(id, 500).expect("claim");
+    assert_eq!(claimed, 500);
+    assert_eq!(model.reserved, 500);
+    model.check_solvency();
 
-    model
-        .pool
-        .approve_work_item("PUSH2", "USDC", 100, "APPROVER", "PAYOUT_A", "ID_A", true)
-        .expect("approve push2");
-    model
-        .pool
-        .approve_work_item("PUSH3", "USDC", 100, "APPROVER", "PAYOUT_A", "ID_A", true)
-        .expect("approve push3");
-    model.pool.disburse(&["PUSH2"]).expect("disburse push2");
-    // 100 + 100 + 100 would exceed the 250 identity cap
-    assert!(model.pool.disburse(&["PUSH3"]).is_err());
+    // Forfeit returns the unclaimed remainder to the pool.
+    let returned = model.forfeit(id, 600).expect("forfeit");
+    assert_eq!(returned, 500);
+    assert_eq!(model.reserved, 0);
+    model.check_solvency();
 
-    model.pool.check_per_asset_invariants();
-    model.pool.check_identity_invariants();
+    // A forfeited grant cannot be claimed again.
+    assert!(model.claim_vested(id, 1_000).is_err());
 
-    println!("✓ Disburse/claim guard parity passed");
+    println!("✓ Vesting grant claim/forfeit passed");
 }
 
 #[test]
-fn pool_identity_caps_hold_across_addresses() {
-    let mut model = ReferenceModel::new("ADMIN".to_string());
-    model.pool.add_asset("USDC", 1_000, 1_000);
-    model.pool.set_max_per_identity("USDC", 150);
-    model.pool.deposit("USDC", 1_000).expect("deposit");
+fn vesting_stateful_sequences_preserve_solvency() {
+    let mut seed: u64 = 0xfeed_face_dead_beef;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
 
-    // Two attester addresses sharing one identity key
-    model
-        .pool
-        .approve_work_item("A1", "USDC", 100, "APPROVER", "PAYOUT_A", "ID_SHARED", true)
-        .expect("approve a1");
-    model
-        .pool
-        .approve_work_item("A2", "USDC", 100, "APPROVER", "PAYOUT_B", "ID_SHARED", true)
-        .expect("approve a2");
+    let mut model = VestingModel::new(100_000);
+    let mut now: u64 = 0;
 
-    model.pool.claim("A1").expect("claim a1");
-    // Second address sharing the identity is blocked by the cumulative cap
-    assert!(model.pool.claim("A2").is_err());
+    for _ in 0..2_000 {
+        now += (next() % 50) as u64;
+        let total = (next() % 2_000) as u128 + 1;
+        let cliff = (next() % 100) as u64;
+        let duration = cliff + (next() % 500) as u64 + 1;
+        match next() % 3 {
+            0 => {
+                model
+                    .create_grant("CHW", total, now, cliff, duration)
+                    .ok();
+            }
+            1 => {
+                let ids: Vec<u64> = model.grants.keys().copied().collect();
+                if !ids.is_empty() {
+                    let id = ids[(next() as usize) % ids.len()];
+                    model.claim_vested(id, now).ok();
+                }
+            }
+            _ => {
+                let ids: Vec<u64> = model.grants.keys().copied().collect();
+                if !ids.is_empty() {
+                    let id = ids[(next() as usize) % ids.len()];
+                    model.forfeit(id, now).ok();
+                }
+            }
+        }
+        model.check_solvency();
+    }
 
-    // A different identity is unaffected
-    model
-        .pool
-        .approve_work_item("B1", "USDC", 100, "APPROVER", "PAYOUT_C", "ID_OTHER", true)
-        .expect("approve b1");
-    model.pool.claim("B1").expect("claim b1");
-
-    model.pool.check_per_asset_invariants();
-    model.pool.check_identity_invariants();
-
-    println!("✓ Per-identity cumulative caps across addresses passed");
+    println!("✓ Vesting stateful sequences preserve solvency");
 }

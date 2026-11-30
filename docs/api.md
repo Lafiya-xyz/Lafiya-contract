@@ -5,6 +5,7 @@ The rustdoc for this version is published alongside the site:
 - [`attester_registry`](api/attester_registry/index.html)
 - [`attestation_registry`](api/attestation_registry/index.html)
 - [`incentive_pool`](api/incentive_pool/index.html)
+- [`facility_registry`](api/facility_registry/index.html)
 - [`multisig_account`](api/multisig_account/index.html)
 - [`lafiya_commitment`](api/lafiya_commitment/index.html)
 - [`lafiya_config`](api/lafiya_config/index.html)
@@ -12,61 +13,36 @@ The rustdoc for this version is published alongside the site:
 
 Build it locally with `cargo doc --workspace --no-deps --open`.
 
-## `incentive_pool` entry points
+## Canonical verification read
 
-The pool supports multiple allowlisted assets with isolated accounting, an
-optional approver-initiated push disbursement mode, approval voiding by
-watermark, and per-identity payout caps. All accounting keys are asset-keyed
-(`TotalDeposited(asset)`, `TotalPaid(asset)`, reservations, caps); there is no
-on-chain cross-asset conversion.
+`attestation_registry::get_verification_state(record_hash) -> VerificationState`
+is the canonical on-chain verification read. The other reads are deprecated
+projections of it (listed in `get_interface().deprecated`, see
+[stability policy](stability-policy.md)) and will be removed in a future
+interface version:
 
-### Asset allowlist
+| Deprecated read | Projection of `get_verification_state` |
+| --- | --- |
+| `get_record_status` | Same state, with `Disputed` collapsed into `Verified` |
+| `get_attester_attestation_status` | Per-attester view: `Verified`/`Disputed` -> `Active`, otherwise the same state |
+| `get_attestation_status` | `None` exactly when the state is `NeverAttested`, `Withdrawn` or `Revoked`; otherwise adds the stored expiry |
+| `is_verified` | `false` unless the state is `Verified` or `Disputed`; further requires the stored expiry not to have passed and the attester to be active |
+| `is_attestation_trusted` | `false` when the state is `NeverAttested`, `Withdrawn` or `Revoked`; otherwise checks the attester trust cutoff |
 
-- `add_asset(asset: Address)` — admin-only. Probes the token interface on add
-  (decimals, SAC check) before allowlisting. Rejects assets that fail the probe.
-- `remove_asset(asset: Address)` — admin-only. Removes an asset from the
-  allowlist; existing reservations for that asset remain sweepable.
-- `get_asset(asset: Address) -> AssetInfo` — returns allowlist metadata
-  (decimals, SAC status) for an asset.
-- `list_assets() -> Vec<Address>` — returns the current allowlist.
+`get_verification_state` does not evaluate expiry or attester status. A
+verifier combines it with the attestation expiry and the attester-registry
+status as described in [the verification model](specs/verification-model.md).
+`conformance_test.rs` asserts every projection over the conformance corpus.
 
-### Deposits, claims, and push disbursement
+### Attestation expiry
 
-- `deposit(asset: Address, from: Address, amount: i128)` — deposits an
-  allowlisted asset; enforces the per-asset cap.
-- `claim(work_item_id: BytesN<32>)` — attester-authorized claim. Applies the
-  per-asset caps, eligibility, replay protection, and approval-void watermark.
-- `disburse(work_item_ids: Vec<BytesN<32>>)` — approver-only, bounded batch.
-  Pays each item to its current payout binding, applying the same guards as
-  `claim` (shared guard function). Only items whose attester opted in to push
-  mode are eligible. Emits an audit event per item. The maximum batch size is
-  derived from budget measurements and documented in the contract rustdoc.
-
-### Payout binding and push opt-in
-
-- `bind_payout(attester: Address, payout: Address, push_enabled: bool)` — binds
-  the recipient address and opts the attester in or out of push mode. An
-  approver cannot push to an address the CHW never chose.
-- `get_payout(attester: Address) -> PayoutBinding` — returns the bound payout
-  address and push-mode flag.
-
-### Approval voiding
-
-- `void_approvals_since(approver: Address, since: u64)` — admin or guardian
-  only. Sets an O(1) watermark `ApproverRevokedSince(approver) = since`. Claims
-  of items where `approved_by == approver && approved_at >= since` fail with a
-  typed error. Items from other approvers, or approved before `since`, are
-  unaffected.
-- `sweep_expired(work_item_ids: Vec<BytesN<32>>)` — permissionless cleanup that
-  releases reservations for voided or expired items lazily.
-
-### Per-identity caps
-
-- `max_per_identity` — enforced alongside `max_per_attester` when the
-  attester-registry exposes identity keys. Cumulative totals follow rotations,
-  so rotated keys keep the same identity. Falls back to per-address behavior
-  when the registry does not support identity keys; the capability is
-  negotiated through `get_interface()`.
+The patient-selected expiry passed to `consent_attestation` must satisfy
+`now < attestation_expires_at <= now + get_max_attestation_age()`, otherwise the
+call fails with `InvalidAttestationExpiry` (code 17). At `attest` time the
+stored expiry is `min(patient_expiry, attested_at + max_age)`, using the max age
+in force then; it is reported as `expires_at` in `AttestationRecorded`. Later
+`set_max_attestation_age` calls are prospective and emit
+`MaxAttestationAgeChanged { old, new }`.
 
 ## `attester_registry` additions
 
