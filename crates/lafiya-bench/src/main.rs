@@ -519,33 +519,68 @@ fn attestation_registry_worst_case(dir: &Path, report: &mut Report) -> anyhow::R
 
 fn multisig_account(dir: &Path, report: &mut Report) -> anyhow::Result<()> {
     let wasm = load(dir, report, "multisig-account")?;
-    let env = new_env();
-    let signers: Vec<BytesN<32>> =
-        (1..=3u8)
-            .map(|i| BytesN::from_array(&env, &[i; 32]))
-            .fold(Vec::new(&env), |mut v, k| {
-                v.push_back(k);
-                v
-            });
-    let account = deploy(
-        &env,
-        &wasm,
-        vec![&env, signers.into_val(&env), 2u32.into_val(&env)],
-    );
-    report.measure(
-        &env,
-        "multisig-account/get_signers",
-        &account,
-        "get_signers",
-        vec![&env],
-    );
-    report.measure(
-        &env,
-        "multisig-account/set_signers",
-        &account,
-        "set_signers",
-        vec![&env, signers.into_val(&env), 3u32.into_val(&env)],
-    );
+    {
+        let env = new_env();
+        let signers: Vec<BytesN<32>> =
+            (1..=3u8)
+                .map(|i| BytesN::from_array(&env, &[i; 32]))
+                .fold(Vec::new(&env), |mut v, k| {
+                    v.push_back(k);
+                    v
+                });
+        let account = deploy(
+            &env,
+            &wasm,
+            vec![&env, signers.into_val(&env), 2u32.into_val(&env)],
+        );
+        report.measure(
+            &env,
+            "multisig-account/get_signers",
+            &account,
+            "get_signers",
+            vec![&env],
+        );
+        report.measure(
+            &env,
+            "multisig-account/set_signers",
+            &account,
+            "set_signers",
+            vec![&env, signers.into_val(&env), 3u32.into_val(&env)],
+        );
+    }
+
+    for &count in &AUTH_SIGNER_COUNTS {
+        for &passkeys in &AUTH_PASSKEY_COUNTS {
+            let passkey_count = passkeys.unwrap_or(count).min(count);
+            for &data_len in &AUTH_CLIENT_DATA_LENS {
+                let key = format!(
+                    "multisig-account/check_auth/signers={count}/passkeys={passkey_count}/client_data={data_len}"
+                );
+                let env = new_env();
+                let mut signer_vals: Vec<Val> = Vec::new(&env);
+                for i in 0..count {
+                    let passkey = i < passkey_count;
+                    signer_vals.push_back(signer_key(&env, passkey, (i as u8) + 1));
+                }
+                let account = deploy(
+                    &env,
+                    &wasm,
+                    vec![
+                        &env,
+                        signer_vals.into_val(&env),
+                        count.into_val(&env),
+                    ],
+                );
+                let payload = client_data(&env, data_len);
+                let auth_args = vec![
+                    &env,
+                    payload,
+                    signer_vals.into_val(&env),
+                ];
+                report.measure(&env, &key, &account, "__check_auth", auth_args);
+            }
+        }
+    }
     Ok(())
 }
 

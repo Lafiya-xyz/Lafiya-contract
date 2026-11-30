@@ -14,13 +14,20 @@ fn __check_auth(signature_payload: BytesN<32>, signatures: Vec<Signature>, auth_
 
 Verify the authorization of a transaction by checking N-of-M ed25519 signatures.
 
-Verifies that the supplied signatures meet the configured threshold and each belongs to
+Verifies that the supplied signatures meet the required policy and each belongs to
 an authorized signer, with signatures ordered in ascending public-key order.
+
+The required policy is the **strictest** policy across all supplied auth contexts.
+Each context is resolved against the configured context policies keyed by
+`(contract_address, fn_name)`; contexts with no matching override, and
+`CreateContractHostFn` / `CreateContractWithCtorHostFn` contexts, fall back to the
+strictest configured policy. See [ADR-0007](../../../docs/adr/0007-unscoped-multisig-authorization.md)
+for the residual risk.
 
 # Arguments
 * `signature_payload` \xe2\x80\x94 A 32-byte hash of the transaction to authorize.
 * `signatures` \xe2\x80\x94 A vector of ed25519 signatures, each with a public key and signature bytes, ordered by ascending public key.
-* `_auth_contexts` \xe2\x80\x94 Intentionally unused; see [ADR-0007](../../../docs/adr/0007-unscoped-multisig-authorization.md) for why this account does not scope authorization to specific contracts or functions during pre-alpha.
+* `auth_contexts` \xe2\x80\x94 The authorization contexts for the invocation; used to select the required signer policy.
 
 ### `__constructor`
 
@@ -93,6 +100,46 @@ A single ed25519 signature from one signer in the multisig set.
 | --- | --- | --- |
 | `public_key` | `BytesN<32>` | The public key of the signer who created this signature. |
 | `signature` | `BytesN<64>` | The ed25519 signature bytes. |
+
+### `SignerPolicy`
+
+The signer set and threshold required to authorize an invocation.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `signers` | `Vec<SignerConfig>` | The signers authorized under this policy. |
+| `threshold` | `u32` | The minimum weight required under this policy. |
+
+### `SignerConfig`
+
+Configuration for a single signer.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `key` | `SignerKey` | The signer's public key. |
+| `weight` | `u32` | The weight contributed by this signer. |
+| `roles` | `Vec<Symbol>` | The roles assigned to this signer. |
+
+### `SignerKey`
+
+The public key of a signer, supporting multiple key types.
+
+| Variant | Description |
+| --- | --- |
+| `Ed25519(BytesN<32>)` | An ed25519 public key. |
+| `Secp256r1(BytesN<65>)` | A secp256r1 (passkey) public key. |
+
+## Events
+
+### `SignerReplaced`
+
+Emitted when a signer is atomically replaced via `replace_signer`.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `old_fingerprint` | `BytesN<32>` | Fingerprint of the replaced signer key. |
+| `new_fingerprint` | `BytesN<32>` | Fingerprint of the replacement signer key. |
+| `config_version` | `u32` | The configuration version after the replacement. |
 
 ## Errors (`Error`)
 

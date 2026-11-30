@@ -7,7 +7,10 @@ use p256::ecdsa::{
     signature::hazmat::PrehashSigner, Signature as P256Signature, SigningKey as P256SigningKey,
 };
 use soroban_sdk::testutils::Events as _;
-use soroban_sdk::{auth::Context, BytesN, Env, Event, IntoVal, Vec};
+use soroban_sdk::{
+    auth::{Context, ContractContext},
+    BytesN, Env, Event, IntoVal, Symbol, Vec,
+};
 
 pub(crate) fn signing_keys() -> std::vec::Vec<SigningKey> {
     let mut keys = std::vec![

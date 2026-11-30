@@ -54,6 +54,42 @@ fn authorization_entry(
     }
 }
 
+fn contract_creation_invocation(env: &Env, contract: &Address) -> SorobanAuthorizedInvocation {
+    SorobanAuthorizedInvocation {
+        function: SorobanAuthorizedFunction::CreateContractHostFn(
+            soroban_sdk::xdr::CreateContractArgs {
+                contract_id_preimage: soroban_sdk::xdr::ContractIdPreimage::Address(
+                    soroban_sdk::xdr::ContractIdPreimageFromAddress {
+                        address: contract.into(),
+                        salt: soroban_sdk::xdr::Uint256([7u8; 32]),
+                    },
+                ),
+                executable: soroban_sdk::xdr::ContractExecutable::Wasm(XdrHash([0u8; 32])),
+            },
+        ),
+        sub_invocations: Default::default(),
+    }
+}
+
+fn policy(threshold: u32) -> SignerPolicy {
+    SignerPolicy {
+        threshold,
+        signers: Vec::new(&Env::default()),
+    }
+}
+
+fn context_policy(
+    env: &Env,
+    contract: &Address,
+    function: &str,
+    threshold: u32,
+) -> ContextPolicy {
+    ContextPolicy {
+        context: (contract.clone(), Symbol::new(env, function)),
+        policy: policy(threshold),
+    }
+}
+
 #[test]
 fn multisig_address_administers_both_registries() {
     let env = Env::default();
