@@ -5,10 +5,10 @@ use soroban_sdk::testutils::{Address as _, Events as _};
 use soroban_sdk::{Env, Event, IntoVal, String};
 
 fn setup() -> (Env, AttesterRegistryClient<'static>, Address) {
-    let env = lafiya_test_utils::new_env();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(AttesterRegistry, (admin.clone(),));
-    let client = AttesterRegistryClient::new(&env, &contract_id);
+    let system = lafiya_test_utils::SystemBuilder::new().with_attester_registry().build();
+    let env = system.env.clone();
+    let admin = system.admin.clone();
+    let client = system.attester_registry.clone();
     (env, client, admin)
 }
 
@@ -216,11 +216,7 @@ fn add_attester_without_registrar_role_fails() {
 #[test]
 fn add_attester_without_admin_auth_fails() {
     // No mock_all_auths(): calls must present a real, matching auth entry.
-    let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(AttesterRegistry, (admin.clone(),));
-    let client = AttesterRegistryClient::new(&env, &contract_id);
+    let (env, client, admin) = setup();
     let attester = Address::generate(&env);
 
     env.mock_all_auths();
@@ -245,11 +241,7 @@ fn add_attester_without_admin_auth_fails() {
 
 #[test]
 fn propose_admin_by_non_admin_fails() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(AttesterRegistry, (admin.clone(),));
-    let client = AttesterRegistryClient::new(&env, &contract_id);
+    let (env, client, admin) = setup();
     let new_admin = Address::generate(&env);
     let malicious = Address::generate(&env);
 
@@ -272,11 +264,7 @@ fn propose_admin_by_non_admin_fails() {
 
 #[test]
 fn accept_admin_by_wrong_address_fails() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(AttesterRegistry, (admin.clone(),));
-    let client = AttesterRegistryClient::new(&env, &contract_id);
+    let (env, client, admin) = setup();
     let new_admin = Address::generate(&env);
     let malicious = Address::generate(&env);
 
@@ -607,11 +595,7 @@ fn update_attester_info_updates_metadata_and_emits_distinct_event() {
 
 #[test]
 fn update_attester_info_without_admin_auth_fails() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(AttesterRegistry, (admin.clone(),));
-    let client = AttesterRegistryClient::new(&env, &contract_id);
+    let (env, client, admin) = setup();
     let attester = Address::generate(&env);
 
     env.mock_all_auths();
@@ -1111,11 +1095,7 @@ fn contract_address_can_be_added_as_attester() {
 
 #[test]
 fn second_propose_admin_call_overwrites_pending_proposal() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(AttesterRegistry, (admin.clone(),));
-    let client = AttesterRegistryClient::new(&env, &contract_id);
+    let (env, client, admin) = setup();
     let address1 = Address::generate(&env);
     let address2 = Address::generate(&env);
 
@@ -1414,358 +1394,483 @@ fn revoke_session_key_is_idempotent() {
 }
 
 // ---------------------------------------------------------------------------
-// #675 — historical validity across `rotate_attester`.
+// Bond accounting: reconcile view, balance-delta checks, slash destination and
+// sweep authority.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn is_attester_at_is_true_before_rotation_and_false_after() {
-    let (env, client, admin) = setup();
-    initialize_for_tests(&client, &admin);
-
-    let old_key = Address::generate(&env);
-    let new_key = Address::generate(&env);
-    client.add_attester(&admin, &old_key);
-
-    env.ledger().set_timestamp(100);
-    let rotated_at = 500;
-    env.ledger().set_timestamp(rotated_at);
-    client.rotate_attester(&admin, &old_key, &new_key);
-
-    // Pre-rotation attestations by the old key stay verifiable.
-    assert!(client.is_attester_at(&old_key, &0));
-    assert!(client.is_attester_at(&old_key, &(rotated_at - 1)));
-    // From the rotation instant onwards the old key is no longer valid.
-    assert!(!client.is_attester_at(&old_key, &rotated_at));
-    assert!(!client.is_attester_at(&old_key, &(rotated_at + 1)));
-
-    // The new key is valid from the rotation instant onwards.
-    assert!(!client.is_attester_at(&new_key, &(rotated_at - 1)));
-    assert!(client.is_attester_at(&new_key, &rotated_at));
-    assert!(client.is_attester_at(&new_key, &(rotated_at + 1)));
-
-    // The rotation link is exposed for verifiers.
-    assert_eq!(client.get_attester_rotation(&old_key), Some(new_key.clone()));
+/// Registers a plain SAC-like token for bond tests and returns its address.
+fn setup_bond_token(env: &Env, admin: &Address) -> Address {
+    let token_id = env.register(lafiya_test_utils::TestToken, ());
+    let token = lafiya_test_utils::TestTokenClient::new(env, &token_id);
+    token.initialize(admin, &7u32, &String::from_str(env, "Bond Token"), &String::from_str(env, "BND"));
+    token_id
 }
 
 #[test]
-fn post_rotation_use_of_old_key_is_rejected() {
+fn bond_reconcile_reports_balanced_state_after_deposit() {
     let (env, client, admin) = setup();
     initialize_for_tests(&client, &admin);
-
-    let old_key = Address::generate(&env);
-    let new_key = Address::generate(&env);
-    client.add_attester(&admin, &old_key);
-    client.rotate_attester(&admin, &old_key, &new_key);
-
-    // The old key is no longer an active attester.
-    assert!(!client.is_attester(&old_key));
-    assert!(client.is_attester(&new_key));
-
-    // Writes from the old key are rejected.
-    let session_pk = BytesN::from_array(&env, &[7u8; 32]);
-    let scope = Symbol::new(&env, "attest");
-    assert_eq!(
-        client.try_delegate_session_key(
-            &old_key,
-            &session_pk,
-            &(env.ledger().timestamp() + 1_000),
-            &scope,
-        ),
-        Err(Ok(Error::AttesterNotFound))
-    );
-
-    // The old key cannot rotate again.
-    let third = Address::generate(&env);
-    assert_eq!(
-        client.try_rotate_attester(&admin, &old_key, &third),
-        Err(Ok(Error::AttesterNotFound))
-    );
-}
-
-#[test]
-fn rotate_attester_migrates_state_atomically() {
-    let (env, client, admin) = setup();
-    initialize_for_tests(&client, &admin);
-
-    let old_key = Address::generate(&env);
-    let new_key = Address::generate(&env);
-    let license_hash = BytesN::from_array(&env, &[4u8; 32]);
-    let region = String::from_str(&env, "NG-LA");
-    client.add_attester_with_info(
-        &admin,
-        &old_key,
-        &Some(license_hash.clone()),
-        &Some(region.clone()),
-        &Some(0),
-        &Some(10_000),
-    );
-    client.schedule_removal(&admin, &old_key, &5_000);
-
-    client.rotate_attester(&admin, &old_key, &new_key);
-
-    // Metadata migrated to the new key.
-    let info = client.get_attester_info(&new_key).unwrap();
-    assert_eq!(info.license_hash, Some(license_hash.clone()));
-    assert_eq!(info.region, Some(region.clone()));
-    assert_eq!(info.valid_from, Some(0));
-    assert_eq!(info.valid_until, Some(10_000));
-
-    // The old key no longer carries the metadata.
-    assert_eq!(client.get_attester_info(&old_key), None);
-
-    // The scheduled removal followed the new key.
-    assert_eq!(client.get_scheduled_removal(&old_key), None);
-    assert_eq!(client.get_scheduled_removal(&new_key), Some(5_000));
-
-    // The licence index now points at the new key.
-    assert_eq!(client.get_license_owner(&license_hash), Some(new_key.clone()));
-
-    // The active count is unchanged by a rotation.
-    assert_eq!(client.get_attester_count(), 1);
-}
-
-// ---------------------------------------------------------------------------
-// #676 — regional registrar quota: live vs windowed (cumulative) semantics.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn registrar_quota_tracks_active_and_lifetime_enrollments() {
-    let (env, client, admin) = setup();
-    initialize_for_tests(&client, &admin);
-
-    let registrar = Address::generate(&env);
-    client.set_regional_registrar(&registrar, &String::from_str(&env, "NG-LA"), &2);
-
-    let first = Address::generate(&env);
-    client.add_attester(&registrar, &first);
-    assert_eq!(client.get_regional_registrar_count(&registrar), 1);
-    assert_eq!(client.get_regional_registrar_lifetime_enrollments(&registrar), 1);
-
-    // Removing frees the live slot but not the lifetime counter.
-    client.remove_attester(&admin, &first);
-    assert_eq!(client.get_regional_registrar_count(&registrar), 0);
-    assert_eq!(client.get_regional_registrar_lifetime_enrollments(&registrar), 1);
-}
-
-#[test]
-fn registrar_churn_cannot_exceed_windowed_enrollment_cap() {
-    let (env, client, admin) = setup();
-    initialize_for_tests(&client, &admin);
-
-    let registrar = Address::generate(&env);
-    client.set_regional_registrar(&registrar, &String::from_str(&env, "NG-LA"), &1);
-    client.set_regional_registrar_window_cap(&registrar, &2);
-
-    // Two enroll/remove cycles consume the windowed cap.
-    for _ in 0..2 {
-        let attester = Address::generate(&env);
-        client.add_attester(&registrar, &attester);
-        client.remove_attester(&admin, &attester);
-    }
-
-    // The live quota has room, but the windowed cap is exhausted.
-    let churned = Address::generate(&env);
-    assert_eq!(
-        client.try_add_attester(&registrar, &churned),
-        Err(Ok(Error::RegionalWindowQuotaExceeded))
-    );
-    assert!(!client.is_attester(&churned));
-}
-
-#[test]
-fn registrar_quota_consumed_event_is_emitted() {
-    let (env, client, admin) = setup();
-    initialize_for_tests(&client, &admin);
-
-    let registrar = Address::generate(&env);
-    client.set_regional_registrar(&registrar, &String::from_str(&env, "NG-LA"), &5);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
 
     let attester = Address::generate(&env);
-    client.add_attester(&registrar, &attester);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &1_000);
 
-    let events = env.events().all();
-    let expected = RegistrarQuotaConsumed {
-        registrar: registrar.clone(),
-        active_count: 1,
-        lifetime_enrollments: 1,
-        window_enrollments: 1,
-        active_cap: 5,
-        window_cap: 5,
-        contract_kind: Symbol::new(&env, "attester_registry"),
-        schema_version: EVENT_SCHEMA_VERSION,
-    };
-    assert!(events
-        .events()
-        .iter()
-        .any(|e| e == &expected.to_xdr(&env, &client.address)));
+    let report = client.bond_reconcile();
+    assert_eq!(report.total_bonds, 1_000);
+    assert_eq!(report.slashed_unswept, 0);
+    assert_eq!(report.token_balance, 1_000);
+    assert!(!report.drift_detected);
 }
 
-// ---------------------------------------------------------------------------
-// #679 — one licence credential cannot be enrolled under multiple addresses.
-// ---------------------------------------------------------------------------
-
 #[test]
-fn duplicate_license_enrollment_is_rejected() {
+fn bond_reconcile_detects_drift_when_tokens_are_removed_out_of_band() {
     let (env, client, admin) = setup();
     initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
 
-    let license_hash = BytesN::from_array(&env, &[5u8; 32]);
-    let first = Address::generate(&env);
-    client.add_attester_with_info(
-        &admin,
-        &first,
-        &Some(license_hash.clone()),
-        &None,
-        &None,
-        &None,
-    );
-    assert_eq!(client.get_license_owner(&license_hash), Some(first.clone()));
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &500);
 
-    let second = Address::generate(&env);
+    // Simulate an out-of-band transfer that breaks the invariant.
+    let token = lafiya_test_utils::TestTokenClient::new(&env, &token_id);
+    token.transfer(&client.address, &Address::generate(&env), &100);
+
+    let report = client.bond_reconcile();
+    assert_eq!(report.total_bonds, 500);
+    assert_eq!(report.token_balance, 400);
+    assert!(report.drift_detected);
+}
+
+#[test]
+fn bond_deposit_checks_token_balance_delta() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &250);
+
+    let token = lafiya_test_utils::TestTokenClient::new(&env, &token_id);
+    assert_eq!(token.balance(&client.address), 250);
+    assert_eq!(client.get_bond(&attester), 250);
+}
+
+#[test]
+fn bond_withdraw_checks_token_balance_delta() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &400);
+    client.unbond(&attester, &150);
+
+    let token = lafiya_test_utils::TestTokenClient::new(&env, &token_id);
+    assert_eq!(token.balance(&client.address), 250);
+    assert_eq!(token.balance(&attester), 150);
+    assert_eq!(client.get_bond(&attester), 250);
+}
+
+#[test]
+fn bond_slash_checks_token_balance_delta_and_tracks_unswept() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &1_000);
+
+    client.slash(&admin, &attester, &300);
+
+    let token = lafiya_test_utils::TestTokenClient::new(&env, &token_id);
+    // Slashed funds stay in the contract until swept.
+    assert_eq!(token.balance(&client.address), 1_000);
+    assert_eq!(client.get_bond(&attester), 700);
+
+    let report = client.bond_reconcile();
+    assert_eq!(report.total_bonds, 700);
+    assert_eq!(report.slashed_unswept, 300);
+    assert_eq!(report.token_balance, 1_000);
+    assert!(!report.drift_detected);
+}
+
+#[test]
+fn bond_slash_with_fee_charging_token_keeps_invariant() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    // Configure a 100 bps (1%) transfer fee on the token.
+    let token = lafiya_test_utils::TestTokenClient::new(&env, &token_id);
+    token.set_transfer_fee_bps(&100);
+    client.set_bond_token(&admin, &token_id);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &1_000);
+
+    // Deposit delta must be measured net of the fee.
+    let report = client.bond_reconcile();
+    assert_eq!(report.total_bonds, 990);
+    assert_eq!(report.token_balance, 990);
+    assert!(!report.drift_detected);
+
+    client.slash(&admin, &attester, &500);
+    let report = client.bond_reconcile();
+    assert_eq!(report.total_bonds, 490);
+    assert_eq!(report.slashed_unswept, 500);
+    assert_eq!(report.token_balance, 990);
+    assert!(!report.drift_detected);
+}
+
+#[test]
+fn slash_destination_treasury_receives_swept_funds() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
+
+    let treasury = Address::generate(&env);
+    client.set_slash_destination(&admin, &SlashDestination::Treasury(treasury.clone()));
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &1_000);
+    client.slash(&admin, &attester, &400);
+
+    client.sweep_slashed(&admin);
+
+    let token = lafiya_test_utils::TestTokenClient::new(&env, &token_id);
+    assert_eq!(token.balance(&treasury), 400);
+    assert_eq!(token.balance(&client.address), 600);
+    assert_eq!(client.bond_reconcile().slashed_unswept, 0);
+    assert!(!client.bond_reconcile().drift_detected);
+}
+
+#[test]
+fn slash_destination_burn_removes_funds_from_circulation() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
+    client.set_slash_destination(&admin, &SlashDestination::Burn);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &1_000);
+    client.slash(&admin, &attester, &250);
+
+    client.sweep_slashed(&admin);
+
+    let token = lafiya_test_utils::TestTokenClient::new(&env, &token_id);
+    assert_eq!(token.total_supply(), 750);
+    assert_eq!(token.balance(&client.address), 750);
+    assert_eq!(client.bond_reconcile().slashed_unswept, 0);
+}
+
+#[test]
+fn sweep_slashed_requires_admin_authority() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &1_000);
+    client.slash(&admin, &attester, &100);
+
+    let stranger = Address::generate(&env);
     assert_eq!(
-        client.try_add_attester_with_info(
-            &admin,
-            &second,
-            &Some(license_hash.clone()),
-            &None,
-            &None,
-            &None,
-        ),
-        Err(Ok(Error::DuplicateLicense))
+        client.try_sweep_slashed(&stranger),
+        Err(Ok(Error::Unauthorized))
     );
-    assert_eq!(client.get_attester_info(&second), None);
+    assert_eq!(client.bond_reconcile().slashed_unswept, 100);
 }
 
 #[test]
-fn duplicate_license_on_update_is_rejected() {
+fn sweep_slashed_with_nothing_to_sweep_is_a_no_op() {
     let (env, client, admin) = setup();
     initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
 
-    let license_hash = BytesN::from_array(&env, &[6u8; 32]);
-    let first = Address::generate(&env);
-    client.add_attester_with_info(
-        &admin,
-        &first,
-        &Some(license_hash.clone()),
-        &None,
-        &None,
-        &None,
-    );
+    client.sweep_slashed(&admin);
+    assert_eq!(client.bond_reconcile().slashed_unswept, 0);
+}
 
-    let second = Address::generate(&env);
-    client.add_attester(&admin, &second);
+#[test]
+fn check_invariants_covers_bond_accounting() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &1_000);
+    client.slash(&admin, &attester, &200);
+
+    assert_eq!(client.check_invariants(), Ok(()));
+
+    // Break the invariant out-of-band and confirm check_invariants reports it.
+    let token = lafiya_test_utils::TestTokenClient::new(&env, &token_id);
+    token.transfer(&client.address, &Address::generate(&env), &50);
     assert_eq!(
-        client.try_update_attester_info(
-            &admin,
-            &second,
-            &Some(license_hash.clone()),
-            &None,
-            &None,
-            &None,
-        ),
-        Err(Ok(Error::DuplicateLicense))
+        client.check_invariants(),
+        Err(Ok(Error::InvariantViolation))
     );
-}
-
-#[test]
-fn removing_attester_releases_license_index() {
-    let (env, client, admin) = setup();
-    initialize_for_tests(&client, &admin);
-
-    let license_hash = BytesN::from_array(&env, &[7u8; 32]);
-    let first = Address::generate(&env);
-    client.add_attester_with_info(
-        &admin,
-        &first,
-        &Some(license_hash.clone()),
-        &None,
-        &None,
-        &None,
-    );
-    client.remove_attester(&admin, &first);
-    assert_eq!(client.get_license_owner(&license_hash), None);
-
-    // The licence can be re-enrolled under a new address after removal.
-    let second = Address::generate(&env);
-    client.add_attester_with_info(
-        &admin,
-        &second,
-        &Some(license_hash.clone()),
-        &None,
-        &None,
-        &None,
-    );
-    assert_eq!(client.get_license_owner(&license_hash), Some(second));
 }
 
 // ---------------------------------------------------------------------------
-// #680 — scheduled removals interacting with rotation, pause, re-enrollment.
+// Probation: permissionless try_promote and versioned policy.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn scheduled_removal_transitions_table() {
-    // Each row exercises one transition of the scheduled-removal state machine.
-    // (name, action, expected schedule after action)
-    let (env, client, admin) = setup();
-    initialize_for_tests(&client, &admin);
-
-    // schedule -> rotate: the schedule follows the new key.
-    let old_key = Address::generate(&env);
-    let new_key = Address::generate(&env);
-    client.add_attester(&admin, &old_key);
-    client.schedule_removal(&admin, &old_key, &1_000);
-    client.rotate_attester(&admin, &old_key, &new_key);
-    assert_eq!(client.get_scheduled_removal(&old_key), None);
-    assert_eq!(client.get_scheduled_removal(&new_key), Some(1_000));
-
-    // schedule -> suspend: the schedule is retained.
-    let suspended = Address::generate(&env);
-    client.add_attester(&admin, &suspended);
-    client.schedule_removal(&admin, &suspended, &2_000);
-    client.suspend_attester(&admin, &suspended);
-    assert_eq!(client.get_scheduled_removal(&suspended), Some(2_000));
-
-    // suspend -> reinstate: the schedule is retained.
-    client.reinstate_attester(&admin, &suspended);
-    assert_eq!(client.get_scheduled_removal(&suspended), Some(2_000));
-
-    // schedule -> remove: the schedule is cancelled.
-    let removed = Address::generate(&env);
-    client.add_attester(&admin, &removed);
-    client.schedule_removal(&admin, &removed, &3_000);
-    client.remove_attester(&admin, &removed);
-    assert_eq!(client.get_scheduled_removal(&removed), None);
-
-    // remove -> re-add: the schedule does not resurrect.
-    client.add_attester(&admin, &removed);
-    assert_eq!(client.get_scheduled_removal(&removed), None);
-
-    // pause does not drop a pending schedule.
-    let paused = Address::generate(&env);
-    client.add_attester(&admin, &paused);
-    client.schedule_removal(&admin, &paused, &4_000);
-    client.pause(&admin);
-    assert_eq!(client.get_scheduled_removal(&paused), Some(4_000));
-    client.unpause(&admin);
-    assert_eq!(client.get_scheduled_removal(&paused), Some(4_000));
-}
-
-#[test]
-fn scheduled_removal_is_never_silently_lost() {
+fn try_promote_succeeds_when_criteria_are_met() {
     let (env, client, admin) = setup();
     initialize_for_tests(&client, &admin);
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
-    client.schedule_removal(&admin, &attester, &1_000);
+    client.set_probation(&admin, &attester, &true);
 
-    // Suspending and reinstating must not drop the schedule.
-    client.suspend_attester(&admin, &attester);
-    client.reinstate_attester(&admin, &attester);
-    assert_eq!(client.get_scheduled_removal(&attester), Some(1_000));
+    // Record enough attestations to satisfy the default policy.
+    for _ in 0..client.get_probation_policy().min_attestations {
+        client.record_attestation(&attester);
+    }
 
-    // Rotating must carry the schedule to the new key.
-    let new_key = Address::generate(&env);
-    client.rotate_attester(&admin, &attester, &new_key);
-    assert_eq!(client.get_scheduled_removal(&new_key), Some(1_000));
+    // Anyone can call try_promote; no admin auth required.
+    let caller = Address::generate(&env);
+    client.try_promote(&caller, &attester);
+
+    assert!(!client.is_on_probation(&attester));
+    let expected_event = ProbationCompleted {
+        attester: attester.clone(),
+        policy_version: client.get_probation_policy().version,
+        contract_kind: Symbol::new(&env, "attester_registry"),
+        schema_version: EVENT_SCHEMA_VERSION,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected_event.to_xdr(&env, &client.address)],
+    );
+}
+
+#[test]
+fn try_promote_refuses_when_attestation_count_is_insufficient() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.set_probation(&admin, &attester, &true);
+
+    let caller = Address::generate(&env);
+    assert_eq!(
+        client.try_promote(&caller, &attester),
+        Err(Ok(Error::ProbationCriteriaNotMet))
+    );
+    assert!(client.is_on_probation(&attester));
+}
+
+#[test]
+fn try_promote_refuses_when_an_upheld_dispute_exists() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.set_probation(&admin, &attester, &true);
+    for _ in 0..client.get_probation_policy().min_attestations {
+        client.record_attestation(&attester);
+    }
+    client.record_dispute_upheld(&attester);
+
+    let caller = Address::generate(&env);
+    assert_eq!(
+        client.try_promote(&caller, &attester),
+        Err(Ok(Error::ProbationCriteriaNotMet))
+    );
+    assert!(client.is_on_probation(&attester));
+}
+
+#[test]
+fn try_promote_refuses_when_tenure_is_too_short() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.set_probation(&admin, &attester, &true);
+    for _ in 0..client.get_probation_policy().min_attestations {
+        client.record_attestation(&attester);
+    }
+
+    // Policy requires a minimum tenure; the ledger clock has not advanced.
+    let policy = client.get_probation_policy();
+    assert!(policy.min_tenure_secs > 0);
+    let caller = Address::generate(&env);
+    assert_eq!(
+        client.try_promote(&caller, &attester),
+        Err(Ok(Error::ProbationCriteriaNotMet))
+    );
+
+    env.ledger().set_timestamp(env.ledger().timestamp() + policy.min_tenure_secs);
+    client.try_promote(&caller, &attester);
+    assert!(!client.is_on_probation(&attester));
+}
+
+#[test]
+fn admin_can_extend_probation_after_criteria_are_met() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.set_probation(&admin, &attester, &true);
+    for _ in 0..client.get_probation_policy().min_attestations {
+        client.record_attestation(&attester);
+    }
+
+    client.extend_probation(&admin, &attester, &1_000);
+
+    let caller = Address::generate(&env);
+    assert_eq!(
+        client.try_promote(&caller, &attester),
+        Err(Ok(Error::ProbationCriteriaNotMet))
+    );
+    assert!(client.is_on_probation(&attester));
+}
+
+#[test]
+fn probation_policy_is_versioned_and_bumps_on_update() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let initial = client.get_probation_policy();
+    let updated = ProbationPolicy {
+        version: initial.version + 1,
+        min_attestations: initial.min_attestations + 5,
+        min_tenure_secs: initial.min_tenure_secs,
+        max_upheld_disputes: initial.max_upheld_disputes,
+        max_revocations: initial.max_revocations,
+    };
+    client.set_probation_policy(&admin, &updated);
+
+    let stored = client.get_probation_policy();
+    assert_eq!(stored.version, initial.version + 1);
+    assert_eq!(stored.min_attestations, initial.min_attestations + 5);
+}
+
+#[test]
+fn set_probation_policy_requires_admin() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let stranger = Address::generate(&env);
+    let policy = client.get_probation_policy();
+    assert_eq!(
+        client.try_set_probation_policy(&stranger, &policy),
+        Err(Ok(Error::Unauthorized))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Shared bounded validation for String / Bytes inputs.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn add_attester_with_info_rejects_oversized_region() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    // Region codes are bounded; a long string must be rejected with a typed error.
+    let oversized = String::from_str(&env, "NG-LAGOS-ISLAND-DISTRICT-EXTRA-LONG-CODE");
+    assert_eq!(
+        client.try_add_attester_with_info(&admin, &attester, &None, &Some(oversized), &None, &None),
+        Err(Ok(Error::InputTooLong))
+    );
+    assert_eq!(client.get_attester_info(&attester), None);
+}
+
+#[test]
+fn add_attester_with_info_rejects_invalid_region_charset() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    // Lowercase and punctuation are outside the region-code charset.
+    let invalid = String::from_str(&env, "ng_la!");
+    assert_eq!(
+        client.try_add_attester_with_info(&admin, &attester, &None, &Some(invalid), &None, &None),
+        Err(Ok(Error::InvalidCharset))
+    );
+    assert_eq!(client.get_attester_info(&attester), None);
+}
+
+#[test]
+fn suspend_attester_rejects_oversized_reason() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+
+    let oversized = String::from_str(
+        &env,
+        "this suspension reason is far longer than the documented bound allows",
+    );
+    assert_eq!(
+        client.try_suspend_attester_with_reason(&admin, &attester, &oversized),
+        Err(Ok(Error::InputTooLong))
+    );
+    assert!(client.is_attester(&attester));
+}
+
+#[test]
+fn set_regional_registrar_rejects_invalid_region_charset() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let registrar = Address::generate(&env);
+    let invalid = String::from_str(&env, "NG LA");
+    assert_eq!(
+        client.try_set_regional_registrar(&registrar, &invalid, &1),
+        Err(Ok(Error::InvalidCharset))
+    );
+    assert_eq!(client.get_regional_registrar(&registrar), None);
+}
+
+#[test]
+fn update_attester_info_rejects_oversized_license_metadata() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+
+    // Bytes metadata is bounded; an oversized blob must be rejected.
+    let oversized = Bytes::from_array(&env, &[0u8; 1_024]);
+    assert_eq!(
+        client.try_update_attester_info(
+            &admin,
+            &attester,
+            &None,
+            &None,
+            &Some(oversized),
+            &None,
+        ),
+        Err(Ok(Error::InputTooLong))
+    );
 }

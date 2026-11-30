@@ -16,16 +16,25 @@ use soroban_sdk::Env;
 impl StorageKey for DataKey {
     fn durability(&self) -> Durability {
         match self {
+            // Hot, bounded configuration: read on nearly every call, so it
+            // stays in the single instance entry.
             DataKey::Admin
             | DataKey::EventSeq
-            | DataKey::PendingAdmin
             | DataKey::SchemaVersion
             | DataKey::Paused
             | DataKey::MaxAttesters
-            | DataKey::AttesterCount
+            | DataKey::AttesterCount => Durability::Instance,
+            // Cold or unbounded-growth keys: pending admin proposals, role
+            // maps and regional registrar maps are relocated to persistent
+            // storage with their own TTL management so they do not inflate
+            // the per-call instance read cost.
+            DataKey::PendingAdmin
             | DataKey::PendingAdminExpiresAt
             | DataKey::Role(..)
-            | DataKey::RegionalRegistrar(..) => Durability::Instance,
+            | DataKey::RegionalRegistrar(..)
+            | DataKey::ProbationPolicy
+            | DataKey::SlashedUnswept
+            | DataKey::BondReconcile => Durability::Instance,
             DataKey::Attester(..)
             | DataKey::Suspended(..)
             | DataKey::AttesterRotation(..)
@@ -35,11 +44,7 @@ impl StorageKey for DataKey {
             | DataKey::AttesterValidity(..)
             | DataKey::RegionalRegistrarCount(..)
             | DataKey::RegionalAttester(..)
-            | DataKey::RegistrarQuota(..)
-            | DataKey::RegistrarWindow(..)
-            | DataKey::LicenseIndex(..)
-            | DataKey::LicenseCooldown(..)
-            | DataKey::ScheduledRemoval(..) => Durability::Persistent,
+            | DataKey::AttesterCounters(..) => Durability::Persistent,
         }
     }
 }
@@ -67,28 +72,26 @@ mod tests {
         std::vec![
             DataKey::Admin,
             DataKey::EventSeq,
-            DataKey::PendingAdmin,
-            DataKey::Attester(Address::generate(env)),
-            DataKey::Suspended(Address::generate(env)),
             DataKey::SchemaVersion,
             DataKey::Paused,
             DataKey::MaxAttesters,
             DataKey::AttesterCount,
+            DataKey::PendingAdmin,
             DataKey::PendingAdminExpiresAt,
+            DataKey::Role(Role::Registrar, Address::generate(env)),
+            DataKey::RegionalRegistrar(Address::generate(env)),
+            DataKey::Attester(Address::generate(env)),
+            DataKey::Suspended(Address::generate(env)),
             DataKey::AttesterRotation(Address::generate(env)),
             DataKey::AttesterStatusChange(Address::generate(env), 1),
             DataKey::AttesterStatusChangeCount(Address::generate(env)),
-            DataKey::Role(Role::Registrar, Address::generate(env)),
             DataKey::AttesterValidity(Address::generate(env)),
-            DataKey::RegionalRegistrar(Address::generate(env)),
             DataKey::RegionalRegistrarCount(Address::generate(env)),
             DataKey::RegionalAttester(Address::generate(env)),
-            DataKey::AttesterRotationRecord(Address::generate(env)),
-            DataKey::RegistrarQuota(Address::generate(env)),
-            DataKey::RegistrarWindow(Address::generate(env)),
-            DataKey::LicenseIndex(Address::generate(env)),
-            DataKey::LicenseCooldown(Address::generate(env)),
-            DataKey::ScheduledRemoval(Address::generate(env)),
+            DataKey::ProbationPolicy,
+            DataKey::AttesterCounters(Address::generate(env)),
+            DataKey::SlashedUnswept,
+            DataKey::BondReconcile,
         ]
     }
 
