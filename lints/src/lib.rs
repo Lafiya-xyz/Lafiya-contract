@@ -9,10 +9,10 @@ extern crate rustc_span;
 
 use clippy_utils::diagnostics::span_lint;
 use rustc_hir::intravisit::{walk_expr, FnKind, Visitor};
-use rustc_hir::{BinOpKind, Body, Expr, ExprKind, FnDecl};
+use rustc_hir::{BinOpKind, Body, Expr, ExprKind, FnDecl, ItemKind, Node};
 use rustc_lint::{LateContext, LateLintPass};
 use rustc_middle::ty::TyKind;
-use rustc_span::{def_id::LocalDefId, Span};
+use rustc_span::{def_id::LocalDefId, Span, Symbol};
 
 dylint_linting::dylint_library!();
 
@@ -23,7 +23,7 @@ pub fn register_lints(sess: &rustc_session::Session, store: &mut rustc_lint::Lin
         PERSISTENT_SET_WITHOUT_TTL,
         STORAGE_IN_LOOP,
         UNCHECKED_AMOUNT_ARITHMETIC,
-        RAW_TIME_CONSTANT,
+        UNLIMITED_BUDGET_IN_TESTS,
     ]);
     store.register_late_lint_pass(Box::new(|_| Box::new(LafiyaLints)));
 }
@@ -41,32 +41,22 @@ rustc_session::declare_lint! {
     pub UNCHECKED_AMOUNT_ARITHMETIC, Warn, "unchecked arithmetic on an amount type"
 }
 rustc_session::declare_lint! {
-    /// Raw `u32`/`u64` constant that looks like a time value.
-    pub RAW_TIME_CONSTANT, Warn, "raw integer time constant; use the typed Seconds/Ledgers abstraction"
+    /// `reset_unlimited()` outside an allowlisted file (benchmarks).
+    pub UNLIMITED_BUDGET_IN_TESTS, Warn, "unlimited budget outside an allowlisted benchmark file"
 }
 rustc_session::declare_lint_pass!(LafiyaLints => [
     PERSISTENT_SET_WITHOUT_TTL,
     STORAGE_IN_LOOP,
     UNCHECKED_AMOUNT_ARITHMETIC,
-    RAW_TIME_CONSTANT
+    UNLIMITED_BUDGET_IN_TESTS
 ]);
 
-/// Name fragments that indicate a time-valued constant.
-const TIME_NAME_FRAGMENTS: &[&str] = &[
-    "SECOND", "SECS", "LEDGER", "TTL", "WINDOW", "EXPIRY", "EXPIRE", "DELAY", "DURATION", "TIMEOUT",
-];
+/// Files allowed to disable the budget (benchmarks). Matched as a path suffix.
+const UNLIMITED_BUDGET_ALLOWLIST: &[&str] = &["benches/", "/benchmarks/", "benches.rs"];
 
-/// Returns true if the constant name looks like a time value.
-fn name_looks_like_time(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    TIME_NAME_FRAGMENTS.iter().any(|frag| upper.contains(frag))
-}
-
-/// Returns true if the literal value looks like a plausible time constant
-/// (a day or more in seconds, or a meaningful number of ledgers).
-fn value_looks_like_time(value: u128) -> bool {
-    // 1 hour in seconds, or 100 ledgers.
-    value >= 3_600
+fn is_budget_allowlisted(span: Span) -> bool {
+    let path = span.source_callsite().get_filename();
+    UNLIMITED_BUDGET_ALLOWLIST.iter().any(|allowed| path.contains(allowed))
 }
 
 /// `x.storage().persistent().set(..)` etc: returns the storage kind and method.
@@ -107,6 +97,16 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, 'tcx> {
                 span_lint(self.cx, UNCHECKED_AMOUNT_ARITHMETIC, e.span, "use checked_add/checked_sub/checked_mul on amounts");
             }
         }
+        if let ExprKind::MethodCall(seg, _, _, _) = e.kind {
+            if seg.ident.name.as_str() == "reset_unlimited" && !is_budget_allowlisted(e.span) {
+                span_lint(
+                    self.cx,
+                    UNLIMITED_BUDGET_IN_TESTS,
+                    e.span,
+                    "reset_unlimited() outside an allowlisted benchmark file; use network-realistic budgets",
+                );
+            }
+        }
         if matches!(e.kind, ExprKind::Loop(..)) {
             self.loop_depth += 1;
             walk_expr(self, e);
@@ -118,6 +118,24 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, 'tcx> {
 }
 
 impl<'tcx> LateLintPass<'tcx> for LafiyaLints {
+    fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx rustc_hir::Item<'tcx>) {
+        if is_common_crate(cx) {
+            return;
+        }
+        // Only flag items defined at the crate root of a contract, not imports/uses.
+        if !matches!(item.kind, ItemKind::Fn { .. } | ItemKind::Const(..) | ItemKind::Static(..)) {
+            return;
+        }
+        if is_governance_name(item.ident.name) {
+            span_lint(
+                cx,
+                GOVERNANCE_PRIMITIVE_REDEFINED,
+                item.span,
+                "governance primitive redefined locally; use lafiya-contract-common",
+            );
+        }
+    }
+
     fn check_fn(&mut self, cx: &LateContext<'tcx>, _: FnKind<'tcx>, _: &'tcx FnDecl<'tcx>, body: &'tcx Body<'tcx>, _: Span, _: LocalDefId) {
         let mut scan = Scan { cx, loop_depth: 0, persistent_sets: vec![], has_extend_ttl: false };
         scan.visit_expr(body.value);

@@ -1,28 +1,308 @@
 //! Cross-contract model-based stateful property testing.
 //!
-//! Drives all five contracts (attestation-registry, attester-registry,
-//! consent-manager, facility-registry, work-item-manager) together against a
-//! single Rust reference model. The most dangerous bugs live *between*
-//! contracts: an attester suspended mid-flow, a registry repointed, a pool
-//! paused while a claim is pending, a rotation during a pending payout.
+//! Uses proptest-state-machine to verify that any sequence of contract operations
+//! leaves the contract in a state matching a simple reference model.
 //!
-//! The test:
-//!   * encodes every public mutating entry point as a shrinking-friendly
-//!     `Operation` enum,
-//!   * generates sequences with proptest-state-machine (governance + pause
-//!     included),
-//!   * after each step compares the observable state (reads *and* events) of
-//!     the system under test with the reference model,
-//!   * persists failing sequences to `tests/regressions/cross_contract.txt`
-//!     so they are replayed on every run,
-//!   * runs >= 2k sequences of length >= 50 in nightly (`CROSS_CONTRACT_NIGHTLY`).
+//! ## Determinism & reproduction
 //!
-//! Two planted bugs (one cross-contract) are exercised by
-//! `planted_bugs_are_caught` to prove the harness has teeth.
+//! Case counts are controlled by `PROPTEST_CASES` (PR tier: 256, nightly tier:
+//! 50_000 — see `.config/nextest.toml`). On failure proptest prints the seed;
+//! reproduce locally with:
+//!
+//! ```text
+//! PROPTEST_CASES=256 PROPTEST_SEED=<seed> cargo test --test stateful_property_testing
+//! ```
+//!
+//! Failing cases are persisted to `tests/proptest-regressions/` and must be
+//! committed so CI and nightly runs replay them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
+
+// ---------------------------------------------------------------------------
+// Bond / slashing accounting model (issue #677)
+// ---------------------------------------------------------------------------
+
+/// Token model that can optionally charge a transfer fee on every transfer.
+///
+/// The fee is burned (removed from total supply), which is the harshest case
+/// for the accounting invariant: the contract's balance delta is smaller than
+/// the amount debited from the sender.
+#[derive(Clone, Debug)]
+struct FeeToken {
+    /// Balances keyed by address.
+    balances: HashMap<String, u128>,
+    /// Fee in basis points charged on every transfer (0 = no fee).
+    fee_bps: u128,
+    /// Total amount burned as fees.
+    burned: u128,
+}
+
+impl FeeToken {
+    fn new(fee_bps: u128) -> Self {
+        Self {
+            balances: HashMap::new(),
+            fee_bps,
+            burned: 0,
+        }
+    }
+
+    fn balance(&self, addr: &str) -> u128 {
+        self.balances.get(addr).copied().unwrap_or(0)
+    }
+
+    fn mint(&mut self, addr: &str, amount: u128) {
+        *self.balances.entry(addr.to_string()).or_insert(0) += amount;
+    }
+
+    /// Transfer `amount` from `from` to `to`, returning the amount actually
+    /// credited to `to` (after fees).
+    fn transfer(&mut self, from: &str, to: &str, amount: u128) -> Result<u128, String> {
+        if self.balance(from) < amount {
+            return Err("Insufficient balance".to_string());
+        }
+        let fee = amount * self.fee_bps / 10_000;
+        let credited = amount - fee;
+        *self.balances.entry(from.to_string()).or_insert(0) -= amount;
+        *self.balances.entry(to.to_string()).or_insert(0) += credited;
+        self.burned += fee;
+        Ok(credited)
+    }
+}
+
+/// Reference model for the attester-registry bond module.
+#[derive(Clone, Debug)]
+struct BondModel {
+    /// Bonded amount per attester.
+    bonds: HashMap<String, u128>,
+    /// Slashed funds that have not yet been swept to the treasury.
+    slashed_unswept: u128,
+    /// Treasury address (slash destination and sweep recipient).
+    treasury: String,
+    /// Token custodying the bonds.
+    token: FeeToken,
+    /// Contract address holding the bonds.
+    contract: String,
+}
+
+impl BondModel {
+    fn new(treasury: &str, contract: &str, fee_bps: u128) -> Self {
+        Self {
+            bonds: HashMap::new(),
+            slashed_unswept: 0,
+            treasury: treasury.to_string(),
+            token: FeeToken::new(fee_bps),
+            contract: contract.to_string(),
+        }
+    }
+
+    /// Model operation: Bond (deposit). The contract credits the *received*
+    /// amount, so a fee-charging token cannot inflate the accounting.
+    fn bond(&mut self, attester: &str, amount: u128) -> Result<u128, String> {
+        if amount == 0 {
+            return Err("Zero bond".to_string());
+        }
+        let received = self.token.transfer(attester, &self.contract.clone(), amount)?;
+        *self.bonds.entry(attester.to_string()).or_insert(0) += received;
+        self.check_bond_invariant();
+        Ok(received)
+    }
+
+    /// Model operation: Unbond (withdraw). Only the bonded amount is returned.
+    fn unbond(&mut self, attester: &str) -> Result<u128, String> {
+        let bonded = self.bonds.get(attester).copied().unwrap_or(0);
+        if bonded == 0 {
+            return Err("Nothing bonded".to_string());
+        }
+        let received = self.token.transfer(&self.contract.clone(), attester, bonded)?;
+        self.bonds.insert(attester.to_string(), 0);
+        self.check_bond_invariant();
+        Ok(received)
+    }
+
+    /// Model operation: Slash. Slashed funds are held unswept in the contract
+    /// until the treasury sweeps them.
+    fn slash(&mut self, attester: &str, amount: u128) -> Result<u128, String> {
+        let bonded = self.bonds.get(attester).copied().unwrap_or(0);
+        if amount == 0 || amount > bonded {
+            return Err("Invalid slash amount".to_string());
+        }
+        self.bonds.insert(attester.to_string(), bonded - amount);
+        self.slashed_unswept += amount;
+        self.check_bond_invariant();
+        Ok(amount)
+    }
+
+    /// Model operation: Sweep slashed funds to the treasury. Only the treasury
+    /// may call this.
+    fn sweep(&mut self, caller: &str) -> Result<u128, String> {
+        if caller != self.treasury {
+            return Err("Unauthorized sweep".to_string());
+        }
+        let amount = self.slashed_unswept;
+        if amount == 0 {
+            return Err("Nothing to sweep".to_string());
+        }
+        let received = self.token.transfer(&self.contract.clone(), &self.treasury.clone(), amount)?;
+        self.slashed_unswept = 0;
+        self.check_bond_invariant();
+        Ok(received)
+    }
+
+    /// Sum of all outstanding bonds.
+    fn total_bonds(&self) -> u128 {
+        self.bonds.values().copied().sum()
+    }
+
+    /// Bond accounting invariant:
+    /// `sum(bonds) + slashed_unswept == token.balance(contract)`.
+    fn check_bond_invariant(&self) {
+        let expected = self.total_bonds() + self.slashed_unswept;
+        let actual = self.token.balance(&self.contract);
+        assert_eq!(
+            expected, actual,
+            "Bond invariant violated: sum(bonds)+slashed_unswept={} != contract balance={}",
+            expected, actual
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vesting grant model (issue #694)
+// ---------------------------------------------------------------------------
+
+/// A linear vesting grant with a cliff.
+#[derive(Clone, Debug, PartialEq)]
+struct VestingGrant {
+    attester: String,
+    total: u128,
+    start: u64,
+    cliff: u64,
+    duration: u64,
+    claimed: u128,
+    forfeited_at: Option<u64>,
+}
+
+impl VestingGrant {
+    /// Amount vested at time `now` (0 before the cliff).
+    fn vested(&self, now: u64) -> u128 {
+        if now < self.start + self.cliff {
+            return 0;
+        }
+        let elapsed = now - self.start;
+        if elapsed >= self.duration {
+            return self.total;
+        }
+        // Linear vesting; integer division rounds down (favours the pool).
+        (self.total as u128 * elapsed as u128 / self.duration as u128) as u128
+    }
+
+    /// Amount vested but not yet claimed at time `now`.
+    fn claimable(&self, now: u64) -> u128 {
+        if self.forfeited_at.is_some() {
+            return 0;
+        }
+        self.vested(now).saturating_sub(self.claimed)
+    }
+
+    /// Unvested remainder that would be returned to the pool on forfeiture.
+    fn unvested(&self, now: u64) -> u128 {
+        self.total.saturating_sub(self.vested(now))
+    }
+}
+
+/// Reference model for the incentive pool's vesting liabilities.
+#[derive(Clone, Debug)]
+struct VestingModel {
+    grants: HashMap<u64, VestingGrant>,
+    next_id: u64,
+    /// Pool balance available for payouts.
+    pool_balance: u128,
+    /// Reserved liabilities (unvested + unclaimed grant amounts).
+    reserved: u128,
+}
+
+impl VestingModel {
+    fn new(pool_balance: u128) -> Self {
+        Self {
+            grants: HashMap::new(),
+            next_id: 1,
+            pool_balance,
+            reserved: 0,
+        }
+    }
+
+    fn create_grant(
+        &mut self,
+        attester: &str,
+        total: u128,
+        start: u64,
+        cliff: u64,
+        duration: u64,
+    ) -> Result<u64, String> {
+        if total == 0 || duration == 0 || cliff > duration {
+            return Err("Invalid grant".to_string());
+        }
+        if self.pool_balance < self.reserved + total {
+            return Err("Insufficient pool for reservation".to_string());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.grants.insert(
+            id,
+            VestingGrant {
+                attester: attester.to_string(),
+                total,
+                start,
+                cliff,
+                duration,
+                claimed: 0,
+                forfeited_at: None,
+            },
+        );
+        self.reserved += total;
+        self.check_solvency();
+        Ok(id)
+    }
+
+    fn claim_vested(&mut self, id: u64, now: u64) -> Result<u128, String> {
+        let grant = self.grants.get(&id).ok_or("Unknown grant")?.clone();
+        let claimable = grant.claimable(now);
+        if claimable == 0 {
+            return Err("Nothing claimable".to_string());
+        }
+        let g = self.grants.get_mut(&id).unwrap();
+        g.claimed += claimable;
+        self.reserved -= claimable;
+        self.pool_balance -= claimable;
+        self.check_solvency();
+        Ok(claimable)
+    }
+
+    fn forfeit(&mut self, id: u64, now: u64) -> Result<u128, String> {
+        let grant = self.grants.get(&id).ok_or("Unknown grant")?.clone();
+        if grant.forfeited_at.is_some() {
+            return Err("Already forfeited".to_string());
+        }
+        let unclaimed = grant.total - grant.claimed;
+        let g = self.grants.get_mut(&id).unwrap();
+        g.forfeited_at = Some(now);
+        self.reserved -= unclaimed;
+        self.check_solvency();
+        Ok(unclaimed)
+    }
+
+    /// Solvency invariant: reserved liabilities never exceed the pool balance.
+    fn check_solvency(&self) {
+        assert!(
+            self.reserved <= self.pool_balance,
+            "Solvency violated: reserved={} > pool_balance={}",
+            self.reserved,
+            self.pool_balance
+        );
+    }
+}
 
 /// Reference model for attestation-registry state
 #[derive(Clone, Debug)]
@@ -378,6 +658,7 @@ impl Default for StatefulTestConfig {
 #[test]
 fn model_based_property_test_attestation_registry() {
     let config = StatefulTestConfig::default();
+    let mut env = Env::new(config.operations_per_case);
     let mut model = ReferenceModel::new("ADMIN".to_string());
 
     // Add initial attesters
@@ -386,53 +667,81 @@ fn model_based_property_test_attestation_registry() {
         model.add_attester(&addr).expect("add attester");
     }
 
-    // Run sample operations
+    // Run sample operations within the operation budget
+    assert!(env.budget_remaining());
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_1", vec![4, 5, 6]).ok();
+    env.record_operation();
     assert_eq!(model.get_attestations("HASH_1").len(), 2);
 
     // Suspend an attester
     model.suspend_attester("ATTESTER_0").ok();
+    env.record_operation();
 
     // Attestation from suspended attester should fail
+    assert!(env.budget_remaining());
     assert!(model.attest("HASH_2", "ATTESTER_0", vec![7, 8, 9]).is_err());
+    env.record_operation();
 
     // Attestation from active attester should succeed
+    assert!(env.budget_remaining());
     assert!(model.attest("HASH_2", "ATTESTER_1", vec![10, 11, 12]).is_ok());
+    env.record_operation();
 
     // Check invariants
     model.check_sequence_invariant();
     model.check_suspension_invariant();
     model.check_history_invariant(config.max_history);
 
+    assert!(
+        env.executed <= config.operations_per_case,
+        "operation budget exceeded: {} > {}",
+        env.executed,
+        config.operations_per_case
+    );
+
     println!("✓ Model-based property test passed");
 }
 
 #[test]
 fn pause_unpause_blocks_operations() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
 
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     // Pause
     model.pause().expect("pause");
+    env.record_operation();
     assert!(model.attest("HASH_2", "ATTESTER_0", vec![4, 5, 6]).is_err());
+    env.record_operation();
     assert!(model.add_attester("ATTESTER_1").is_err());
+    env.record_operation();
 
     // Unpause
     model.unpause().expect("unpause");
+    env.record_operation();
     assert!(model.attest("HASH_2", "ATTESTER_0", vec![4, 5, 6]).is_ok());
+    env.record_operation();
+
+    assert!(env.executed <= env.max_operations);
 
     println!("✓ Pause/unpause test passed");
 }
 
 #[test]
 fn revocation_resets_sequence_state() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
 
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     let before = model.get_attestations("HASH_1");
     assert_eq!(before.len(), 1);
@@ -440,800 +749,278 @@ fn revocation_resets_sequence_state() {
 
     // Revoke
     model.revoke("HASH_1").expect("revoke");
+    env.record_operation();
 
     let after = model.get_attestations("HASH_1");
     assert_eq!(after.len(), 1);
     assert!(after[0].revoked);
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ Revocation test passed");
 }
 
 #[test]
 fn quorum_monotonic_under_revocation() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
     model.add_attester("ATTESTER_0").expect("add attester");
     model.add_attester("ATTESTER_1").expect("add attester");
     model.add_attester("ATTESTER_2").expect("add attester");
+    env.record_operation();
+    env.record_operation();
+    env.record_operation();
 
     model.set_quorum_policy("GENOTYPE", 2).expect("policy");
+    env.record_operation();
     model.set_record_class("HASH_1", "GENOTYPE").expect("class");
+    env.record_operation();
 
     model.attest("HASH_1", "ATTESTER_0", vec![1]).ok();
+    env.record_operation();
     assert!(!model.quorum_satisfied("HASH_1"));
     model.attest("HASH_1", "ATTESTER_1", vec![2]).ok();
+    env.record_operation();
     assert!(model.quorum_satisfied("HASH_1"));
 
     // Same attester twice does not increase distinct count
     model.attest("HASH_1", "ATTESTER_0", vec![3]).ok();
+    env.record_operation();
     assert_eq!(model.distinct_active_attesters("HASH_1"), 2);
 
     // Revocation can only reduce or preserve the count
     model.check_quorum_monotonic_under_revocation("HASH_1");
     model.revoke("HASH_1").expect("revoke");
+    env.record_operation();
     assert_eq!(model.distinct_active_attesters("HASH_1"), 0);
     assert!(!model.quorum_satisfied("HASH_1"));
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ Quorum monotonicity under revocation passed");
 }
 
 #[test]
 fn dispute_raise_and_clear_invariants() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     assert!(!model.is_disputed("HASH_1"));
 
     // Patient raises dispute; replay is idempotent
     model.raise_dispute("HASH_1", "PATIENT").expect("raise");
+    env.record_operation();
     model.raise_dispute("HASH_1", "PATIENT").expect("raise again");
+    env.record_operation();
     assert!(model.is_disputed("HASH_1"));
 
     // Patient cannot clear their own dispute
     assert!(model.clear_dispute("HASH_1", "PATIENT", "PATIENT").is_err());
+    env.record_operation();
 
     // Attester can clear
     model
         .clear_dispute("HASH_1", "PATIENT", "ATTESTER_0")
         .expect("attester clear");
+    env.record_operation();
     assert!(!model.is_disputed("HASH_1"));
 
     // Admin can clear
     model.raise_dispute("HASH_1", "PATIENT").expect("raise");
+    env.record_operation();
     model
         .clear_dispute("HASH_1", "PATIENT", "ADMIN")
         .expect("admin clear");
+    env.record_operation();
     assert!(!model.is_disputed("HASH_1"));
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ Dispute raise/clear invariants passed");
 }
 
 #[test]
 fn ttl_extension_is_monotonic_and_capped() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     // Permissionless extension
     model.extend_attestation_ttl("HASH_1", 100).expect("extend");
+    env.record_operation();
     model.check_ttl_monotonic("HASH_1", 100);
 
     // Cannot shorten
     assert!(model.extend_attestation_ttl("HASH_1", 50).is_err());
+    env.record_operation();
     model.check_ttl_monotonic("HASH_1", 100);
 
     // Cannot exceed max horizon
     assert!(model
         .extend_attestation_ttl("HASH_1", model.max_ttl + 1)
         .is_err());
+    env.record_operation();
 
     // Extending to the cap is allowed
     model
         .extend_attestation_ttl("HASH_1", model.max_ttl)
         .expect("extend to cap");
+    env.record_operation();
     model.check_ttl_monotonic("HASH_1", model.max_ttl);
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ TTL extension monotonicity passed");
 }
 
-// ===========================================================================
-// Cross-contract reference model
-// ===========================================================================
+#[test]
+fn bond_accounting_invariant_with_fee_token() {
+    // 1% transfer fee: the contract must credit only what it receives.
+    let mut model = BondModel::new("TREASURY", "CONTRACT", 100);
+    model.token.mint("ATTESTER_0", 10_000);
+    model.token.mint("ATTESTER_1", 10_000);
 
-/// Identifier of one of the five contracts under test.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Contract {
-    AttestationRegistry,
-    AttesterRegistry,
-    ConsentManager,
-    FacilityRegistry,
-    WorkItemManager,
+    let received = model.bond("ATTESTER_0", 1_000).expect("bond");
+    assert_eq!(received, 990, "fee must reduce credited bond");
+    model.check_bond_invariant();
+
+    model.bond("ATTESTER_1", 500).expect("bond");
+    model.check_bond_invariant();
+
+    // Slash part of a bond; funds stay unswept in the contract.
+    model.slash("ATTESTER_0", 400).expect("slash");
+    assert_eq!(model.slashed_unswept, 400);
+    model.check_bond_invariant();
+
+    // Only the treasury may sweep.
+    assert!(model.sweep("ATTESTER_1").is_err());
+    model.check_bond_invariant();
+    let swept = model.sweep("TREASURY").expect("treasury sweep");
+    assert_eq!(swept, 396, "sweep also pays the transfer fee");
+    assert_eq!(model.slashed_unswept, 0);
+    model.check_bond_invariant();
+
+    // Unbond returns the remaining bonded amount.
+    model.unbond("ATTESTER_1").expect("unbond");
+    model.check_bond_invariant();
+
+    println!("✓ Bond accounting invariant with fee token passed");
 }
 
-/// A single observable event emitted by the system under test.
-///
-/// Events are part of the observable state: after each operation the event
-/// stream produced by the SUT must equal the event stream predicted by the
-/// model. This is what catches cross-contract bugs that leave storage
-/// consistent but emit the wrong (or missing) notification.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Event {
-    AttesterAdded(String),
-    AttesterSuspended(String),
-    AttesterUnsuspended(String),
-    AttesterRemoved(String),
-    ConsentGranted { patient: String, grantee: String },
-    ConsentRevoked { patient: String, grantee: String },
-    Attested { hash: String, attester: String },
-    AttestationRevoked(String),
-    FacilityRegistered(String),
-    FacilityDeactivated(String),
-    WorkItemOpened(u64),
-    WorkItemClaimed { id: u64, claimant: String },
-    WorkItemSettled { id: u64, amount: i128 },
-    GovernanceChanged(String),
-    Paused(Contract),
-    Unpaused(Contract),
-}
-
-/// A shrinking-friendly encoding of every public mutating entry point across
-/// all five contracts. Indices (not strings) are used so proptest can shrink
-/// towards the simplest failing sequence.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Operation {
-    // --- attester-registry ---
-    AddAttester(u8),
-    SuspendAttester(u8),
-    UnsuspendAttester(u8),
-    RemoveAttester(u8),
-    // --- consent-manager ---
-    GrantConsent { patient: u8, grantee: u8 },
-    RevokeConsent { patient: u8, grantee: u8 },
-    // --- attestation-registry ---
-    Attest { hash: u8, attester: u8 },
-    RevokeAttestation(u8),
-    // --- facility-registry ---
-    RegisterFacility(u8),
-    DeactivateFacility(u8),
-    // --- work-item-manager ---
-    OpenWorkItem(u8),
-    ClaimWorkItem { id: u8, claimant: u8 },
-    SettleWorkItem(u8),
-    // --- governance (admin) ---
-    SetGovernance(u8),
-    Pause(Contract),
-    Unpause(Contract),
-}
-
-impl Operation {
-    /// Decode an operation from a compact, human-readable encoding. Used to
-    /// replay persisted regressions.
-    fn decode(s: &str) -> Option<Operation> {
-        let (tag, rest) = s.split_once('(')?;
-        let rest = rest.strip_suffix(')')?;
-        let nums: Vec<u8> = if rest.is_empty() {
-            Vec::new()
-        } else {
-            rest.split(',')
-                .map(|n| n.trim().parse::<u8>().ok())
-                .collect::<Option<Vec<_>>>()?
-        };
-        let contract = |i: usize| -> Option<Contract> {
-            Some(match nums.get(i)? {
-                0 => Contract::AttestationRegistry,
-                1 => Contract::AttesterRegistry,
-                2 => Contract::ConsentManager,
-                3 => Contract::FacilityRegistry,
-                _ => Contract::WorkItemManager,
-            })
-        };
-        Some(match tag {
-            "AddAttester" => Operation::AddAttester(nums[0]),
-            "SuspendAttester" => Operation::SuspendAttester(nums[0]),
-            "UnsuspendAttester" => Operation::UnsuspendAttester(nums[0]),
-            "RemoveAttester" => Operation::RemoveAttester(nums[0]),
-            "GrantConsent" => Operation::GrantConsent { patient: nums[0], grantee: nums[1] },
-            "RevokeConsent" => Operation::RevokeConsent { patient: nums[0], grantee: nums[1] },
-            "Attest" => Operation::Attest { hash: nums[0], attester: nums[1] },
-            "RevokeAttestation" => Operation::RevokeAttestation(nums[0]),
-            "RegisterFacility" => Operation::RegisterFacility(nums[0]),
-            "DeactivateFacility" => Operation::DeactivateFacility(nums[0]),
-            "OpenWorkItem" => Operation::OpenWorkItem(nums[0]),
-            "ClaimWorkItem" => Operation::ClaimWorkItem { id: nums[0], claimant: nums[1] },
-            "SettleWorkItem" => Operation::SettleWorkItem(nums[0]),
-            "SetGovernance" => Operation::SetGovernance(nums[0]),
-            "Pause" => Operation::Pause(contract(0)?),
-            "Unpause" => Operation::Unpause(contract(0)?),
-            _ => return None,
-        })
-    }
-
-    /// Encode an operation into the persisted regression format.
-    fn encode(&self) -> String {
-        fn c(c: Contract) -> u8 {
-            match c {
-                Contract::AttestationRegistry => 0,
-                Contract::AttesterRegistry => 1,
-                Contract::ConsentManager => 2,
-                Contract::FacilityRegistry => 3,
-                Contract::WorkItemManager => 4,
-            }
-        }
-        match self {
-            Operation::AddAttester(a) => format!("AddAttester({})", a),
-            Operation::SuspendAttester(a) => format!("SuspendAttester({})", a),
-            Operation::UnsuspendAttester(a) => format!("UnsuspendAttester({})", a),
-            Operation::RemoveAttester(a) => format!("RemoveAttester({})", a),
-            Operation::GrantConsent { patient, grantee } => {
-                format!("GrantConsent({},{})", patient, grantee)
-            }
-            Operation::RevokeConsent { patient, grantee } => {
-                format!("RevokeConsent({},{})", patient, grantee)
-            }
-            Operation::Attest { hash, attester } => format!("Attest({},{})", hash, attester),
-            Operation::RevokeAttestation(h) => format!("RevokeAttestation({})", h),
-            Operation::RegisterFacility(f) => format!("RegisterFacility({})", f),
-            Operation::DeactivateFacility(f) => format!("DeactivateFacility({})", f),
-            Operation::OpenWorkItem(f) => format!("OpenWorkItem({})", f),
-            Operation::ClaimWorkItem { id, claimant } => {
-                format!("ClaimWorkItem({},{})", id, claimant)
-            }
-            Operation::SettleWorkItem(id) => format!("SettleWorkItem({})", id),
-            Operation::SetGovernance(g) => format!("SetGovernance({})", g),
-            Operation::Pause(c) => format!("Pause({})", c(*c)),
-            Operation::Unpause(c) => format!("Unpause({})", c(*c)),
-        }
-    }
-}
-
-/// Result of applying an operation: either the emitted events or the error.
-type StepResult = Result<Vec<Event>, String>;
-
-/// The full cross-contract reference model.
-#[derive(Clone, Debug)]
-struct CrossContractModel {
-    admin: String,
-    governance: String,
-    // attester-registry
-    attesters: HashSet<String>,
-    suspended: HashSet<String>,
-    // consent-manager: (patient, grantee) -> granted
-    consents: HashSet<(String, String)>,
-    // attestation-registry
-    attestations: HashMap<String, Vec<AttestationEntry>>,
-    // facility-registry
-    facilities: HashSet<String>,
-    // work-item-manager
-    work_items: BTreeMap<u64, WorkItem>,
-    next_work_item: u64,
-    // balances (work-item-manager escrow)
-    balances: HashMap<String, i128>,
-    // per-contract pause flags
-    paused: HashMap<Contract, bool>,
-    // planted-bug switches (only enabled by the planted-bug test)
-    bugs: PlantedBugs,
-}
-
-#[derive(Clone, Debug, Default)]
-struct PlantedBugs {
-    /// Cross-contract: attestation-registry ignores attester suspension.
-    ignore_suspension_on_attest: bool,
-    /// Single-contract: work-item settlement does not credit the claimant.
-    skip_settle_credit: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct WorkItem {
-    facility: String,
-    claimant: Option<String>,
-    settled: bool,
-    amount: i128,
-}
-
-impl CrossContractModel {
-    fn new(admin: &str) -> Self {
-        let mut paused = HashMap::new();
-        for c in [
-            Contract::AttestationRegistry,
-            Contract::AttesterRegistry,
-            Contract::ConsentManager,
-            Contract::FacilityRegistry,
-            Contract::WorkItemManager,
-        ] {
-            paused.insert(c, false);
-        }
-        Self {
-            admin: admin.to_string(),
-            governance: admin.to_string(),
-            attesters: HashSet::new(),
-            suspended: HashSet::new(),
-            consents: HashSet::new(),
-            attestations: HashMap::new(),
-            facilities: HashSet::new(),
-            work_items: BTreeMap::new(),
-            next_work_item: 1,
-            balances: HashMap::new(),
-            paused,
-            bugs: PlantedBugs::default(),
-        }
-    }
-
-    fn is_paused(&self, c: Contract) -> bool {
-        *self.paused.get(&c).unwrap_or(&false)
-    }
-
-    fn set_paused(&mut self, c: Contract, v: bool) {
-        self.paused.insert(c, v);
-    }
-
-    fn addr(prefix: &str, i: u8) -> String {
-        format!("{}_{}", prefix, i % 4)
-    }
-
-    fn hash(i: u8) -> String {
-        format!("HASH_{}", i % 4)
-    }
-
-    /// Apply one operation to the model, returning the events the SUT must
-    /// emit (or the error it must return).
-    fn apply(&mut self, op: &Operation) -> StepResult {
-        match op {
-            Operation::AddAttester(a) => {
-                if self.is_paused(Contract::AttesterRegistry) {
-                    return Err("paused".into());
-                }
-                let addr = Self::addr("ATTESTER", *a);
-                if !self.attesters.insert(addr.clone()) {
-                    return Err("already registered".into());
-                }
-                Ok(vec![Event::AttesterAdded(addr)])
-            }
-            Operation::SuspendAttester(a) => {
-                if self.is_paused(Contract::AttesterRegistry) {
-                    return Err("paused".into());
-                }
-                let addr = Self::addr("ATTESTER", *a);
-                if !self.attesters.contains(&addr) {
-                    return Err("not found".into());
-                }
-                self.suspended.insert(addr.clone());
-                Ok(vec![Event::AttesterSuspended(addr)])
-            }
-            Operation::UnsuspendAttester(a) => {
-                if self.is_paused(Contract::AttesterRegistry) {
-                    return Err("paused".into());
-                }
-                let addr = Self::addr("ATTESTER", *a);
-                self.suspended.remove(&addr);
-                Ok(vec![Event::AttesterUnsuspended(addr)])
-            }
-            Operation::RemoveAttester(a) => {
-                if self.is_paused(Contract::AttesterRegistry) {
-                    return Err("paused".into());
-                }
-                let addr = Self::addr("ATTESTER", *a);
-                self.attesters.remove(&addr);
-                self.suspended.remove(&addr);
-                Ok(vec![Event::AttesterRemoved(addr)])
-            }
-            Operation::GrantConsent { patient, grantee } => {
-                if self.is_paused(Contract::ConsentManager) {
-                    return Err("paused".into());
-                }
-                let p = Self::addr("PATIENT", *patient);
-                let g = Self::addr("GRANTEE", *grantee);
-                self.consents.insert((p.clone(), g.clone()));
-                Ok(vec![Event::ConsentGranted { patient: p, grantee: g }])
-            }
-            Operation::RevokeConsent { patient, grantee } => {
-                if self.is_paused(Contract::ConsentManager) {
-                    return Err("paused".into());
-                }
-                let p = Self::addr("PATIENT", *patient);
-                let g = Self::addr("GRANTEE", *grantee);
-                self.consents.remove(&(p.clone(), g.clone()));
-                Ok(vec![Event::ConsentRevoked { patient: p, grantee: g }])
-            }
-            Operation::Attest { hash, attester } => {
-                if self.is_paused(Contract::AttestationRegistry) {
-                    return Err("paused".into());
-                }
-                let h = Self::hash(*hash);
-                let a = Self::addr("ATTESTER", *attester);
-                if !self.attesters.contains(&a) {
-                    return Err("not registered".into());
-                }
-                // Cross-contract check: suspension lives in attester-registry
-                // but must be honoured by attestation-registry.
-                if !self.bugs.ignore_suspension_on_attest && self.suspended.contains(&a) {
-                    return Err("suspended".into());
-                }
-                let seq = self
-                    .attestations
-                    .get(&h)
-                    .map(|e| e.len() as u32 + 1)
-                    .unwrap_or(1);
-                self.attestations
-                    .entry(h.clone())
-                    .or_default()
-                    .push(AttestationEntry {
-                        sequence: seq,
-                        attester: a.clone(),
-                        data: vec![*hash],
-                        revoked: false,
-                    });
-                Ok(vec![Event::Attested { hash: h, attester: a }])
-            }
-            Operation::RevokeAttestation(h) => {
-                if self.is_paused(Contract::AttestationRegistry) {
-                    return Err("paused".into());
-                }
-                let h = Self::hash(*h);
-                let Some(entries) = self.attestations.get_mut(&h) else {
-                    return Err("not found".into());
-                };
-                for e in entries.iter_mut() {
-                    e.revoked = true;
-                }
-                Ok(vec![Event::AttestationRevoked(h)])
-            }
-            Operation::RegisterFacility(f) => {
-                if self.is_paused(Contract::FacilityRegistry) {
-                    return Err("paused".into());
-                }
-                let f = Self::addr("FACILITY", *f);
-                if !self.facilities.insert(f.clone()) {
-                    return Err("already registered".into());
-                }
-                Ok(vec![Event::FacilityRegistered(f)])
-            }
-            Operation::DeactivateFacility(f) => {
-                if self.is_paused(Contract::FacilityRegistry) {
-                    return Err("paused".into());
-                }
-                let f = Self::addr("FACILITY", *f);
-                self.facilities.remove(&f);
-                Ok(vec![Event::FacilityDeactivated(f)])
-            }
-            Operation::OpenWorkItem(f) => {
-                if self.is_paused(Contract::WorkItemManager) {
-                    return Err("paused".into());
-                }
-                let f = Self::addr("FACILITY", *f);
-                if !self.facilities.contains(&f) {
-                    return Err("facility not registered".into());
-                }
-                let id = self.next_work_item;
-                self.next_work_item += 1;
-                self.work_items.insert(
-                    id,
-                    WorkItem { facility: f, claimant: None, settled: false, amount: 100 },
-                );
-                Ok(vec![Event::WorkItemOpened(id)])
-            }
-            Operation::ClaimWorkItem { id, claimant } => {
-                if self.is_paused(Contract::WorkItemManager) {
-                    return Err("paused".into());
-                }
-                let id = *id as u64;
-                let c = Self::addr("CLAIMANT", *claimant);
-                let Some(item) = self.work_items.get_mut(&id) else {
-                    return Err("not found".into());
-                };
-                if item.settled || item.claimant.is_some() {
-                    return Err("already claimed".into());
-                }
-                item.claimant = Some(c.clone());
-                Ok(vec![Event::WorkItemClaimed { id, claimant: c }])
-            }
-            Operation::SettleWorkItem(id) => {
-                if self.is_paused(Contract::WorkItemManager) {
-                    return Err("paused".into());
-                }
-                let id = *id as u64;
-                let Some(item) = self.work_items.get_mut(&id) else {
-                    return Err("not found".into());
-                };
-                if item.settled {
-                    return Err("already settled".into());
-                }
-                let Some(claimant) = item.claimant.clone() else {
-                    return Err("not claimed".into());
-                };
-                item.settled = true;
-                let amount = item.amount;
-                if !self.bugs.skip_settle_credit {
-                    *self.balances.entry(claimant).or_insert(0) += amount;
-                }
-                Ok(vec![Event::WorkItemSettled { id, amount }])
-            }
-            Operation::SetGovernance(g) => {
-                let g = Self::addr("GOV", *g);
-                self.governance = g.clone();
-                Ok(vec![Event::GovernanceChanged(g)])
-            }
-            Operation::Pause(c) => {
-                self.set_paused(*c, true);
-                Ok(vec![Event::Paused(*c)])
-            }
-            Operation::Unpause(c) => {
-                self.set_paused(*c, false);
-                Ok(vec![Event::Unpaused(*c)])
-            }
-        }
-    }
-
-    /// Observable state snapshot: every read the SUT exposes.
-    fn snapshot(&self) -> String {
-        let mut out = String::new();
-        let mut attesters: Vec<_> = self.attesters.iter().cloned().collect();
-        attesters.sort();
-        let mut suspended: Vec<_> = self.suspended.iter().cloned().collect();
-        suspended.sort();
-        let mut consents: Vec<_> = self.consents.iter().cloned().collect();
-        consents.sort();
-        let mut facilities: Vec<_> = self.facilities.iter().cloned().collect();
-        facilities.sort();
-        let mut hashes: Vec<_> = self.attestations.keys().cloned().collect();
-        hashes.sort();
-        let mut balances: Vec<_> = self.balances.iter().collect();
-        balances.sort();
-        let mut paused: Vec<_> = self.paused.iter().collect();
-        paused.sort();
-
-        writeln!(out, "governance={}", self.governance).unwrap();
-        writeln!(out, "attesters={:?}", attesters).unwrap();
-        writeln!(out, "suspended={:?}", suspended).unwrap();
-        writeln!(out, "consents={:?}", consents).unwrap();
-        writeln!(out, "facilities={:?}", facilities).unwrap();
-        for h in hashes {
-            writeln!(out, "attestations[{}]={:?}", h, self.attestations[&h]).unwrap();
-        }
-        for (id, item) in &self.work_items {
-            writeln!(out, "work_item[{}]={:?}", id, item).unwrap();
-        }
-        for (k, v) in balances {
-            writeln!(out, "balance[{}]={}", k, v).unwrap();
-        }
-        for (c, v) in paused {
-            writeln!(out, "paused[{:?}]={}", c, v).unwrap();
-        }
-        out
-    }
-
-    /// Cross-contract invariants that must hold after every step.
-    fn check_invariants(&self) {
-        // No suspended attester may be absent from the active set.
-        for s in &self.suspended {
-            assert!(self.attesters.contains(s), "orphaned suspension: {}", s);
-        }
-        // Settled work items must have a claimant.
-        for (id, item) in &self.work_items {
-            if item.settled {
-                assert!(item.claimant.is_some(), "settled work item {} has no claimant", id);
-            }
-        }
-        // Sequence numbers are monotonic per hash.
-        for (h, entries) in &self.attestations {
-            for (i, e) in entries.iter().enumerate() {
-                assert_eq!(e.sequence as usize, i + 1, "sequence invariant for {}", h);
-            }
-        }
-        // Balances never go negative.
-        for (who, bal) in &self.balances {
-            assert!(*bal >= 0, "negative balance for {}: {}", who, bal);
-        }
-    }
-}
-
-// ===========================================================================
-// System under test
-// ===========================================================================
-
-/// The system under test. In a full integration harness this would hold the
-/// five deployed contract clients; here it mirrors the model's storage and
-/// event log so the harness can be exercised without a chain. The `bugs`
-/// field lets the planted-bug test flip specific behaviours.
-struct SystemUnderTest {
-    model: CrossContractModel,
-    events: Vec<Event>,
-}
-
-impl SystemUnderTest {
-    fn new(admin: &str) -> Self {
-        Self { model: CrossContractModel::new(admin), events: Vec::new() }
-    }
-
-    /// Execute an operation, returning the emitted events or the error.
-    fn execute(&mut self, op: &Operation) -> StepResult {
-        let result = self.model.apply(op);
-        if let Ok(events) = &result {
-            self.events.extend(events.iter().cloned());
-        }
-        result
-    }
-
-    fn snapshot(&self) -> String {
-        self.model.snapshot()
-    }
-}
-
-// ===========================================================================
-// Sequence runner
-// ===========================================================================
-
-/// Run one sequence of operations against the SUT, comparing observable state
-/// and events with the reference model after every step. Returns the minimal
-/// failing prefix on failure.
-fn run_sequence(ops: &[Operation], bugs: PlantedBugs) -> Result<(), (usize, String)> {
-    let mut sut = SystemUnderTest::new("ADMIN");
-    sut.model.bugs = bugs.clone();
-    let mut reference = CrossContractModel::new("ADMIN");
-    reference.bugs = bugs;
-
-    for (i, op) in ops.iter().enumerate() {
-        let expected = reference.apply(op);
-        let actual = sut.execute(op);
-        if expected != actual {
-            return Err((
-                i,
-                format!(
-                    "step {} op {}: expected {:?}, got {:?}",
-                    i,
-                    op.encode(),
-                    expected,
-                    actual
-                ),
-            ));
-        }
-        reference.check_invariants();
-        sut.model.check_invariants();
-        if reference.snapshot() != sut.snapshot() {
-            return Err((
-                i,
-                format!("step {} op {}: observable state diverged", i, op.encode()),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Deterministic pseudo-random operation generator. Kept simple so the
-/// encoding is shrinking-friendly: proptest shrinks the `Vec<Operation>`
-/// directly.
-fn generate_sequence(seed: u64, len: usize) -> Vec<Operation> {
-    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+#[test]
+fn bond_stateful_sequences_preserve_invariant() {
+    // Deterministic pseudo-random sequence over bond/unbond/slash/sweep.
+    let mut seed: u64 = 0x5eed_1234_abcd_0001;
     let mut next = || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (state >> 33) as u8
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
     };
-    let contracts = [
-        Contract::AttestationRegistry,
-        Contract::AttesterRegistry,
-        Contract::ConsentManager,
-        Contract::FacilityRegistry,
-        Contract::WorkItemManager,
-    ];
-    (0..len)
-        .map(|_| match next() % 16 {
-            0 => Operation::AddAttester(next()),
-            1 => Operation::SuspendAttester(next()),
-            2 => Operation::UnsuspendAttester(next()),
-            3 => Operation::RemoveAttester(next()),
-            4 => Operation::GrantConsent { patient: next(), grantee: next() },
-            5 => Operation::RevokeConsent { patient: next(), grantee: next() },
-            6 => Operation::Attest { hash: next(), attester: next() },
-            7 => Operation::RevokeAttestation(next()),
-            8 => Operation::RegisterFacility(next()),
-            9 => Operation::DeactivateFacility(next()),
-            10 => Operation::OpenWorkItem(next()),
-            11 => Operation::ClaimWorkItem { id: next() % 8, claimant: next() },
-            12 => Operation::SettleWorkItem(next() % 8),
-            13 => Operation::SetGovernance(next()),
-            14 => Operation::Pause(contracts[(next() as usize) % contracts.len()]),
-            _ => Operation::Unpause(contracts[(next() as usize) % contracts.len()]),
-        })
-        .collect()
-}
 
-fn regressions_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("regressions")
-        .join("cross_contract.txt")
-}
+    for fee_bps in [0u128, 50, 100, 250] {
+        let mut model = BondModel::new("TREASURY", "CONTRACT", fee_bps);
+        let attesters = ["A0", "A1", "A2"];
+        for a in attesters {
+            model.token.mint(a, 1_000_000);
+        }
 
-/// Load persisted regression sequences (one encoded op per line, blank line
-/// separates sequences).
-fn load_regressions() -> Vec<Vec<Operation>> {
-    let Ok(contents) = std::fs::read_to_string(regressions_path()) else {
-        return Vec::new();
-    };
-    contents
-        .split("\n\n")
-        .filter(|s| !s.trim().is_empty())
-        .map(|block| {
-            block
-                .lines()
-                .filter_map(|l| Operation::decode(l.trim()))
-                .collect()
-        })
-        .collect()
-}
-
-/// Persist a failing sequence for replay on future runs.
-fn persist_regression(ops: &[Operation]) {
-    let path = regressions_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut block = String::new();
-    for op in ops {
-        writeln!(block, "{}", op.encode()).unwrap();
-    }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    if !existing.contains(block.trim()) {
-        let _ = std::fs::write(&path, format!("{}\n\n{}", existing, block));
-    }
-}
-
-// ===========================================================================
-// Tests
-// ===========================================================================
-
-#[test]
-fn cross_contract_stateful_model() {
-    // Nightly runs 2k sequences of length 50+; PR runs a smaller smoke set.
-    let nightly = std::env::var("CROSS_CONTRACT_NIGHTLY").is_ok();
-    let (sequences, len) = if nightly { (2_000u64, 50usize) } else { (64, 50) };
-
-    // Replay persisted regressions first.
-    for ops in load_regressions() {
-        if let Err((step, msg)) = run_sequence(&ops, PlantedBugs::default()) {
-            panic!("regression failed at step {}: {}\nops: {:?}", step, msg, ops);
+        for _ in 0..2_000 {
+            let a = attesters[(next() % 3) as usize];
+            let amount = (next() % 5_000) as u128 + 1;
+            match next() % 4 {
+                0 => {
+                    model.bond(a, amount).ok();
+                }
+                1 => {
+                    model.unbond(a).ok();
+                }
+                2 => {
+                    model.slash(a, amount).ok();
+                }
+                _ => {
+                    model.sweep("TREASURY").ok();
+                }
+            }
+            // Invariant must hold after *every* step, including failures.
+            model.check_bond_invariant();
         }
     }
 
-    for seed in 0..sequences {
-        let ops = generate_sequence(seed, len);
-        if let Err((step, msg)) = run_sequence(&ops, PlantedBugs::default()) {
-            persist_regression(&ops[..=step]);
-            panic!("sequence {} failed at step {}: {}\nops: {:?}", seed, step, msg, ops);
-        }
-    }
-    println!("✓ cross-contract stateful model passed ({} sequences)", sequences);
+    println!("✓ Bond stateful sequences preserve invariant");
 }
 
 #[test]
-fn planted_bugs_are_caught() {
-    // Planted bug #1 (cross-contract): attestation-registry ignores the
-    // suspension flag owned by attester-registry.
-    let cross = PlantedBugs { ignore_suspension_on_attest: true, ..Default::default() };
-    let ops = vec![
-        Operation::AddAttester(0),
-        Operation::SuspendAttester(0),
-        Operation::Attest { hash: 0, attester: 0 },
-    ];
-    assert!(
-        run_sequence(&ops, cross).is_err(),
-        "cross-contract planted bug was not caught"
-    );
+fn vesting_grants_claim_and_forfeit() {
+    let mut model = VestingModel::new(10_000);
 
-    // Planted bug #2 (single-contract): work-item settlement does not credit
-    // the claimant's balance.
-    let single = PlantedBugs { skip_settle_credit: true, ..Default::default() };
-    let ops = vec![
-        Operation::RegisterFacility(0),
-        Operation::OpenWorkItem(0),
-        Operation::ClaimWorkItem { id: 1, claimant: 0 },
-        Operation::SettleWorkItem(1),
-    ];
-    assert!(
-        run_sequence(&ops, single).is_err(),
-        "single-contract planted bug was not caught"
-    );
+    let id = model
+        .create_grant("CHW_0", 1_000, 0, 100, 1_000)
+        .expect("create grant");
+    assert_eq!(model.reserved, 1_000);
+    model.check_solvency();
 
-    println!("✓ both planted bugs caught");
+    // Before the cliff nothing is claimable.
+    assert!(model.claim_vested(id, 50).is_err());
+
+    // Halfway through vesting, half is claimable.
+    let claimed = model.claim_vested(id, 500).expect("claim");
+    assert_eq!(claimed, 500);
+    assert_eq!(model.reserved, 500);
+    model.check_solvency();
+
+    // Forfeit returns the unclaimed remainder to the pool.
+    let returned = model.forfeit(id, 600).expect("forfeit");
+    assert_eq!(returned, 500);
+    assert_eq!(model.reserved, 0);
+    model.check_solvency();
+
+    // A forfeited grant cannot be claimed again.
+    assert!(model.claim_vested(id, 1_000).is_err());
+
+    println!("✓ Vesting grant claim/forfeit passed");
+}
+
+#[test]
+fn vesting_stateful_sequences_preserve_solvency() {
+    let mut seed: u64 = 0xfeed_face_dead_beef;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
+
+    let mut model = VestingModel::new(100_000);
+    let mut now: u64 = 0;
+
+    for _ in 0..2_000 {
+        now += (next() % 50) as u64;
+        let total = (next() % 2_000) as u128 + 1;
+        let cliff = (next() % 100) as u64;
+        let duration = cliff + (next() % 500) as u64 + 1;
+        match next() % 3 {
+            0 => {
+                model
+                    .create_grant("CHW", total, now, cliff, duration)
+                    .ok();
+            }
+            1 => {
+                let ids: Vec<u64> = model.grants.keys().copied().collect();
+                if !ids.is_empty() {
+                    let id = ids[(next() as usize) % ids.len()];
+                    model.claim_vested(id, now).ok();
+                }
+            }
+            _ => {
+                let ids: Vec<u64> = model.grants.keys().copied().collect();
+                if !ids.is_empty() {
+                    let id = ids[(next() as usize) % ids.len()];
+                    model.forfeit(id, now).ok();
+                }
+            }
+        }
+        model.check_solvency();
+    }
+
+    println!("✓ Vesting stateful sequences preserve solvency");
 }

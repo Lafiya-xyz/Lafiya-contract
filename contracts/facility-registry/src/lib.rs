@@ -9,7 +9,7 @@
 #![no_std]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use lafiya_contract_common::time::{Ledgers, Seconds};
+use lafiya_contract_common::validate;
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, BytesN, Env,
     String, Vec,
@@ -17,28 +17,12 @@ use soroban_sdk::{
 
 const SCHEMA_VERSION: u32 = 1;
 
-/// Declared ledger close-time assumption used for every seconds/ledgers
-/// conversion in this contract. Soroban targets ~5s closes; we assume 5s and
-/// apply a 2x safety factor so a protocol upgrade that halves the close time
-/// still leaves the chosen TTL covering the validity window.
-const ASSUMED_CLOSE_TIME: Seconds = Seconds::new(5);
+/// Maximum length of the optional ISO 3166-2 region code stored on a facility.
+pub const MAX_REGION_LEN: u32 = 8;
 
-/// Instance storage TTL policy, matching the other registries. Expressed in
-/// seconds and converted to ledgers through the declared close-time
-/// assumption so the policy survives close-time changes.
-const INSTANCE_BUMP_SECONDS: Seconds = Seconds::new(90 * 24 * 60 * 60);
-const INSTANCE_LIFETIME_SECONDS: Seconds = Seconds::new(30 * 24 * 60 * 60);
-
-/// Ledger forms of the TTL policy, derived from the seconds constants above.
-const INSTANCE_BUMP_AMOUNT: Ledgers = INSTANCE_BUMP_SECONDS.to_ledgers(ASSUMED_CLOSE_TIME);
-const INSTANCE_LIFETIME_THRESHOLD: Ledgers =
-    INSTANCE_LIFETIME_SECONDS.to_ledgers(ASSUMED_CLOSE_TIME);
-
-/// Minimum number of ledgers that must have elapsed since the last `touch()`
-/// before another `touch()` extends the TTLs. Caps griefing: a caller cannot
-/// force repeated extensions (which they pay for) more often than this.
-const TOUCH_MIN_INTERVAL_LEDGERS: Ledgers = Ledgers::new(1_000);
-=======
+/// Instance storage TTL policy, matching the other registries.
+const INSTANCE_BUMP_AMOUNT: u32 = 1_555_200;
+const INSTANCE_LIFETIME_THRESHOLD: u32 = 518_400;
 
 /// Upper bound on enrolled facilities.
 pub const MAX_FACILITIES: u64 = 10_000;
@@ -51,7 +35,6 @@ pub const MAX_PERIODS: u32 = 8;
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
-    Admin,
     SchemaVersion,
     /// Highest facility id allocated (instance storage).
     FacilityCount,
@@ -111,6 +94,10 @@ pub enum Error {
     AffiliateLimitReached = 8,
     /// The pair already has `MAX_PERIODS` retained affiliation periods.
     PeriodLimitReached = 9,
+    /// A `String` / `Bytes` input exceeded its documented bound.
+    InputTooLong = 10,
+    /// A `String` input contained characters outside its allowed set.
+    InvalidCharset = 11,
 }
 
 #[contractevent]
@@ -175,7 +162,7 @@ pub struct FacilityRegistry;
 impl FacilityRegistry {
     /// Configure the admin at deployment.
     pub fn __constructor(env: Env, admin: Address) {
-        env.storage().instance().set(&DataKey::Admin, &admin);
+        lafiya_contract_common::admin::set_admin(&env, &admin);
         env.storage()
             .instance()
             .set(&DataKey::SchemaVersion, &SCHEMA_VERSION);
@@ -211,6 +198,9 @@ impl FacilityRegistry {
             + 1;
         if id > MAX_FACILITIES {
             return Err(Error::FacilityLimitReached);
+        }
+        if let Some(region) = region.as_ref() {
+            validate::region_code(region).map_err(Self::map_validation_error)?;
         }
         env.storage().instance().set(&DataKey::FacilityCount, &id);
         Self::save_facility(
@@ -437,11 +427,16 @@ impl FacilityRegistry {
 }
 
 impl FacilityRegistry {
+    /// Map a shared validation failure onto this contract's typed error.
+    fn map_validation_error(err: validate::ValidationError) -> Error {
+        match err {
+            validate::ValidationError::TooLong => Error::InputTooLong,
+            validate::ValidationError::InvalidCharset => Error::InvalidCharset,
+        }
+    }
+
     fn admin(env: &Env) -> Result<Address, Error> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(Error::NotInitialized)
+        lafiya_contract_common::admin::get_admin(env).ok_or(Error::NotInitialized)
     }
 
     fn facility(env: &Env, facility_id: u64) -> Result<FacilityInfo, Error> {
