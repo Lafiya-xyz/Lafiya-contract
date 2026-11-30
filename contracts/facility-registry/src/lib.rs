@@ -35,7 +35,6 @@ pub const MAX_PERIODS: u32 = 8;
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
-    Admin,
     SchemaVersion,
     /// Highest facility id allocated (instance storage).
     FacilityCount,
@@ -161,7 +160,7 @@ pub struct FacilityRegistry;
 impl FacilityRegistry {
     /// Configure the admin at deployment.
     pub fn __constructor(env: Env, admin: Address) {
-        env.storage().instance().set(&DataKey::Admin, &admin);
+        lafiya_contract_common::admin::set_admin(&env, &admin);
         env.storage()
             .instance()
             .set(&DataKey::SchemaVersion, &SCHEMA_VERSION);
@@ -398,10 +397,7 @@ impl FacilityRegistry {
     }
 
     fn admin(env: &Env) -> Result<Address, Error> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(Error::NotInitialized)
+        lafiya_contract_common::admin::get_admin(env).ok_or(Error::NotInitialized)
     }
 
     fn facility(env: &Env, facility_id: u64) -> Result<FacilityInfo, Error> {

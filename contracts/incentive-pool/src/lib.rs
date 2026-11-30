@@ -16,43 +16,17 @@
 
 use lafiya_contract_common::{InvariantReport, InvariantViolation};
 use soroban_sdk::{
-    contract, contractclient, contracterror, contractevent, contractimpl, contracttype, token,
-    xdr::ToXdr, Address, Bytes, BytesN, Env, Map, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, xdr::ToXdr, Address,
+    Bytes, BytesN, Env, Map, Vec,
 };
 
-/// The subset of the `attester-registry` contract this crate calls.
-/// Kept as a trait interface (rather than a direct crate dependency)
-/// so that `attester-registry`'s own contract implementation never
-/// links into this crate's wasm — only the typed cross-contract
-/// call it generates does.
-#[contractclient(name = "AttesterRegistryClient")]
-pub trait AttesterRegistryInterface {
-    fn is_attester(env: Env, attester: Address) -> bool;
-    fn is_payout_eligible(env: Env, attester: Address) -> bool;
-}
-
-/// Per-attester verification status as reported by `attestation-registry`.
-/// Mirrors the registry's `AttesterAttestationStatus`; variant names must
-/// stay identical because unit enum variants serialize by name.
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AttesterAttestationStatus {
-    NeverAttested,
-    Active,
-    Withdrawn,
-    Revoked,
-}
-
-/// The subset of the `attestation-registry` contract this crate calls to
-/// prove a work item is backed by a live attestation. See ADR 0002.
-#[contractclient(name = "AttestationRegistryClient")]
-pub trait AttestationRegistryInterface {
-    fn get_attester_attestation_status(
-        env: Env,
-        record_hash: BytesN<32>,
-        attester: Address,
-    ) -> AttesterAttestationStatus;
-}
+// Cross-contract client traits are generated from the shared
+// `lafiya-interfaces` crate so that a provider signature change breaks
+// this crate's build instead of surfacing as a runtime host error.
+// See ADR 0002.
+pub use lafiya_interfaces::{
+    AttesterAttestationStatus, AttesterRegistryClient, AttestationRegistryClient,
+};
 
 const SCHEMA_VERSION: u32 = 1;
 

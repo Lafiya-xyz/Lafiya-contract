@@ -1483,6 +1483,11 @@ impl AttestationRegistry {
         env.storage().instance().get(&DataKey::FacilityRegistry)
     }
 
+    /// The configured `facility-registry`, if any.
+    pub fn get_facility_registry(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::FacilityRegistry)
+    }
+
     /// Record up to `BATCH_LIMIT` attestations in one transaction. Each
     /// attester must authorize their request; allowlist status is checked once
     /// per distinct attester in the batch.

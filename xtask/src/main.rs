@@ -42,6 +42,18 @@ enum Task {
     Test,
     /// Run build, lint, and test across all workspace members
     Check,
+    /// Build the target wasm and report instance-storage entry size per contract
+    Footprint {
+        /// Scenario file used to seed the sandbox before measuring
+        #[arg(long, default_value = "scenarios/seed.toml")]
+        scenario: std::path::PathBuf,
+    },
+    /// Run the interface and storage-layout conformance checks
+    Conformance {
+        /// Baseline wasm (or release manifest) to compare the storage layout against
+        #[arg(long)]
+        baseline: Option<std::path::PathBuf>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -57,6 +69,8 @@ fn main() -> anyhow::Result<()> {
             lint()?;
             test()
         }
+        Task::Footprint { scenario } => footprint(&scenario),
+        Task::Conformance { baseline } => conformance(baseline.as_deref()),
     }
 }
 

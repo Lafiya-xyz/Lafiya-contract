@@ -9,10 +9,10 @@ extern crate rustc_span;
 
 use clippy_utils::diagnostics::span_lint;
 use rustc_hir::intravisit::{walk_expr, FnKind, Visitor};
-use rustc_hir::{BinOpKind, Body, Expr, ExprKind, FnDecl};
+use rustc_hir::{BinOpKind, Body, Expr, ExprKind, FnDecl, ItemKind, Node};
 use rustc_lint::{LateContext, LateLintPass};
 use rustc_middle::ty::TyKind;
-use rustc_span::{def_id::LocalDefId, Span};
+use rustc_span::{def_id::LocalDefId, Span, Symbol};
 
 dylint_linting::dylint_library!();
 
@@ -118,6 +118,24 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, 'tcx> {
 }
 
 impl<'tcx> LateLintPass<'tcx> for LafiyaLints {
+    fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx rustc_hir::Item<'tcx>) {
+        if is_common_crate(cx) {
+            return;
+        }
+        // Only flag items defined at the crate root of a contract, not imports/uses.
+        if !matches!(item.kind, ItemKind::Fn { .. } | ItemKind::Const(..) | ItemKind::Static(..)) {
+            return;
+        }
+        if is_governance_name(item.ident.name) {
+            span_lint(
+                cx,
+                GOVERNANCE_PRIMITIVE_REDEFINED,
+                item.span,
+                "governance primitive redefined locally; use lafiya-contract-common",
+            );
+        }
+    }
+
     fn check_fn(&mut self, cx: &LateContext<'tcx>, _: FnKind<'tcx>, _: &'tcx FnDecl<'tcx>, body: &'tcx Body<'tcx>, _: Span, _: LocalDefId) {
         let mut scan = Scan { cx, loop_depth: 0, persistent_sets: vec![], has_extend_ttl: false };
         scan.visit_expr(body.value);
