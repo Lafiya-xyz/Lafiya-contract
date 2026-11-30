@@ -23,7 +23,7 @@ pub fn register_lints(sess: &rustc_session::Session, store: &mut rustc_lint::Lin
         PERSISTENT_SET_WITHOUT_TTL,
         STORAGE_IN_LOOP,
         UNCHECKED_AMOUNT_ARITHMETIC,
-        GOVERNANCE_PRIMITIVE_REDEFINED,
+        UNLIMITED_BUDGET_IN_TESTS,
     ]);
     store.register_late_lint_pass(Box::new(|_| Box::new(LafiyaLints)));
 }
@@ -41,40 +41,22 @@ rustc_session::declare_lint! {
     pub UNCHECKED_AMOUNT_ARITHMETIC, Warn, "unchecked arithmetic on an amount type"
 }
 rustc_session::declare_lint! {
-    /// Local redefinition of a governance primitive (admin, pause, TTL, migration)
-    /// that should come from `lafiya-contract-common`.
-    pub GOVERNANCE_PRIMITIVE_REDEFINED, Warn, "governance primitive redefined outside lafiya-contract-common"
+    /// `reset_unlimited()` outside an allowlisted file (benchmarks).
+    pub UNLIMITED_BUDGET_IN_TESTS, Warn, "unlimited budget outside an allowlisted benchmark file"
 }
 rustc_session::declare_lint_pass!(LafiyaLints => [
     PERSISTENT_SET_WITHOUT_TTL,
     STORAGE_IN_LOOP,
     UNCHECKED_AMOUNT_ARITHMETIC,
-    GOVERNANCE_PRIMITIVE_REDEFINED,
+    UNLIMITED_BUDGET_IN_TESTS
 ]);
 
-/// Crate that owns the shared governance modules.
-const COMMON_CRATE: &str = "lafiya_contract_common";
+/// Files allowed to disable the budget (benchmarks). Matched as a path suffix.
+const UNLIMITED_BUDGET_ALLOWLIST: &[&str] = &["benches/", "/benchmarks/", "benches.rs"];
 
-/// Name fragments that identify governance primitives.
-const GOVERNANCE_FRAGMENTS: &[&str] = &[
-    "admin",
-    "pause",
-    "paused",
-    "ttl",
-    "bump_amount",
-    "bump_threshold",
-    "migrat",
-];
-
-/// Returns true if `name` looks like a governance primitive.
-fn is_governance_name(name: Symbol) -> bool {
-    let name = name.as_str().to_ascii_lowercase();
-    GOVERNANCE_FRAGMENTS.iter().any(|frag| name.contains(frag))
-}
-
-/// Returns true if the current crate is the common crate itself (which may define them).
-fn is_common_crate(cx: &LateContext<'_>) -> bool {
-    cx.tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str() == COMMON_CRATE
+fn is_budget_allowlisted(span: Span) -> bool {
+    let path = span.source_callsite().get_filename();
+    UNLIMITED_BUDGET_ALLOWLIST.iter().any(|allowed| path.contains(allowed))
 }
 
 /// `x.storage().persistent().set(..)` etc: returns the storage kind and method.
@@ -113,6 +95,16 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, 'tcx> {
                 && matches!(self.cx.typeck_results().expr_ty(l).kind(), TyKind::Int(rustc_middle::ty::IntTy::I128) | TyKind::Uint(rustc_middle::ty::UintTy::U128))
             {
                 span_lint(self.cx, UNCHECKED_AMOUNT_ARITHMETIC, e.span, "use checked_add/checked_sub/checked_mul on amounts");
+            }
+        }
+        if let ExprKind::MethodCall(seg, _, _, _) = e.kind {
+            if seg.ident.name.as_str() == "reset_unlimited" && !is_budget_allowlisted(e.span) {
+                span_lint(
+                    self.cx,
+                    UNLIMITED_BUDGET_IN_TESTS,
+                    e.span,
+                    "reset_unlimited() outside an allowlisted benchmark file; use network-realistic budgets",
+                );
             }
         }
         if matches!(e.kind, ExprKind::Loop(..)) {

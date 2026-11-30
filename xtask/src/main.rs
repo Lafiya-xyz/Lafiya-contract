@@ -25,6 +25,15 @@ enum Task {
         #[command(subcommand)]
         sub: sandbox::SandboxSub,
     },
+    /// Testnet rehearsal of the incentive-pool payout flow against real testnet USDC
+    Rehearse {
+        /// Emit the machine-readable report to this path (defaults to stdout)
+        #[arg(long)]
+        report: Option<std::path::PathBuf>,
+        /// Fail the run if any rehearsal step does not match its expected outcome
+        #[arg(long)]
+        strict: bool,
+    },
     /// Build all workspace members (including lafiya-indexer and lafiya-qr)
     Build,
     /// Lint all workspace members with clippy, denying warnings
@@ -51,6 +60,7 @@ fn main() -> anyhow::Result<()> {
     match Cli::parse().task {
         Task::Docs { check } => docs::run(check),
         Task::Sandbox { sub } => sandbox::run(&sub),
+        Task::Rehearse { report, strict } => rehearse(report.as_deref(), strict),
         Task::Build => build(),
         Task::Lint => lint(),
         Task::Test => test(),
@@ -95,55 +105,28 @@ fn test() -> anyhow::Result<()> {
     cargo(&["test", "--workspace", "--all-features"])
 }
 
-/// Build the target wasm, seed the sandbox from `scenario`, and report the
-/// instance-storage entry size of every contract so cold-key relocation can be
-/// measured before and after.
-fn footprint(scenario: &std::path::Path) -> anyhow::Result<()> {
-    cargo(&[
-        "build",
-        "--workspace",
-        "--target",
-        "wasm32-unknown-unknown",
-        "--release",
-    ])?;
-    let status = std::process::Command::new(env!("CARGO"))
-        .args(["run", "-p", "xtask", "--", "sandbox", "seed", "--scenario"])
-        .arg(scenario)
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("sandbox seeding failed with {status}");
+/// Invoke the scripted testnet rehearsal and forward its machine-readable report.
+fn rehearse(report: Option<&std::path::Path>, strict: bool) -> anyhow::Result<()> {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("scripts")
+        .join("rehearse_incentive_pool.sh");
+    if !script.exists() {
+        anyhow::bail!("rehearsal script not found at {}", script.display());
     }
-    let script = std::path::Path::new("scripts/conformance/instance_footprint.py");
-    let status = std::process::Command::new("python3")
-        .arg(script)
-        .arg("--report")
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("instance footprint report failed with {status}");
-    }
-    Ok(())
-}
 
-/// Run the interface conformance check (#711) and the static storage-layout
-/// compatibility check (#714) against the given baseline.
-fn conformance(baseline: Option<&std::path::Path>) -> anyhow::Result<()> {
-    let interface = std::path::Path::new("scripts/conformance/extract_interface.py");
-    let status = std::process::Command::new("python3")
-        .arg(interface)
-        .arg("--check")
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("interface conformance check failed with {status}");
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg(&script);
+    if let Some(path) = report {
+        cmd.arg("--report").arg(path);
     }
-    let layout = std::path::Path::new("scripts/conformance/storage_layout.py");
-    let mut cmd = std::process::Command::new("python3");
-    cmd.arg(layout).arg("--check");
-    if let Some(baseline) = baseline {
-        cmd.arg("--baseline").arg(baseline);
+    if strict {
+        cmd.arg("--strict");
     }
+
     let status = cmd.status()?;
     if !status.success() {
-        anyhow::bail!("storage-layout compatibility check failed with {status}");
+        anyhow::bail!("testnet rehearsal failed with {status}");
     }
     Ok(())
 }
