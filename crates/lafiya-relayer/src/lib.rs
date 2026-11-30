@@ -11,6 +11,13 @@
 use lafiya_rpc_resilience::{RpcProvider, SignedTx, SubmitOutcome, TxState};
 use std::collections::{HashMap, HashSet};
 
+pub mod policy;
+pub mod store;
+
+pub use policy::{Invocation, SponsoredTx, TxPolicy};
+
+pub use store::{MemorySpendStore, Reservation, ReservationState, SpendStore, StoreError};
+
 #[derive(Debug, Clone)]
 pub struct RelayerConfig {
     /// Only these (allowlisted) attester addresses are ever sponsored.
@@ -26,80 +33,9 @@ pub struct RelayerConfig {
     pub max_fee_per_tx: u64,
     /// Status polls after submission before reporting `Pending`.
     pub max_polls: u32,
-    /// Policy for sponsored incentive-pool `claim` invocations (issue #699).
-    pub claim: ClaimPolicy,
-}
-
-/// Policy for sponsored `claim` invocations against the incentive pool.
-///
-/// Claims are keyed separately from attestations: they have their own quota
-/// and spend cap so a burst of claims cannot starve the attest flow (and vice
-/// versa). Every claim is additionally validated against the configured pool
-/// contract and the ownership of the work item being claimed.
-#[derive(Debug, Clone)]
-pub struct ClaimPolicy {
-    /// The only pool contract a sponsored claim may target.
-    pub pool_contract: String,
-    /// Max sponsored claims per attester per window.
-    pub quota_per_window: u32,
-    /// Lifetime claim spend cap per attester (stroops).
-    pub attester_spend_cap: u64,
-    /// Lifetime claim spend cap for the whole relayer (stroops).
-    pub global_spend_cap: u64,
-    /// Max fee accepted for a single claim transaction (stroops).
-    pub max_fee_per_tx: u64,
-    /// Optional fee reimbursement deducted from the payout to fund the
-    /// sponsor. Only enabled when the ADR approves it; default off.
-    pub fee_reimbursement: Option<FeeReimbursement>,
-}
-
-/// A small, capped fee reimbursement taken out of a claim payout.
-#[derive(Debug, Clone)]
-pub struct FeeReimbursement {
-    /// Max reimbursement per claim (stroops). The actual reimbursement is
-    /// `min(fee, cap)`.
-    pub cap: u64,
-}
-
-impl FeeReimbursement {
-    /// Reimbursement owed to the sponsor for a claim that cost `fee` stroops.
-    pub fn amount_for(&self, fee: u64) -> u64 {
-        fee.min(self.cap)
-    }
-}
-
-impl ClaimPolicy {
-    /// A disabled claim policy: no pool configured, zero quotas/caps.
-    pub fn disabled() -> Self {
-        ClaimPolicy {
-            pool_contract: String::new(),
-            quota_per_window: 0,
-            attester_spend_cap: 0,
-            global_spend_cap: 0,
-            max_fee_per_tx: 0,
-            fee_reimbursement: None,
-        }
-    }
-}
-
-/// What a sponsored transaction is asking the relayer to pay for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
-    /// An attestation submission (the original flow).
-    Attest,
-    /// A `claim` invocation on the incentive pool.
-    Claim(ClaimInvocation),
-}
-
-/// The validated shape of a `claim` invocation the relayer is asked to sponsor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimInvocation {
-    /// Contract the invocation targets; must equal `ClaimPolicy::pool_contract`.
-    pub pool_contract: String,
-    /// Work item being claimed.
-    pub work_item: String,
-    /// Attester that owns the work item; must equal the signer.
-    pub work_item_owner: String,
+    /// Strict envelope policy (issue #747): allowlisted (contract, function)
+    /// pairs, auth-entry root match, resource caps and fee bound.
+    pub tx_policy: TxPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +45,10 @@ pub struct SponsorRequest {
     pub attester: String,
     /// Sponsor-sourced transaction carrying the attester's signed auth entry.
     pub tx: SignedTx,
+    /// The decoded envelope the relayer validated (issue #747). The relayer
+    /// never trusts `tx` alone: it re-checks this against the policy and the
+    /// server-side simulation before submitting.
+    pub sponsored: SponsoredTx,
     /// Fee (stroops) the sponsor will pay for this transaction.
     pub fee: u64,
     /// Caller-supplied unix seconds (injected for deterministic tests).
@@ -138,24 +78,26 @@ pub enum RelayError {
     AttesterSpendCapExceeded,
     GlobalSpendCapExceeded,
     FeeTooHigh,
+    /// The envelope is not a single allowlisted invocation (issue #747).
+    NotAllowlistedInvocation,
+    /// The envelope carries more than one operation.
+    MultipleOperations,
+    /// The envelope's operation is not an `InvokeHostFunction`.
+    NotInvokeHostFunction,
+    /// The auth entries do not root at the envelope's invocation.
+    AuthRootMismatch,
+    /// Declared resource limits exceed the configured caps.
+    ResourceLimitExceeded,
+    /// Server-side simulation failed or disagrees with the envelope.
+    SimulationMismatch(String),
+    /// `max_fee_per_tx` exceeds simulated resource fee plus inclusion margin.
+    FeeAboveSimulation,
     /// The idempotency key was already used for a different transaction.
     KeyReused,
     /// The provider refused the submission before it reached the network.
     SubmitFailed(String),
-    /// A claim was submitted but the claim policy is disabled / unconfigured.
-    ClaimNotConfigured,
-    /// The claim invocation targets a contract other than the configured pool.
-    WrongPoolContract,
-    /// The claimed work item is not owned by the signing attester.
-    WorkItemNotOwned,
-    /// The per-attester claim quota for the window is exhausted.
-    ClaimQuotaExceeded,
-    /// The per-attester lifetime claim spend cap would be exceeded.
-    ClaimAttesterSpendCapExceeded,
-    /// The relayer-wide lifetime claim spend cap would be exceeded.
-    ClaimGlobalSpendCapExceeded,
-    /// The claim fee exceeds the claim-specific per-tx fee cap.
-    ClaimFeeTooHigh,
+    /// The persistent spend store rejected the write.
+    Store(String),
 }
 =======
 
@@ -181,17 +123,51 @@ pub struct Relayer<P: RpcProvider> {
     seen: HashMap<String, (String, usize)>,
     /// tx hash -> ledger index; blocks replay of one envelope under new keys.
     by_hash: HashMap<String, usize>,
+    /// Crash-consistent idempotency and spend-cap state (issue #746).
+    store: Box<dyn SpendStore>,
 }
 
 impl<P: RpcProvider> Relayer<P> {
     pub fn new(cfg: RelayerConfig, provider: P) -> Self {
+        Self::with_store(cfg, provider, Box::new(MemorySpendStore::new()))
+    }
+
+    /// Build a relayer backed by a caller-supplied [`SpendStore`] (e.g. a
+    /// shared Postgres store so replicas enforce caps together).
+    pub fn with_store(cfg: RelayerConfig, provider: P, store: Box<dyn SpendStore>) -> Self {
         Relayer {
             cfg,
             provider,
             ledger: Vec::new(),
             seen: HashMap::new(),
             by_hash: HashMap::new(),
+            store,
         }
+    }
+
+    /// The persistent spend store, for inspection and reconciliation.
+    pub fn store(&self) -> &dyn SpendStore {
+        self.store.as_ref()
+    }
+
+    /// Reconcile reservations left open by a previous process: poll each
+    /// submitted hash and move it to a final state. Returns the number of
+    /// entries resolved. Unresolved entries stay open and keep counting
+    /// against the caps.
+    pub fn reconcile(&mut self) -> usize {
+        let mut resolved = 0;
+        for row in self.store.open() {
+            let state = match self.provider.get_transaction(&row.tx_hash) {
+                Ok(TxState::Accepted { ledger }) => ReservationState::Accepted { ledger },
+                Ok(TxState::Rejected { reason }) => ReservationState::Rejected { reason },
+                Ok(TxState::Expired { .. }) => ReservationState::Abandoned,
+                _ => continue,
+            };
+            if self.store.transition(&row.idempotency_key, state).is_ok() {
+                resolved += 1;
+            }
+        }
+        resolved
     }
 
     /// The auditable record of every sponsored submission, in order.
@@ -233,9 +209,31 @@ impl<P: RpcProvider> Relayer<P> {
         if !self.cfg.allowed_attesters.contains(&req.attester) {
             return Err(RelayError::NotAllowlisted);
         }
-        match &req.action {
-            Action::Attest => self.check_attest_policy(&req)?,
-            Action::Claim(inv) => self.check_claim_policy(&req, inv)?,
+        if req.fee > self.cfg.max_fee_per_tx {
+            return Err(RelayError::FeeTooHigh);
+        }
+        // Strict envelope validation (issue #747): the sponsor must never pay
+        // for work outside the allowlisted invocation set.
+        let sim = self
+            .provider
+            .simulate(&req.sponsored)
+            .map_err(|e| RelayError::SimulationMismatch(e.to_string()))?;
+        self.cfg
+            .tx_policy
+            .validate(&req.sponsored, &sim, req.fee)
+            .map_err(RelayError::from)?;
+        let mine = || self.ledger.iter().filter(|e| e.attester == req.attester);
+        let recent = mine()
+            .filter(|e| e.at + self.cfg.window_secs > req.now)
+            .count();
+        if recent as u32 >= self.cfg.quota_per_window {
+            return Err(RelayError::QuotaExceeded);
+        }
+        if mine().map(|e| e.fee).sum::<u64>() + req.fee > self.cfg.attester_spend_cap {
+            return Err(RelayError::AttesterSpendCapExceeded);
+        }
+        if self.total_spent() + req.fee > self.cfg.global_spend_cap {
+            return Err(RelayError::GlobalSpendCapExceeded);
         }
 
         let outcome = match self.provider.submit(&req.tx) {
