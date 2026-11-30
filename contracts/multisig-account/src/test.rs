@@ -375,6 +375,151 @@ fn three_of_five_signers_authorize() {
     assert_eq!(check_auth(&env, &account, &payload, signatures), Ok(()));
 }
 
+fn set_policy(
+    env: &Env,
+    account: &soroban_sdk::Address,
+    policy: &SignerPolicy,
+) -> Result<(), Result<Error, soroban_sdk::InvokeError>> {
+    env.try_invoke_contract::<(), Error>(
+        account,
+        &soroban_sdk::Symbol::new(env, "set_policy"),
+        (policy.clone(),).into_val(env),
+    )
+}
+
+fn policy_with(
+    env: &Env,
+    keys: &[SigningKey],
+    weight_threshold: u32,
+    minimum_signers: u32,
+    role_requirements: Vec<RoleRequirement>,
+    allow_single_point_of_failure: bool,
+) -> SignerPolicy {
+    let mut signers = Vec::new(env);
+    for key in keys {
+        signers.push_back(SignerKey::Ed25519(BytesN::from_array(
+            env,
+            &key.verifying_key().to_bytes(),
+        )));
+    }
+    SignerPolicy {
+        signers,
+        weight_threshold,
+        minimum_signers,
+        role_requirements,
+        allow_single_point_of_failure,
+    }
+}
+
+#[test]
+fn set_policy_accepts_satisfiable_policy() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 1);
+    let policy = policy_with(&env, &keys, 2, 2, Vec::new(&env), false);
+
+    assert_eq!(set_policy(&env, &account, &policy), Ok(()));
+}
+
+#[test]
+fn set_policy_rejects_weight_threshold_above_total_weight() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 1);
+    // Three signers, each weight 1, so a threshold of 4 is unsatisfiable.
+    let policy = policy_with(&env, &keys, 4, 1, Vec::new(&env), true);
+
+    assert_eq!(
+        set_policy(&env, &account, &policy),
+        Err(Ok(Error::UnsatisfiablePolicy))
+    );
+}
+
+#[test]
+fn set_policy_rejects_role_requirement_exceeding_role_size() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 1);
+    let mut role_requirements = Vec::new(&env);
+    role_requirements.push_back(RoleRequirement {
+        role: Role::Admin,
+        minimum: 5,
+    });
+    let policy = policy_with(&env, &keys, 1, 1, role_requirements, true);
+
+    assert_eq!(
+        set_policy(&env, &account, &policy),
+        Err(Ok(Error::UnsatisfiablePolicy))
+    );
+}
+
+#[test]
+fn set_policy_rejects_minimum_signers_above_signer_count() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 1);
+    let policy = policy_with(&env, &keys, 1, 4, Vec::new(&env), true);
+
+    assert_eq!(
+        set_policy(&env, &account, &policy),
+        Err(Ok(Error::UnsatisfiablePolicy))
+    );
+}
+
+#[test]
+fn set_policy_rejects_single_point_of_failure_without_override() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 1);
+    // A 2-of-2 policy: either signer alone is required, so each is a single
+    // point of failure.
+    let policy = policy_with(&env, &keys[..2], 2, 2, Vec::new(&env), false);
+
+    assert_eq!(
+        set_policy(&env, &account, &policy),
+        Err(Ok(Error::SinglePointOfFailure))
+    );
+}
+
+#[test]
+fn set_policy_accepts_single_point_of_failure_with_override() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 1);
+    let policy = policy_with(&env, &keys[..2], 2, 2, Vec::new(&env), true);
+
+    assert_eq!(set_policy(&env, &account, &policy), Ok(()));
+}
+
+#[test]
+fn set_policy_accepts_policy_without_single_point_of_failure() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 1);
+    // 2-of-3: no single signer is indispensable.
+    let policy = policy_with(&env, &keys, 2, 2, Vec::new(&env), false);
+
+    assert_eq!(set_policy(&env, &account, &policy), Ok(()));
+}
+
+#[test]
+fn oversized_signer_set_is_rejected() {
+    // The signer set is a bounded `Vec<BytesN<32>>` input; exceeding the
+    // maximum signer count must fail with a typed error rather than being
+    // accepted and inflating the stored entry.
+    let env = Env::default();
+    let mut signers = Vec::new(&env);
+    for seed in 0u8..=MAX_SIGNERS {
+        signers.push_back(BytesN::from_array(&env, &[seed; 32]));
+    }
+    let result = env.try_invoke_contract::<(), Error>(
+        &env.register(MultisigAccount, (signers, 1u32)),
+        &soroban_sdk::Symbol::new(&env, "__constructor"),
+        (Vec::<BytesN<32>>::new(&env), 1u32).into_val(&env),
+    );
+    assert!(result.is_err());
+}
+
 #[test]
 fn get_interface_reports_kind_versions_and_features() {
     let env = budgeted_env();

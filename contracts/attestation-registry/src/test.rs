@@ -1793,245 +1793,244 @@ fn status_list_segment_and_root_accessors() {
     assert!(segment.is_some());
 }
 
-// ───────────────────────── TLA+ trace emission ─────────────────────────
+// ───────────────────────── Probation counters ─────────────────────────
 
-/// Emits a JSON trace of the consent → attest → co-attest → dispute → clear →
-/// revoke → withdraw → versioning lifecycle for TLC trace validation.
-///
-/// The trace is only written when `LAFIYA_EMIT_TRACES` is set (to any value
-/// other than `0`), so the default test run is unaffected. Output goes to
-/// `verification/tla/traces/` relative to the workspace root.
 #[test]
-fn emit_lifecycle_trace_for_tla_validation() {
-    use std::format;
-    use std::string::String;
-    use std::vec::Vec as StdVec;
-
-    let emit = match std::env::var("LAFIYA_EMIT_TRACES") {
-        Ok(value) => value != "0",
-        Err(_) => false,
-    };
-    if !emit {
-        return;
-    }
-
-    // Each trace step is `{"action": "...", "state": {...}}`; the state is a
-    // flat map of the abstract variables used by `AttestationLifecycle.tla`.
-    let mut steps: StdVec<String> = std::vec::Vec::new();
-    let mut push = |action: &str, state: String| {
-        steps.push(format!("{{\"action\": \"{action}\", \"state\": {state}}}"));
-    };
-
+fn attest_increments_attester_probation_counters() {
     let (env, client, attester_registry, admin) = setup();
-    let attester_a = enroll(&env, &attester_registry, &admin);
-    let attester_b = enroll(&env, &attester_registry, &admin);
+    let attester = enroll(&env, &attester_registry, &admin);
+
+    assert_eq!(
+        attester_registry.get_probation_counters(&attester),
+        attester_registry::ProbationCounters {
+            attestations: 0,
+            disputes_upheld: 0,
+            revocations: 0,
+        }
+    );
+
+    attest_with_consent(&env, &client, &attester, &hash(&env, 120));
+    attest_with_consent(&env, &client, &attester, &hash(&env, 121));
+
+    let counters = attester_registry.get_probation_counters(&attester);
+    assert_eq!(counters.attestations, 2);
+    assert_eq!(counters.disputes_upheld, 0);
+    assert_eq!(counters.revocations, 0);
+}
+
+#[test]
+fn batch_attest_increments_attester_probation_counters_per_request() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+
+    let mut requests = Vec::new(&env);
+    for i in 0..3u8 {
+        let patient = Address::generate(&env);
+        let record_hash = hash(&env, 130 + i);
+        let expires_at = env.ledger().timestamp() + 10_000;
+        client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+        requests.push_back(AttestationRequest {
+            attester: attester.clone(),
+            patient,
+            record_hash,
+            previous_record_hash: None,
+        });
+    }
+    client.batch_attest(&requests);
+
+    assert_eq!(
+        attester_registry
+            .get_probation_counters(&attester)
+            .attestations,
+        3
+    );
+}
+
+#[test]
+fn revoke_attestation_increments_attester_revocation_counter() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let record_hash = hash(&env, 140);
+    attest_with_consent(&env, &client, &attester, &record_hash);
+
+    client.revoke_attestation(&admin, &record_hash, &Symbol::new(&env, "audit"));
+
+    let counters = attester_registry.get_probation_counters(&attester);
+    assert_eq!(counters.attestations, 1);
+    assert_eq!(counters.revocations, 1);
+}
+
+#[test]
+fn upheld_dispute_increments_attester_dispute_counter() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
     let patient = Address::generate(&env);
-    let record_hash = hash(&env, 200);
+    let record_hash = hash(&env, 150);
     let expires_at = env.ledger().timestamp() + 10_000;
+    client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+    client.attest(&attester, &patient, &record_hash);
 
-    // Abstract state mirrored from the contract after each action.
-    let mut consent_granted = false;
-    let mut consent_consumed = false;
-    let mut attested: StdVec<Address> = std::vec::Vec::new();
-    let mut disputed = false;
-    let mut revoked = false;
-    let mut withdrawn: StdVec<Address> = std::vec::Vec::new();
-    let mut version: u32 = 0;
-
-    let render = |consent_granted: bool,
-                  consent_consumed: bool,
-                  attested: &StdVec<Address>,
-                  disputed: bool,
-                  revoked: bool,
-                  withdrawn: &StdVec<Address>,
-                  version: u32| {
-        let attesters: StdVec<String> = attested
-            .iter()
-            .map(|a| format!("\"{}\"", a.to_string()))
-            .collect();
-        let withdrawn_list: StdVec<String> = withdrawn
-            .iter()
-            .map(|a| format!("\"{}\"", a.to_string()))
-            .collect();
-        format!(
-            "{{\"consentGranted\": {}, \"consentConsumed\": {}, \"attested\": [{}], \
-             \"disputed\": {}, \"revoked\": {}, \"withdrawn\": [{}], \"version\": {}}}",
-            consent_granted,
-            consent_consumed,
-            attesters.join(", "),
-            disputed,
-            revoked,
-            withdrawn_list.join(", "),
-            version,
-        )
-    };
-
-    push(
-        "Init",
-        render(
-            consent_granted,
-            consent_consumed,
-            &attested,
-            disputed,
-            revoked,
-            &withdrawn,
-            version,
-        ),
-    );
-
-    // Consent.
-    client.consent_attestation(&patient, &attester_a, &record_hash, &expires_at);
-    consent_granted = true;
-    push(
-        "Consent",
-        render(
-            consent_granted,
-            consent_consumed,
-            &attested,
-            disputed,
-            revoked,
-            &withdrawn,
-            version,
-        ),
-    );
-
-    // Attest (consumes consent).
-    client.attest(&attester_a, &patient, &record_hash);
-    consent_consumed = true;
-    attested.push(attester_a.clone());
-    push(
-        "Attest",
-        render(
-            consent_granted,
-            consent_consumed,
-            &attested,
-            disputed,
-            revoked,
-            &withdrawn,
-            version,
-        ),
-    );
-
-    // Co-attest by a second attester.
-    client.consent_attestation(&patient, &attester_b, &record_hash, &expires_at);
-    client.attest(&attester_b, &patient, &record_hash);
-    attested.push(attester_b.clone());
-    push(
-        "CoAttest",
-        render(
-            consent_granted,
-            consent_consumed,
-            &attested,
-            disputed,
-            revoked,
-            &withdrawn,
-            version,
-        ),
-    );
-
-    // Dispute.
     let signature = BytesN::from_array(&env, &[5u8; 64]);
     client.dispute_attestation(&patient, &record_hash, &signature);
-    disputed = true;
-    push(
-        "Dispute",
-        render(
-            consent_granted,
-            consent_consumed,
-            &attested,
-            disputed,
-            revoked,
-            &withdrawn,
-            version,
-        ),
-    );
+    client.resolve_dispute(&admin, &record_hash, &true);
 
-    // Clear dispute.
-    client.clear_dispute(&attester_a, &record_hash);
-    disputed = false;
-    push(
-        "ClearDispute",
-        render(
-            consent_granted,
-            consent_consumed,
-            &attested,
-            disputed,
-            revoked,
-            &withdrawn,
-            version,
-        ),
-    );
+    let counters = attester_registry.get_probation_counters(&attester);
+    assert_eq!(counters.disputes_upheld, 1);
+}
 
-    // Withdraw one attester's attestation.
-    client.withdraw_attestation(&attester_b, &record_hash);
-    withdrawn.push(attester_b.clone());
-    push(
-        "Withdraw",
-        render(
-            consent_granted,
-            consent_consumed,
-            &attested,
-            disputed,
-            revoked,
-            &withdrawn,
-            version,
-        ),
-    );
+#[test]
+fn rejected_dispute_does_not_increment_attester_dispute_counter() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 151);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+    client.attest(&attester, &patient, &record_hash);
 
-    // Revoke the record.
-    client.revoke_attestation(&admin, &record_hash, &Symbol::new(&env, "trace"));
-    revoked = true;
-    attested.clear();
-    push(
-        "Revoke",
-        render(
-            consent_granted,
-            consent_consumed,
-            &attested,
-            disputed,
-            revoked,
-            &withdrawn,
-            version,
-        ),
-    );
+    let signature = BytesN::from_array(&env, &[6u8; 64]);
+    client.dispute_attestation(&patient, &record_hash, &signature);
+    client.resolve_dispute(&admin, &record_hash, &false);
 
-    // Versioned re-attestation after revocation.
-    let v2 = hash(&env, 201);
-    client.consent_attestation(&patient, &attester_a, &v2, &expires_at);
-    client.attest_version(&attester_a, &patient, &v2, &record_hash);
-    version = 1;
-    revoked = false;
-    attested.push(attester_a.clone());
-    push(
-        "Version",
-        render(
-            consent_granted,
-            consent_consumed,
-            &attested,
-            disputed,
-            revoked,
-            &withdrawn,
-            version,
-        ),
+    assert_eq!(
+        attester_registry
+            .get_probation_counters(&attester)
+            .disputes_upheld,
+        0
     );
+}
 
-    // Write the trace next to the TLA+ spec.
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let workspace_root = std::path::Path::new(&manifest_dir)
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let traces_dir = workspace_root
-        .join("verification")
-        .join("tla")
-        .join("traces");
-    std::fs::create_dir_all(&traces_dir).expect("failed to create traces directory");
-    let trace_path = traces_dir.join("attestation_lifecycle.ndjson");
-    let mut contents = String::new();
-    for step in &steps {
-        contents.push_str(step);
-        contents.push('\n');
-    }
-    std::fs::write(&trace_path, contents).expect("failed to write trace file");
+#[test]
+fn probation_counters_are_isolated_per_attester() {
+    let (env, client, attester_registry, admin) = setup();
+    let a = enroll(&env, &attester_registry, &admin);
+    let b = enroll(&env, &attester_registry, &admin);
+
+    attest_with_consent(&env, &client, &a, &hash(&env, 160));
+    attest_with_consent(&env, &client, &b, &hash(&env, 161));
+    attest_with_consent(&env, &client, &b, &hash(&env, 162));
+
+    assert_eq!(
+        attester_registry
+            .get_probation_counters(&a)
+            .attestations,
+        1
+    );
+    assert_eq!(
+        attester_registry
+            .get_probation_counters(&b)
+            .attestations,
+        2
+    );
+}
+
+// ───────────────────────── Bounded input validation ─────────────────────────
+
+#[test]
+fn consent_rejects_oversized_region_code() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 170);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    // Longer than the documented region-code bound.
+    let region = String::from_str(&env, "AAAAAAAAAAAAAAAAAAAA");
+
+    assert_eq!(
+        client.try_consent_attestation_with_region(
+            &patient,
+            &attester,
+            &record_hash,
+            &expires_at,
+            &region,
+        ),
+        Err(Ok(Error::InputTooLong))
+    );
+    assert_eq!(client.get_attestation(&record_hash), None);
+}
+
+#[test]
+fn consent_rejects_invalid_charset_region_code() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 171);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    let region = String::from_str(&env, "ab-cd");
+
+    assert_eq!(
+        client.try_consent_attestation_with_region(
+            &patient,
+            &attester,
+            &record_hash,
+            &expires_at,
+            &region,
+        ),
+        Err(Ok(Error::InvalidInputCharset))
+    );
+}
+
+#[test]
+fn revoke_rejects_oversized_reason() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let record_hash = hash(&env, 172);
+    attest_with_consent(&env, &client, &attester, &record_hash);
+    let reason = String::from_str(&env, &"x".repeat(MAX_REASON_LEN + 1));
+
+    assert_eq!(
+        client.try_revoke_attestation_with_reason(&admin, &record_hash, &reason),
+        Err(Ok(Error::InputTooLong))
+    );
+    assert!(client.get_attestation(&record_hash).is_some());
+}
+
+#[test]
+fn revoke_rejects_invalid_charset_reason() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let record_hash = hash(&env, 173);
+    attest_with_consent(&env, &client, &attester, &record_hash);
+    let reason = String::from_str(&env, "bad\u{0007}reason");
+
+    assert_eq!(
+        client.try_revoke_attestation_with_reason(&admin, &record_hash, &reason),
+        Err(Ok(Error::InvalidInputCharset))
+    );
+}
+
+#[test]
+fn dispute_rejects_oversized_signature_bytes() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 174);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+    client.attest(&attester, &patient, &record_hash);
+    let signature = Bytes::from_slice(&env, &[1u8; 65]);
+
+    assert_eq!(
+        client.try_dispute_attestation_bytes(&patient, &record_hash, &signature),
+        Err(Ok(Error::InputTooLong))
+    );
+}
+
+#[test]
+fn bounded_inputs_at_the_limit_are_accepted() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 175);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    let region = String::from_str(&env, &"A".repeat(MAX_REGION_LEN));
+
+    client.consent_attestation_with_region(
+        &patient,
+        &attester,
+        &record_hash,
+        &expires_at,
+        &region,
+    );
+    assert!(client.get_attestation(&record_hash).is_some());
 }
