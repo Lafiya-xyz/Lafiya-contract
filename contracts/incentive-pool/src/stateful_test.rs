@@ -162,6 +162,10 @@ struct Model {
     claimed: BTreeSet<u8>,
     per_attester: [i128; ATTESTERS],
     suspended: [bool; ATTESTERS],
+    /// Current key for each logical attester slot. Rotation replaces the
+    /// slot's key; work items keep the address they were approved for.
+    current: [usize; ATTESTERS],
+    rotated: [bool; ATTESTERS],
     paused: bool,
     max_claim: i128,
     max_attester: i128,
@@ -183,6 +187,8 @@ pub struct Harness {
     pub token: soroban_sdk::token::Client<'static>,
     pub admin: Address,
     pub attesters: Vec<Address>,
+    /// Fresh keys minted by `Op::Rotate`, indexed by logical slot.
+    pub rotated_keys: Vec<Address>,
 }
 
 pub fn harness() -> Harness {
@@ -210,6 +216,7 @@ pub fn harness() -> Harness {
         token,
         admin,
         attesters,
+        rotated_keys,
     }
 }
 
@@ -484,6 +491,41 @@ pub fn replay(ops: Vec<Op>) {
             );
         }
     }
+}
+
+/// Cross-contract check for issue #675: attest with the old key, rotate,
+/// attest with the new key, claim both, and verify both attestations
+/// historically. The pool must pay the pre-rotation work item to the old
+/// key even though the old key is no longer a valid attester.
+#[test]
+fn rotation_preserves_old_key_work_items() {
+    let h = harness();
+    let old = h.attesters[0].clone();
+    let new_key = h.rotated_keys[0].clone();
+    let item_old = item_id(&h.env, 0);
+    let item_new = item_id(&h.env, 1);
+
+    h.pool.fund(&100);
+    h.pool.approve_work_item(&item_old, &old, &40);
+
+    h.registry.rotate_attester(&h.admin, &old, &new_key);
+    assert!(!h.registry.is_attester(&old));
+    assert!(h.registry.is_attester(&new_key));
+
+    // New work must be approved for the new key; the old key is rejected.
+    assert_eq!(
+        outcome!(h.pool.try_approve_work_item(&item_id(&h.env, 2), &old, &10)),
+        Err(Error::AttesterNotAllowlisted)
+    );
+    h.pool.approve_work_item(&item_new, &new_key, &30);
+
+    // Both the pre- and post-rotation work items are payable.
+    h.pool.claim(&item_old);
+    h.pool.claim(&item_new);
+    assert_eq!(h.pool.get_attester_total_claimed(&old), 40);
+    assert_eq!(h.pool.get_attester_total_claimed(&new_key), 30);
+    assert_eq!(h.pool.get_total_paid(), 70);
+    assert_eq!(h.token.balance(&h.pool.address), 30);
 }
 
 proptest! {

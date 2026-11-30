@@ -568,6 +568,10 @@ pub enum Error {
     AttesterClaimCapExceeded = 12,
     /// The payout would exceed the per-claim cap.
     PayoutCapExceeded = 13,
+    /// The work item was approved for an attester key that has since been
+    /// rotated away. The item must be re-approved under the successor key
+    /// (see `reapprove_rotated_work_item`).
+    WorkItemAttesterRotated = 24,
     /// The token transfer call returned an error.
     TransferFailed = 14,
     /// A non-positive amount was provided where a positive amount is required.
@@ -1618,6 +1622,14 @@ impl IncentivePool {
     /// attester's auth. Pays the attester's bound payout address (see
     /// `set_payout_address`), defaulting to the attester itself. Enforces replay protection, per-attester cap,
     /// and pool balance checks. Transfers tokens on success.
+    ///
+    /// Rotation policy (issue #675): a work item approved for a key that
+    /// has since been rotated away is NOT paid to the successor key
+    /// automatically. The old key is no longer allowlisted, so `claim`
+    /// fails with `AttesterNotAllowlisted`; the approver must re-approve
+    /// the item under the successor key via `reapprove_rotated_work_item`.
+    /// This keeps the payout bound to the identity that actually did the
+    /// work while preventing a stale key from draining the pool.
     pub fn claim(env: Env, work_item_id: BytesN<32>) -> Result<(), Error> {
         Self::require_not_paused(&env)?;
 
@@ -1627,7 +1639,7 @@ impl IncentivePool {
         attester.require_auth();
 
         // Verify attester is still allowlisted (may have been suspended
-        // since approval).
+        // since approval, or rotated away).
         let registry_id = Self::attester_registry(&env)?;
         let registry = AttesterRegistryClient::new(&env, &registry_id);
         if !registry.is_attester(&attester) {

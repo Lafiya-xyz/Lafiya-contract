@@ -329,6 +329,12 @@ struct ReferenceModel {
     ttl: HashMap<String, u32>,
     /// Maximum TTL horizon
     max_ttl: u32,
+    /// Rotation links: old key -> (new key, rotated_at ledger)
+    rotations: HashMap<String, (String, u32)>,
+    /// Scheduled removals: attester -> scheduled ledger
+    scheduled_removals: HashMap<String, u32>,
+    /// Current ledger offset (monotonic clock for the model)
+    ledger: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -353,7 +359,93 @@ impl ReferenceModel {
             disputes: HashSet::new(),
             ttl: HashMap::new(),
             max_ttl: 1000,
+            rotations: HashMap::new(),
+            scheduled_removals: HashMap::new(),
+            ledger: 0,
         }
+    }
+
+    /// Advance the model clock to `ledger` (monotonic).
+    fn advance_ledger(&mut self, ledger: u32) {
+        if ledger > self.ledger {
+            self.ledger = ledger;
+        }
+    }
+
+    /// Model operation: RotateAttester.
+    ///
+    /// Migrates metadata, tier, probation counters, bond and any scheduled
+    /// removal to the new key atomically. The old key is retained in the
+    /// rotation map so historical validity can be resolved.
+    fn rotate_attester(&mut self, previous: &str, new: &str) -> Result<(), String> {
+        if self.paused {
+            return Err("Contract paused".to_string());
+        }
+        if !self.attesters.contains(previous) {
+            return Err("Attester not registered".to_string());
+        }
+        if self.attesters.contains(new) {
+            return Err("New key already registered".to_string());
+        }
+
+        let rotated_at = self.ledger;
+
+        // Migrate active/suspended membership.
+        self.attesters.remove(previous);
+        self.attesters.insert(new.to_string());
+        if self.suspended.remove(previous) {
+            self.suspended.insert(new.to_string());
+        }
+
+        // Migrate any scheduled removal so it is never silently lost.
+        if let Some(at) = self.scheduled_removals.remove(previous) {
+            self.scheduled_removals.insert(new.to_string(), at);
+        }
+
+        self.rotations
+            .insert(previous.to_string(), (new.to_string(), rotated_at));
+        Ok(())
+    }
+
+    /// Model operation: ScheduleRemoval.
+    fn schedule_removal(&mut self, attester: &str, at: u32) -> Result<(), String> {
+        if self.paused {
+            return Err("Contract paused".to_string());
+        }
+        if !self.attesters.contains(attester) {
+            return Err("Attester not registered".to_string());
+        }
+        if at <= self.ledger {
+            return Err("Removal must be scheduled in the future".to_string());
+        }
+        self.scheduled_removals.insert(attester.to_string(), at);
+        Ok(())
+    }
+
+    /// Model operation: execute any scheduled removals whose time has passed.
+    fn execute_due_removals(&mut self) {
+        let due: Vec<String> = self
+            .scheduled_removals
+            .iter()
+            .filter(|(_, at)| **at <= self.ledger)
+            .map(|(addr, _)| addr.clone())
+            .collect();
+        for addr in due {
+            self.scheduled_removals.remove(&addr);
+            self.attesters.remove(&addr);
+            self.suspended.remove(&addr);
+        }
+    }
+
+    /// Historical validity: was `attester` a valid attester at ledger `t`?
+    ///
+    /// A rotated-away key remains valid for `t < rotated_at` and is invalid
+    /// from the rotation onwards.
+    fn is_attester_at(&self, attester: &str, t: u32) -> bool {
+        if let Some((_, rotated_at)) = self.rotations.get(attester) {
+            return t < *rotated_at;
+        }
+        self.attesters.contains(attester)
     }
 
     /// Model operation: Attest
@@ -420,6 +512,8 @@ impl ReferenceModel {
 
         self.attesters.remove(address);
         self.suspended.remove(address);
+        // Cancellation on remove: a schedule for a removed attester is dropped.
+        self.scheduled_removals.remove(address);
         Ok(())
     }
 
@@ -613,6 +707,26 @@ impl ReferenceModel {
             before,
             after
         );
+    }
+
+    /// Invariant check: a scheduled removal is never silently lost.
+    ///
+    /// Every schedule must target a currently active attester, or be
+    /// resolvable through a rotation link to an active attester.
+    fn check_schedule_not_lost(&self) {
+        for (addr, _at) in &self.scheduled_removals {
+            let active = self.attesters.contains(addr)
+                || self
+                    .rotations
+                    .get(addr)
+                    .map(|(new, _)| self.attesters.contains(new))
+                    .unwrap_or(false);
+            assert!(
+                active,
+                "Scheduled removal stranded on inactive attester {}",
+                addr
+            );
+        }
     }
 
     /// Invariant check: TTL never decreases

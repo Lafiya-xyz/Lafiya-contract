@@ -38,6 +38,7 @@ impl StorageKey for DataKey {
             DataKey::Attester(..)
             | DataKey::Suspended(..)
             | DataKey::AttesterRotation(..)
+            | DataKey::AttesterRotationRecord(..)
             | DataKey::AttesterStatusChange(..)
             | DataKey::AttesterStatusChangeCount(..)
             | DataKey::AttesterValidity(..)
