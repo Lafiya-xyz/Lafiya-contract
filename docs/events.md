@@ -25,7 +25,6 @@ for how these events are consumed.
 | `new_admin` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `AttestationRecorded`
 
@@ -41,7 +40,6 @@ for how these events are consumed.
 | `evicted_sequence` | `Option<u64>` | data |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `AttestationTtlExtended`
 
@@ -111,7 +109,6 @@ for how these events are consumed.
 | `reason` | `Symbol` | data |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `AttestationWithdrawn`
 
@@ -122,7 +119,6 @@ for how these events are consumed.
 |---|---|---|
 | `record_hash` | `BytesN<32>` | topic_list |
 | `attester` | `Address` | topic_list |
-| `seq` | `u64` | data |
 
 ### `AttesterRegistryRepointed`
 
@@ -135,7 +131,6 @@ for how these events are consumed.
 | `new` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `Paused`
 
@@ -147,7 +142,6 @@ for how these events are consumed.
 | `by` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `RateLimitHit`
 
@@ -158,7 +152,6 @@ for how these events are consumed.
 |---|---|---|
 | `attester` | `Address` | topic_list |
 | `retry_after_ledger` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `RateLimitSet`
 
@@ -169,7 +162,6 @@ for how these events are consumed.
 |---|---|---|
 | `max_per_window` | `u32` | data |
 | `window_ledgers` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `Unpaused`
 
@@ -181,7 +173,27 @@ for how these events are consumed.
 | `by` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
+
+### Event ordering
+
+Events no longer carry a contract-global `seq` field. The previous design
+incremented a single `DataKey::EventSeq` entry in instance storage on every
+emission, which serialized all attestations under parallel execution and
+rewrote the whole instance entry (admin, roles, rate-limit config) per event.
+
+Ordering is now derived from the ledger itself. Consumers sort by:
+
+1. `ledger` — the ledger sequence in which the event was emitted,
+2. `tx_index` — the transaction's index within that ledger,
+3. `event_index` — the event's index within that transaction.
+
+All three are supplied by RPC (`getEvents` returns `ledger`, `txHash` and the
+event's position); no on-chain counter is read or written. `packages/events`
+gap detection compares the observed `(ledger, tx_index, event_index)` tuples
+against the contiguous stream instead of looking for missing `seq` values.
+Records that need a per-record ordering hint (for example to detect an
+eviction) still carry `sequence` / `evicted_sequence`, which are per-record
+and therefore not a shared write.
 
 ## `incentive-pool`
 
@@ -255,7 +267,6 @@ where `attester.to_xdr()` is the `ScVal::Address` XDR. Test vectors (attester
 | `new_admin` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `AttesterAdded`
 
@@ -267,7 +278,6 @@ where `attester.to_xdr()` is the `ScVal::Address` XDR. Test vectors (attester
 | `attester` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `AttesterInfoUpdated`
 
@@ -279,7 +289,6 @@ where `attester.to_xdr()` is the `ScVal::Address` XDR. Test vectors (attester
 | `attester` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `AttesterReinstated`
 
@@ -291,7 +300,6 @@ where `attester.to_xdr()` is the `ScVal::Address` XDR. Test vectors (attester
 | `attester` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `AttesterRemoved`
 
@@ -303,7 +311,6 @@ where `attester.to_xdr()` is the `ScVal::Address` XDR. Test vectors (attester
 | `attester` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `AttesterRevoked`
 
@@ -313,7 +320,6 @@ where `attester.to_xdr()` is the `ScVal::Address` XDR. Test vectors (attester
 | Field | Type | Location |
 |---|---|---|
 | `attester` | `Address` | topic_list |
-| `seq` | `u64` | data |
 
 ### `AttesterRotated`
 
@@ -399,7 +405,6 @@ where `attester.to_xdr()` is the `ScVal::Address` XDR. Test vectors (attester
 | `attester` | `Address` | topic_list |
 | `reason` | `Symbol` | data |
 | `since` | `u64` | data |
-| `seq` | `u64` | data |
 
 ### `ProbationCompleted`
 
@@ -483,7 +488,6 @@ incentive pool) and `swept_by` the authority that performed the sweep.
 | `admin` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `Paused`
 
@@ -495,7 +499,6 @@ incentive pool) and `swept_by` the authority that performed the sweep.
 | `by` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `Unpaused`
 
@@ -507,7 +510,6 @@ incentive pool) and `swept_by` the authority that performed the sweep.
 | `by` | `Address` | topic_list |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
-| `seq` | `u64` | data |
 
 ### `Upgraded`
 
@@ -522,6 +524,32 @@ incentive pool) and `swept_by` the authority that performed the sweep.
 
 ## `status-list`
 
+### `SegmentPublished`
+
+- **Prefix topics:** `segment_published`
+- **Data format:** `map`
+
+| Field | Type | Location |
+|---|---|---|
+| `epoch` | `u64` | topic_list |
+| `segment_index` | `u32` | topic_list |
+| `segment_hash` | `BytesN<32>` | data |
+| `contract_kind` | `Symbol` | data |
+| `schema_version` | `u32` | data |
+
+### `StatusListRootSet`
+
+- **Prefix topics:** `status_list_root_set`
+- **Data format:** `map`
+
+| Field | Type | Location |
+|---|---|---|
+| `epoch` | `u64` | topic_list |
+| `root` | `BytesN<32>` | data |
+| `segment_count` | `u32` | data |
+| `contract_kind` | `Symbol` | data |
+| `schema_version` | `u32` | data |
+
 ### `SegmentUpdated`
 
 - **Prefix topics:** `segment_updated`
@@ -529,6 +557,7 @@ incentive pool) and `swept_by` the authority that performed the sweep.
 
 | Field | Type | Location |
 |---|---|---|
+| `epoch` | `u64` | topic_list |
 | `segment_index` | `u32` | topic_list |
 | `version` | `u64` | data |
 | `root` | `BytesN<32>` | data |

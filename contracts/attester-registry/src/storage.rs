@@ -150,4 +150,26 @@ mod tests {
             "lib.rs must use the typed accessors in storage.rs"
         );
     }
+
+    /// Hot-path entry points must not write shared instance keys (#671).
+    /// Session issuance and generation bumps are per-attester, so they only
+    /// touch persistent entries keyed by the attester address.
+    #[test]
+    fn session_keys_are_not_instance_durable() {
+        let env = lafiya_test_utils::new_env();
+        let attester = Address::generate(&env);
+        let keys = std::vec![
+            DataKey::SessionGeneration(attester.clone()),
+            DataKey::Session(attester.clone(), 1),
+            DataKey::SessionIndex(attester.clone(), 0),
+            DataKey::SessionCount(attester.clone()),
+        ];
+        for key in keys.iter() {
+            assert_eq!(
+                key.durability(),
+                Durability::Persistent,
+                "session keys must not share the instance entry"
+            );
+        }
+    }
 }

@@ -64,6 +64,62 @@ pub fn extend_instance_ttl(env: &Env) {
         .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 }
 
+/// Extend the TTL of a config entry that was moved out of the hot instance
+/// entry. Uses the long [`CONFIG_LIFETIME_THRESHOLD`] / [`CONFIG_BUMP_AMOUNT`]
+/// policy so rarely changing config is not rewritten on hot paths.
+pub fn extend_config_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(CONFIG_LIFETIME_THRESHOLD, CONFIG_BUMP_AMOUNT);
+}
+
+/// Extend a persistent config entry's TTL to the config horizon.
+///
+/// Returns the horizon applied. The entry is never shortened and never exceeds
+/// `MAX_TTL_HORIZON`.
+pub fn extend_persistent_config_ttl<K>(env: &Env, key: &K) -> u32
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    extend_persistent_ttl(env, key, CONFIG_BUMP_AMOUNT)
+}
+
+/// Clamp a requested retention horizon for a superseded status-list epoch.
+///
+/// Returns `None` when the request is below
+/// [`MIN_STATUS_LIST_EPOCH_RETENTION`] (callers should reject such requests so
+/// old epochs cannot be dropped before in-flight verifications finish),
+/// otherwise returns the requested horizon capped at `MAX_TTL_HORIZON`.
+pub fn clamp_epoch_retention(retain_for: u32) -> Option<u32> {
+    if retain_for < MIN_STATUS_LIST_EPOCH_RETENTION {
+        return None;
+    }
+    Some(if retain_for > MAX_TTL_HORIZON {
+        MAX_TTL_HORIZON
+    } else {
+        retain_for
+    })
+}
+
+/// Extend the TTL of a status-list entry (segment or root) for a given epoch.
+///
+/// `is_current` selects the policy: the current epoch uses the standard
+/// persistent policy, while superseded epochs are retained for
+/// [`STATUS_LIST_EPOCH_RETENTION`] so in-flight verifications that already read
+/// `root(epoch)` can still fetch the matching segments. Returns the horizon
+/// applied.
+pub fn extend_status_list_epoch_ttl<K>(env: &Env, key: &K, is_current: bool) -> u32
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    let requested = if is_current {
+        INSTANCE_BUMP_AMOUNT
+    } else {
+        STATUS_LIST_EPOCH_RETENTION
+    };
+    extend_persistent_ttl(env, key, requested)
+}
+
 /// Clamp a requested extension horizon into the allowed `[MIN_TTL_HORIZON,
 /// MAX_TTL_HORIZON]` range.
 ///
