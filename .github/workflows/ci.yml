@@ -32,7 +32,7 @@ jobs:
       unknown: ${{ steps.resolve.outputs.unknown }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           # `predicate-quantifier: every` makes the `unknown` filter match only
