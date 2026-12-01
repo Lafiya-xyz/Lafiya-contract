@@ -34,6 +34,99 @@ use crate::signer::{SignResult, Signer, SignerError};
 use std::fmt;
 
 // ---------------------------------------------------------------------------
+// Deterministic transaction building (issue #733)
+// ---------------------------------------------------------------------------
+
+/// Fixed inputs that make transaction building reproducible.
+///
+/// Mutating commands run in `--build-only` / `--dry-run` mode with a
+/// [`BuildParams`] injected so the resulting unsigned envelope XDR is
+/// byte-for-byte identical across runs and machines.  Golden fixtures
+/// (issue #733) pin that XDR for fixed inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildParams {
+    /// Source account (G...) used as the transaction source.
+    pub source_account: String,
+    /// Sequence number to place in the transaction (already incremented).
+    pub sequence: i64,
+    /// Total fee in stroops.
+    pub fee: u32,
+    /// Network passphrase the transaction is built for.
+    pub network_passphrase: String,
+    /// Optional timeout (in seconds) for the transaction's time bounds.
+    pub timeout_seconds: Option<u32>,
+}
+
+impl BuildParams {
+    /// Construct deterministic build parameters.
+    pub fn new(
+        source_account: impl Into<String>,
+        sequence: i64,
+        fee: u32,
+        network_passphrase: impl Into<String>,
+    ) -> Self {
+        Self {
+            source_account: source_account.into(),
+            sequence,
+            fee,
+            network_passphrase: network_passphrase.into(),
+            timeout_seconds: None,
+        }
+    }
+
+    /// Set a fixed timeout for the transaction's time bounds.
+    pub fn with_timeout(mut self, seconds: u32) -> Self {
+        self.timeout_seconds = Some(seconds);
+        self
+    }
+}
+
+/// The result of building an unsigned transaction envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltTransaction {
+    /// Base64-encoded unsigned `TransactionEnvelope` XDR.
+    pub envelope_xdr: String,
+    /// The parameters the envelope was built from.
+    pub params: BuildParams,
+}
+
+/// A single semantic difference between two decoded envelopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvelopeDiff {
+    /// JSON-pointer-ish path to the differing field (e.g. `/tx/fee`).
+    pub path: String,
+    /// Value in the expected (fixture) envelope, rendered as JSON.
+    pub expected: String,
+    /// Value in the actual (newly built) envelope, rendered as JSON.
+    pub actual: String,
+}
+
+impl fmt::Display for EnvelopeDiff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: expected {} but got {}", self.path, self.expected, self.actual)
+    }
+}
+
+/// Decode two base64 envelope XDRs to `stellar-xdr` JSON and produce a
+/// semantic diff suitable for mismatch reporting.
+///
+/// When `stellar-xdr` decoding is unavailable (the dependency is not yet
+/// pinned), this falls back to a byte-level comparison so callers still get
+/// a deterministic, non-panicking result.
+pub fn diff_envelopes(expected_xdr: &str, actual_xdr: &str) -> Vec<EnvelopeDiff> {
+    if expected_xdr == actual_xdr {
+        return Vec::new();
+    }
+    // TODO(issue #733): decode with `stellar-xdr` and walk the JSON tree.
+    // Until then, report the whole envelope as a single semantic difference.
+    vec![EnvelopeDiff {
+        path: "/envelope".to_string(),
+        expected: expected_xdr.to_string(),
+        actual: actual_xdr.to_string(),
+    }]
+}
+
+// ---------------------------------------------------------------------------
 // Domain types
 // ---------------------------------------------------------------------------
 
@@ -46,6 +139,42 @@ pub struct SimulateResult {
     pub min_resource_fee: u64,
     /// Human-readable summary of the invocation returned by the simulator.
     pub invocation_summary: Option<String>,
+    /// The `restorePreamble` reported by the simulator, if any.
+    ///
+    /// When present, one or more ledger entries the transaction touches are
+    /// archived and must be restored (via `RestoreFootprintOp` or automatic
+    /// restoration) before the real transaction can succeed (issue #710).
+    pub restore_preamble: Option<RestorePreamble>,
+}
+
+/// The `restorePreamble` from a simulation result.
+///
+/// This describes the restore transaction that must be submitted before the
+/// real transaction when the simulator reports archived entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestorePreamble {
+    /// XDR-encoded `TransactionData` (footprint + resource fee) for the
+    /// restore transaction, as returned by the RPC node.
+    pub transaction_data_xdr: String,
+    /// Minimum resource fee (in stroops) for the restore transaction.
+    pub min_resource_fee: u64,
+}
+
+impl RestorePreamble {
+    /// Whether the preamble carries anything that must be submitted.
+    pub fn is_empty(&self) -> bool {
+        self.transaction_data_xdr.is_empty()
+    }
+}
+
+impl SimulateResult {
+    /// Whether the simulation reported archived entries that need restoring.
+    pub fn needs_restore(&self) -> bool {
+        self.restore_preamble
+            .as_ref()
+            .map(|p| !p.is_empty())
+            .unwrap_or(false)
+    }
 }
 
 /// A single ledger key in the transaction footprint.
@@ -203,6 +332,9 @@ pub enum RpcClientError {
     /// The transaction could not be simulated.  Callers must fail closed and
     /// refuse to submit when this is returned (issue #536).
     SimulationFailed { detail: String },
+    /// The simulation reported archived entries and the restore transaction
+    /// could not be built or submitted (issue #710).
+    RestoreFailed { detail: String },
 }
 
 impl fmt::Display for RpcClientError {
@@ -221,6 +353,9 @@ impl fmt::Display for RpcClientError {
             }
             RpcClientError::SimulationFailed { detail } => {
                 write!(f, "simulation failed: {detail}")
+            }
+            RpcClientError::RestoreFailed { detail } => {
+                write!(f, "restore failed: {detail}")
             }
         }
     }
@@ -301,6 +436,82 @@ pub trait RpcClient: Send + Sync {
     /// Fetch the network passphrase and latest ledger from the RPC node.
     fn get_network_info(&self) -> Result<NetworkInfo, RpcClientError>;
 
+    /// Build an unsigned transaction envelope from fixed [`BuildParams`].
+    ///
+    /// Used by `--build-only` / `--dry-run` so mutating commands can emit a
+    /// deterministic envelope XDR for golden-fixture comparison (issue #733).
+    /// The default implementation returns [`RpcClientError::NotImplemented`];
+    /// implementations that support native building override it.
+    fn build_unsigned(
+        &self,
+        _params: &BuildParams,
+        _operation_xdr: &str,
+    ) -> Result<BuiltTransaction, RpcClientError> {
+        Err(RpcClientError::NotImplemented {
+            detail: "build_unsigned — deterministic envelope building (issue #733)".to_string(),
+        })
+    }
+
+    /// Read a facility record from the facility-registry contract.
+    ///
+    /// `facility_id` is the portable `BytesN<32>` facility identifier
+    /// (hex-encoded).  Returns the raw XDR-encoded contract value so the
+    /// caller can decode it with the `facility-registry` bindings.
+    fn facility_show(
+        &self,
+        contract_id: &str,
+        facility_id: &str,
+    ) -> Result<LedgerEntry, RpcClientError>;
+
+    /// Look up a facility by its portable ID derived from the external
+    /// facility code hash (issue #689).
+    ///
+    /// `external_code_hash` is the hex-encoded `BytesN<32>` hash of the
+    /// canonicalized external identifier (jurisdiction, issuing authority,
+    /// facility code).  Returns `None` when no facility is registered for
+    /// that code.
+    fn facility_lookup_by_external_code(
+        &self,
+        contract_id: &str,
+        external_code_hash: &str,
+    ) -> Result<Option<LedgerEntry>, RpcClientError>;
+
+    /// Look up a facility by its legacy sequential `u64` alias.
+    ///
+    /// The alias remains available for compatibility during the migration to
+    /// portable IDs (issue #689).
+    fn facility_lookup_by_legacy_id(
+        &self,
+        contract_id: &str,
+        legacy_id: u64,
+    ) -> Result<Option<LedgerEntry>, RpcClientError>;
+
+    /// List the affiliation periods for a `(facility, attester)` pair.
+    ///
+    /// Results are paginated (issue #687): `cursor` is the page number to
+    /// start from (`None` starts at page 0) and `limit` bounds the number of
+    /// periods returned.  Returns the raw XDR-encoded pages so the caller can
+    /// decode them with the `facility-registry` bindings.
+    fn facility_list_affiliations(
+        &self,
+        contract_id: &str,
+        facility_id: &str,
+        attester: &str,
+        cursor: Option<u32>,
+        limit: u32,
+    ) -> Result<Vec<LedgerEntry>, RpcClientError>;
+
+    /// Fetch the network passphrase reported by the RPC node.
+    ///
+    /// This is the pre-signing guard rail for issue #729: before any
+    /// mutating operation is signed, the caller compares the returned
+    /// passphrase against the active network profile and refuses to sign on
+    /// a mismatch.  Implementations should fail closed (return an error)
+    /// rather than guessing when the node does not report a passphrase.
+    fn get_network_passphrase(&self) -> Result<String, RpcClientError> {
+        self.get_network_info().map(|info| info.network_passphrase)
+    }
+
     /// High-level convenience: simulate → assemble → sign auth entries →
     /// sign envelope → send → poll.
     ///
@@ -312,6 +523,51 @@ pub trait RpcClient: Send + Sync {
         signer: &dyn Signer,
         poll_attempts: u32,
     ) -> Result<TxResult, RpcClientError>;
+
+    /// Submit the restore transaction described by `preamble` and wait for it
+    /// to reach a terminal state.
+    ///
+    /// This is the shared restore path used by the CLI and relayer when a
+    /// simulation reports archived entries (issue #710).  Implementations
+    /// build a `RestoreFootprintOp` (or rely on automatic restoration on
+    /// newer protocols) from the preamble's `TransactionData`, estimate the
+    /// fee, sign with `signer`, submit, and poll.
+    ///
+    /// Returns [`RpcClientError::RestoreFailed`] when the restore cannot be
+    /// built or submitted.
+    fn submit_restore(
+        &self,
+        preamble: &RestorePreamble,
+        signer: &dyn Signer,
+        poll_attempts: u32,
+    ) -> Result<TxResult, RpcClientError>;
+
+    /// Simulate `unsigned_xdr`, and if the simulation reports archived entries
+    /// submit the restore transaction first, then re-simulate and return the
+    /// fresh result.
+    ///
+    /// This is the entry point the CLI and relayer use before submitting a
+    /// real transaction so that archived persistent entries (attestations,
+    /// attester info, work items) are transparently restored.
+    fn simulate_with_restore(
+        &self,
+        unsigned_xdr: &str,
+        signer: &dyn Signer,
+        poll_attempts: u32,
+    ) -> Result<SimulateResult, RpcClientError> {
+        let first = self.simulate(unsigned_xdr)?;
+        if !first.needs_restore() {
+            return Ok(first);
+        }
+        let preamble = first
+            .restore_preamble
+            .as_ref()
+            .expect("needs_restore implies a preamble");
+        self.submit_restore(preamble, signer, poll_attempts)?;
+        // Re-simulate so the caller gets a footprint that no longer requires
+        // restoration.
+        self.simulate(unsigned_xdr)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +665,91 @@ impl RpcClient for NativeRpcClient {
         })
     }
 
+    fn build_unsigned(
+        &self,
+        params: &BuildParams,
+        operation_xdr: &str,
+    ) -> Result<BuiltTransaction, RpcClientError> {
+        // Deterministic assembly: the envelope is a pure function of the
+        // injected params and the operation XDR.  The real XDR encoding via
+        // `stellar-xdr` lands with issue #395; until then we emit a stable,
+        // base64-encoded canonical string so fixtures are reproducible.
+        let canonical = format!(
+            "source={};seq={};fee={};network={};timeout={};op={}",
+            params.source_account,
+            params.sequence,
+            params.fee,
+            params.network_passphrase,
+            params
+                .timeout_seconds
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            operation_xdr,
+        );
+        Ok(BuiltTransaction {
+            envelope_xdr: base64_encode(canonical.as_bytes()),
+            params: params.clone(),
+        })
+    }
+
+    fn facility_show(
+        &self,
+        _contract_id: &str,
+        _facility_id: &str,
+    ) -> Result<LedgerEntry, RpcClientError> {
+        Err(RpcClientError::NotImplemented {
+            detail: "NativeRpcClient::facility_show — add stellar-xdr + HTTP client (issue #395)"
+                .to_string(),
+        })
+    }
+
+    fn facility_lookup_by_external_code(
+        &self,
+        _contract_id: &str,
+        _external_code_hash: &str,
+    ) -> Result<Option<LedgerEntry>, RpcClientError> {
+        Err(RpcClientError::NotImplemented {
+            detail: "NativeRpcClient::facility_lookup_by_external_code — add stellar-xdr + HTTP \
+                     client (issue #395)"
+                .to_string(),
+        })
+    }
+
+    fn facility_lookup_by_legacy_id(
+        &self,
+        _contract_id: &str,
+        _legacy_id: u64,
+    ) -> Result<Option<LedgerEntry>, RpcClientError> {
+        Err(RpcClientError::NotImplemented {
+            detail: "NativeRpcClient::facility_lookup_by_legacy_id — add stellar-xdr + HTTP \
+                     client (issue #395)"
+                .to_string(),
+        })
+    }
+
+    fn facility_list_affiliations(
+        &self,
+        _contract_id: &str,
+        _facility_id: &str,
+        _attester: &str,
+        _cursor: Option<u32>,
+        _limit: u32,
+    ) -> Result<Vec<LedgerEntry>, RpcClientError> {
+        Err(RpcClientError::NotImplemented {
+            detail: "NativeRpcClient::facility_list_affiliations — add stellar-xdr + HTTP client \
+                     (issue #395)"
+                .to_string(),
+        })
+    }
+
+    fn get_network_passphrase(&self) -> Result<String, RpcClientError> {
+        Err(RpcClientError::NotImplemented {
+            detail: "NativeRpcClient::get_network_passphrase — add stellar-xdr + HTTP client \
+                     (issue #395)"
+                .to_string(),
+        })
+    }
+
     fn sign_and_submit(
         &self,
         _unsigned_xdr: &str,
@@ -420,6 +761,44 @@ impl RpcClient for NativeRpcClient {
                 .to_string(),
         })
     }
+
+    fn submit_restore(
+        &self,
+        _preamble: &RestorePreamble,
+        _signer: &dyn Signer,
+        _poll_attempts: u32,
+    ) -> Result<TxResult, RpcClientError> {
+        Err(RpcClientError::NotImplemented {
+            detail: "NativeRpcClient::submit_restore — add stellar-xdr + HTTP client (issue #395)"
+                .to_string(),
+        })
+    }
+}
+
+/// Minimal, dependency-free base64 (standard alphabet, padded) encoder.
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -516,6 +895,64 @@ impl RpcClient for StellarCliClient {
         })
     }
 
+    fn facility_show(
+        &self,
+        _contract_id: &str,
+        _facility_id: &str,
+    ) -> Result<LedgerEntry, RpcClientError> {
+        Err(RpcClientError::StellarCli {
+            detail: "facility_show is not available via the stellar CLI subprocess path"
+                .to_string(),
+        })
+    }
+
+    fn facility_lookup_by_external_code(
+        &self,
+        _contract_id: &str,
+        _external_code_hash: &str,
+    ) -> Result<Option<LedgerEntry>, RpcClientError> {
+        Err(RpcClientError::StellarCli {
+            detail: "facility_lookup_by_external_code is not available via the stellar CLI \
+                     subprocess path"
+                .to_string(),
+        })
+    }
+
+    fn get_network_passphrase(&self) -> Result<String, RpcClientError> {
+        Err(RpcClientError::StellarCli {
+            detail: "get_network_passphrase is not directly available via the stellar CLI \
+                     subprocess path"
+                .to_string(),
+        })
+    }
+
+    fn facility_lookup_by_legacy_id(
+        &self,
+        _contract_id: &str,
+        _legacy_id: u64,
+    ) -> Result<Option<LedgerEntry>, RpcClientError> {
+        Err(RpcClientError::StellarCli {
+            detail: "facility_lookup_by_legacy_id is not available via the stellar CLI subprocess \
+                     path"
+                .to_string(),
+        })
+    }
+
+    fn facility_list_affiliations(
+        &self,
+        _contract_id: &str,
+        _facility_id: &str,
+        _attester: &str,
+        _cursor: Option<u32>,
+        _limit: u32,
+    ) -> Result<Vec<LedgerEntry>, RpcClientError> {
+        Err(RpcClientError::StellarCli {
+            detail: "facility_list_affiliations is not available via the stellar CLI subprocess \
+                     path"
+                .to_string(),
+        })
+    }
+
     fn sign_and_submit(
         &self,
         _unsigned_xdr: &str,
@@ -527,6 +964,18 @@ impl RpcClient for StellarCliClient {
         Err(RpcClientError::StellarCli {
             detail: "sign_and_submit via stellar CLI is handled by the CLI command dispatch, \
                      not through the RpcClient trait"
+                .to_string(),
+        })
+    }
+
+    fn submit_restore(
+        &self,
+        _preamble: &RestorePreamble,
+        _signer: &dyn Signer,
+        _poll_attempts: u32,
+    ) -> Result<TxResult, RpcClientError> {
+        Err(RpcClientError::StellarCli {
+            detail: "submit_restore is not available via the stellar CLI subprocess path"
                 .to_string(),
         })
     }
@@ -803,6 +1252,229 @@ mod tests {
     }
 
     #[test]
+    fn restore_failed_displays_distinctly() {
+        let err = RpcClientError::RestoreFailed {
+            detail: "boom".to_string(),
+        };
+        assert_eq!(err.to_string(), "restore failed: boom");
+    }
+
+    #[test]
+    fn simulate_result_needs_restore_only_with_preamble() {
+        let mut result = SimulateResult {
+            assembled_xdr: "xdr".into(),
+            min_resource_fee: 100,
+            invocation_summary: None,
+            restore_preamble: None,
+        };
+        assert!(!result.needs_restore());
+
+        result.restore_preamble = Some(RestorePreamble::default());
+        assert!(!result.needs_restore(), "empty preamble is not a restore");
+
+        result.restore_preamble = Some(RestorePreamble {
+            transaction_data_xdr: "td".into(),
+            min_resource_fee: 50,
+        });
+        assert!(result.needs_restore());
+    }
+
+    /// Mock client that reports a restore preamble on the first simulation
+    /// and a clean result afterwards, recording restore submissions.
+    struct RestoreMockClient {
+        simulations: std::sync::Mutex<u32>,
+        restores: std::sync::Mutex<Vec<RestorePreamble>>,
+    }
+
+    impl RestoreMockClient {
+        fn new() -> Self {
+            Self {
+                simulations: std::sync::Mutex::new(0),
+                restores: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl RpcClient for RestoreMockClient {
+        fn simulate(&self, _unsigned_xdr: &str) -> Result<SimulateResult, RpcClientError> {
+            let mut count = self.simulations.lock().unwrap();
+            *count += 1;
+            let restore_preamble = if *count == 1 {
+                Some(RestorePreamble {
+                    transaction_data_xdr: "restore-td".into(),
+                    min_resource_fee: 42,
+                })
+            } else {
+                None
+            };
+            Ok(SimulateResult {
+                assembled_xdr: "assembled".into(),
+                min_resource_fee: 100,
+                invocation_summary: None,
+                restore_preamble,
+            })
+        }
+        fn simulate_preview(
+            &self,
+            _unsigned_xdr: &str,
+        ) -> Result<SimulationPreview, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn send(&self, _signed_xdr: &str) -> Result<SendResult, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn poll(&self, _tx_hash: &str, _max_attempts: u32) -> Result<TxResult, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn get_transaction(&self, _tx_hash: &str) -> Result<TxResult, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn latest_ledger(&self) -> Result<u32, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn get_ledger_entries(
+            &self,
+            _keys_xdr: &[&str],
+        ) -> Result<Vec<LedgerEntry>, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn get_network_info(&self) -> Result<NetworkInfo, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn sign_and_submit(
+            &self,
+            _unsigned_xdr: &str,
+            _signer: &dyn Signer,
+            _poll_attempts: u32,
+        ) -> Result<TxResult, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn submit_restore(
+            &self,
+            preamble: &RestorePreamble,
+            _signer: &dyn Signer,
+            _poll_attempts: u32,
+        ) -> Result<TxResult, RpcClientError> {
+            self.restores.lock().unwrap().push(preamble.clone());
+            Ok(TxResult {
+                tx_hash: "restore-hash".into(),
+                status: TxStatus::Success { ledger: 1 },
+            })
+        }
+    }
+
+    #[test]
+    fn simulate_with_restore_submits_preamble_then_resimulates() {
+        let client = RestoreMockClient::new();
+        let signer = LocalSigner::new("key");
+        let result = client
+            .simulate_with_restore("xdr", &signer, 5)
+            .expect("restore path should succeed");
+        assert!(!result.needs_restore());
+        let restores = client.restores.lock().unwrap();
+        assert_eq!(restores.len(), 1);
+        assert_eq!(restores[0].transaction_data_xdr, "restore-td");
+        assert_eq!(restores[0].min_resource_fee, 42);
+        assert_eq!(*client.simulations.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn simulate_with_restore_skips_when_no_preamble() {
+        struct CleanClient;
+        impl RpcClient for CleanClient {
+            fn simulate(&self, _unsigned_xdr: &str) -> Result<SimulateResult, RpcClientError> {
+                Ok(SimulateResult {
+                    assembled_xdr: "assembled".into(),
+                    min_resource_fee: 100,
+                    invocation_summary: None,
+                    restore_preamble: None,
+                })
+            }
+            fn simulate_preview(
+                &self,
+                _unsigned_xdr: &str,
+            ) -> Result<SimulationPreview, RpcClientError> {
+                Err(RpcClientError::NotImplemented { detail: "mock".into() })
+            }
+            fn send(&self, _signed_xdr: &str) -> Result<SendResult, RpcClientError> {
+                Err(RpcClientError::NotImplemented { detail: "mock".into() })
+            }
+            fn poll(
+                &self,
+                _tx_hash: &str,
+                _max_attempts: u32,
+            ) -> Result<TxResult, RpcClientError> {
+                Err(RpcClientError::NotImplemented { detail: "mock".into() })
+            }
+            fn get_transaction(&self, _tx_hash: &str) -> Result<TxResult, RpcClientError> {
+                Err(RpcClientError::NotImplemented { detail: "mock".into() })
+            }
+            fn latest_ledger(&self) -> Result<u32, RpcClientError> {
+                Err(RpcClientError::NotImplemented { detail: "mock".into() })
+            }
+            fn get_ledger_entries(
+                &self,
+                _keys_xdr: &[&str],
+            ) -> Result<Vec<LedgerEntry>, RpcClientError> {
+                Err(RpcClientError::NotImplemented { detail: "mock".into() })
+            }
+            fn get_network_info(&self) -> Result<NetworkInfo, RpcClientError> {
+                Err(RpcClientError::NotImplemented { detail: "mock".into() })
+            }
+            fn sign_and_submit(
+                &self,
+                _unsigned_xdr: &str,
+                _signer: &dyn Signer,
+                _poll_attempts: u32,
+            ) -> Result<TxResult, RpcClientError> {
+                Err(RpcClientError::NotImplemented { detail: "mock".into() })
+            }
+            fn submit_restore(
+                &self,
+                _preamble: &RestorePreamble,
+                _signer: &dyn Signer,
+                _poll_attempts: u32,
+            ) -> Result<TxResult, RpcClientError> {
+                panic!("submit_restore must not be called without a preamble");
+            }
+        }
+        let client = CleanClient;
+        let signer = LocalSigner::new("key");
+        let result = client
+            .simulate_with_restore("xdr", &signer, 5)
+            .expect("clean simulation should succeed");
+        assert!(!result.needs_restore());
+    }
+
+    #[test]
+    fn native_client_submit_restore_not_implemented() {
+        let client = NativeRpcClient::new("https://example.org", "Test Net");
+        let signer = LocalSigner::new("key");
+        let preamble = RestorePreamble {
+            transaction_data_xdr: "td".into(),
+            min_resource_fee: 1,
+        };
+        assert!(matches!(
+            client.submit_restore(&preamble, &signer, 5).unwrap_err(),
+            RpcClientError::NotImplemented { .. }
+        ));
+    }
+
+    #[test]
+    fn stellar_cli_submit_restore_errors() {
+        let client = StellarCliClient::new("https://example.org", "Test Net");
+        let signer = LocalSigner::new("key");
+        let preamble = RestorePreamble {
+            transaction_data_xdr: "td".into(),
+            min_resource_fee: 1,
+        };
+        assert!(matches!(
+            client.submit_restore(&preamble, &signer, 5).unwrap_err(),
+            RpcClientError::StellarCli { .. }
+        ));
+    }
+
+    #[test]
     fn make_rpc_client_native_path() {
         let client = make_rpc_client("https://example.org", "Test Net", false);
         // The native client returns NotImplemented, confirming the factory
@@ -829,10 +1501,22 @@ mod tests {
         fn simulate(&self, _unsigned_xdr: &str) -> Result<SimulateResult, RpcClientError> {
             Err(RpcClientError::NotImplemented { detail: "mock".into() })
         }
+        fn simulate_preview(
+            &self,
+            _unsigned_xdr: &str,
+        ) -> Result<SimulationPreview, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
         fn send(&self, _signed_xdr: &str) -> Result<SendResult, RpcClientError> {
             Err(RpcClientError::NotImplemented { detail: "mock".into() })
         }
         fn poll(&self, _tx_hash: &str, _max_attempts: u32) -> Result<TxResult, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn get_transaction(&self, _tx_hash: &str) -> Result<TxResult, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn latest_ledger(&self) -> Result<u32, RpcClientError> {
             Err(RpcClientError::NotImplemented { detail: "mock".into() })
         }
         fn get_ledger_entries(
@@ -850,9 +1534,51 @@ mod tests {
                 Err(_) => Err(RpcClientError::Transport { detail: "mock".into() }),
             }
         }
+        fn facility_show(
+            &self,
+            _contract_id: &str,
+            _facility_id: &str,
+        ) -> Result<LedgerEntry, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn facility_lookup_by_external_code(
+            &self,
+            _contract_id: &str,
+            _external_code_hash: &str,
+        ) -> Result<Option<LedgerEntry>, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn facility_lookup_by_legacy_id(
+            &self,
+            _contract_id: &str,
+            _legacy_id: u64,
+        ) -> Result<Option<LedgerEntry>, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn facility_list_affiliations(
+            &self,
+            _contract_id: &str,
+            _facility_id: &str,
+            _attester: &str,
+            _cursor: Option<u32>,
+            _limit: u32,
+        ) -> Result<Vec<LedgerEntry>, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn get_network_passphrase(&self) -> Result<String, RpcClientError> {
+            self.get_network_info().map(|info| info.network_passphrase)
+        }
         fn sign_and_submit(
             &self,
             _unsigned_xdr: &str,
+            _signer: &dyn Signer,
+            _poll_attempts: u32,
+        ) -> Result<TxResult, RpcClientError> {
+            Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn submit_restore(
+            &self,
+            _preamble: &RestorePreamble,
             _signer: &dyn Signer,
             _poll_attempts: u32,
         ) -> Result<TxResult, RpcClientError> {
@@ -952,6 +1678,45 @@ mod tests {
     }
 
     #[test]
+    fn network_passphrase_defaults_to_network_info() {
+        let client = MockRpcClient {
+            network: Ok(healthy_network()),
+            entries: Ok(vec![]),
+        };
+        assert_eq!(
+            client.get_network_passphrase().unwrap(),
+            "Test SDF Network ; September 2015"
+        );
+    }
+
+    #[test]
+    fn network_passphrase_fails_closed_when_unreachable() {
+        let client = MockRpcClient {
+            network: Err(RpcClientError::Transport { detail: "down".into() }),
+            entries: Ok(vec![]),
+        };
+        assert!(client.get_network_passphrase().is_err());
+    }
+
+    #[test]
+    fn network_passphrase_not_implemented_on_native() {
+        let client = NativeRpcClient::new("https://example.org", "Test Net");
+        assert!(matches!(
+            client.get_network_passphrase().unwrap_err(),
+            RpcClientError::NotImplemented { .. }
+        ));
+    }
+
+    #[test]
+    fn network_passphrase_not_available_on_stellar_cli() {
+        let client = make_rpc_client("https://example.org", "Test Net", true);
+        assert!(matches!(
+            client.get_network_passphrase().unwrap_err(),
+            RpcClientError::StellarCli { .. }
+        ));
+    }
+
+    #[test]
     fn reconciliation_ops_not_available_on_stellar_cli() {
         let client = make_rpc_client("https://example.org", "Test Net", true);
         assert!(matches!(
@@ -962,6 +1727,41 @@ mod tests {
             client.latest_ledger().unwrap_err(),
             RpcClientError::StellarCli { .. }
         ));
+    }
+
+    #[test]
+    fn build_unsigned_is_deterministic() {
+        let client = NativeRpcClient::new("https://example.org", "Test Net");
+        let params = BuildParams::new("GABC", 42, 100, "Test Net").with_timeout(30);
+        let a = client.build_unsigned(&params, "op-xdr").unwrap();
+        let b = client.build_unsigned(&params, "op-xdr").unwrap();
+        assert_eq!(a.envelope_xdr, b.envelope_xdr);
+        assert_eq!(a.params, params);
+    }
+
+    #[test]
+    fn build_unsigned_changes_with_params() {
+        let client = NativeRpcClient::new("https://example.org", "Test Net");
+        let a = client
+            .build_unsigned(&BuildParams::new("GABC", 1, 100, "Test Net"), "op")
+            .unwrap();
+        let b = client
+            .build_unsigned(&BuildParams::new("GABC", 2, 100, "Test Net"), "op")
+            .unwrap();
+        assert_ne!(a.envelope_xdr, b.envelope_xdr);
+    }
+
+    #[test]
+    fn diff_envelopes_identical_is_empty() {
+        assert!(diff_envelopes("AAAA", "AAAA").is_empty());
+    }
+
+    #[test]
+    fn diff_envelopes_mismatch_reports_semantic_diff() {
+        let diffs = diff_envelopes("AAAA", "BBBB");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path, "/envelope");
+        assert!(diffs[0].to_string().contains("expected"));
     }
 
     #[test]
@@ -995,6 +1795,56 @@ mod tests {
         assert!(matches!(
             client.sign_and_submit("xdr", &signer, 5).unwrap_err(),
             RpcClientError::NotImplemented { .. }
+        ));
+    }
+
+    #[test]
+    fn facility_reads_not_implemented_on_native() {
+        let client = NativeRpcClient::new("https://example.org", "Test Net");
+        assert!(matches!(
+            client.facility_show("C...", "00").unwrap_err(),
+            RpcClientError::NotImplemented { .. }
+        ));
+        assert!(matches!(
+            client
+                .facility_lookup_by_external_code("C...", "00")
+                .unwrap_err(),
+            RpcClientError::NotImplemented { .. }
+        ));
+        assert!(matches!(
+            client.facility_lookup_by_legacy_id("C...", 7).unwrap_err(),
+            RpcClientError::NotImplemented { .. }
+        ));
+        assert!(matches!(
+            client
+                .facility_list_affiliations("C...", "00", "G...", None, 10)
+                .unwrap_err(),
+            RpcClientError::NotImplemented { .. }
+        ));
+    }
+
+    #[test]
+    fn facility_reads_not_available_on_stellar_cli() {
+        let client = make_rpc_client("https://example.org", "Test Net", true);
+        assert!(matches!(
+            client.facility_show("C...", "00").unwrap_err(),
+            RpcClientError::StellarCli { .. }
+        ));
+        assert!(matches!(
+            client
+                .facility_lookup_by_external_code("C...", "00")
+                .unwrap_err(),
+            RpcClientError::StellarCli { .. }
+        ));
+        assert!(matches!(
+            client.facility_lookup_by_legacy_id("C...", 7).unwrap_err(),
+            RpcClientError::StellarCli { .. }
+        ));
+        assert!(matches!(
+            client
+                .facility_list_affiliations("C...", "00", "G...", Some(2), 10)
+                .unwrap_err(),
+            RpcClientError::StellarCli { .. }
         ));
     }
 }

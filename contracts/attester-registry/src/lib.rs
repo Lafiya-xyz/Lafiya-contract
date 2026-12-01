@@ -31,6 +31,8 @@
 )]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use lafiya_contract_common::validate;
+use soroban_sdk::token;
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, BytesN, Env,
@@ -39,7 +41,15 @@ use soroban_sdk::{
 
 const SCHEMA_VERSION: u32 = 6;
 const EVENT_SCHEMA_VERSION: u32 = 2;
-const ADMIN_PROPOSAL_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+/// How long a proposed admin transfer stays open before it expires.
+const ADMIN_PROPOSAL_TTL: Seconds = Seconds::from_days(30);
+
+/// Assumed worst-case ledger close time used when converting between
+/// `Seconds` and `Ledgers`. Soroban's protocol target is 5s; we assume 2.5s
+/// (a 50% faster close) so TTLs sized from this assumption still cover the
+/// declared validity even if the network speeds up.
+const ASSUMED_CLOSE_TIME: CloseTime = CloseTime::new(2_500);
 
 /// Interface kind reported by `get_interface`, used by clients as a weak
 /// identity check when wiring contracts (not proof of authenticity).
@@ -134,16 +144,16 @@ enum DataKey {
     SessionKey(BytesN<32>),
     /// Session key pks delegated by an attester.
     AttesterSessions(Address),
-    /// Optional tier label assigned to an attester.
-    AttesterTier(Address),
-    /// Optional metadata hash assigned to an attester.
-    AttesterInfoHash(Address),
-    /// Whether an attester is currently in probation.
-    AttesterProbation(Address),
-    /// The credential issuer address recorded for an attester.
-    AttesterIssuer(Address),
-    /// A pending scheduled removal time for an attester.
-    ScheduledRemoval(Address),
+    /// Bond token contract address, if bonds are enabled.
+    BondToken,
+    /// Total currently-bonded amount held by the contract.
+    BondTotal,
+    /// Slashed amount not yet swept to its destination.
+    BondSlashedUnswept,
+    /// Active versioned probation policy.
+    ProbationPolicy,
+    /// Per-attester probation counters.
+    ProbationCounters(Address),
 }
 
 /// Operational capabilities managed by the owner.
@@ -162,8 +172,31 @@ pub struct AttesterRotated {
     pub previous_attester: Address,
     #[topic]
     pub new_attester: Address,
+    /// Ledger timestamp at which the rotation took effect. Pre-rotation
+    /// attestations by `previous_attester` remain verifiable for timestamps
+    /// strictly before this value.
+    pub rotated_at: u64,
     /// Per-contract monotonic event sequence number (gap detection).
     pub seq: u64,
+}
+
+/// Emitted when a registrar consumes enrollment quota, so the watchdog can
+/// alert as a registrar approaches its cap.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct RegistrarQuotaConsumed {
+    #[topic]
+    pub registrar: Address,
+    /// Currently active enrollments attributed to the registrar.
+    pub active_count: u32,
+    /// Cumulative enrollments attributed to the registrar.
+    pub lifetime_enrollments: u32,
+    /// Enrollments in the current rolling window.
+    pub window_enrollments: u32,
+    /// Configured concurrent quota.
+    pub quota: u32,
+    /// Whether the registrar has crossed the 80% alert threshold.
+    pub threshold_crossed: bool,
 }
 
 /// Metadata associated with an allowlisted attester.
@@ -207,6 +240,24 @@ pub struct RegionalRegistrarInfo {
     pub quota: u32,
 }
 
+/// Enrollment caps for a delegated registrar.
+///
+/// - `active` is the concurrent (live) count of currently enrolled attesters.
+/// - `lifetime` is the cumulative number of enrollments ever attributed to the
+///   registrar; it never decreases, so churn cannot reset it.
+/// - `window` is the number of enrollments in the current rolling window
+///   (see `REGIONAL_WINDOW_SECONDS`); it resets when the window elapses.
+///
+/// A registrar may enroll only while all three are under their caps, so
+/// enroll/remove/re-enroll churn cannot exceed the windowed or lifetime caps.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegionalRegistrarCaps {
+    pub active_cap: u32,
+    pub lifetime_cap: u32,
+    pub window_cap: u32,
+}
+
 /// A short-lived device session key delegated by an allowlisted attester.
 ///
 /// Session keys are verified in-contract by the `attestation-registry` via
@@ -222,6 +273,9 @@ pub struct SessionKey {
     pub expires_at: u64,
     /// The single operation this session key is allowed to perform.
     pub scope: Symbol,
+    /// The attester's session generation at issuance. A session is only valid
+    /// while this matches the attester's current generation.
+    pub generation: u32,
 }
 
 #[contracttype]
@@ -281,10 +335,20 @@ pub struct AttesterStatus {
 }
 
 /// Instance storage TTL policy:
-/// - Threshold: 30 days (17280 * 30 = 518400 ledgers)
-/// - Extend to: 90 days (17280 * 90 = 1555200 ledgers)
-const INSTANCE_BUMP_AMOUNT: u32 = 1_555_200;
-const INSTANCE_LIFETIME_THRESHOLD: u32 = 518_400;
+/// - Threshold: 30 days
+/// - Extend to: 90 days
+///
+/// Both are derived from `Seconds` via the declared close-time assumption so
+/// they stay correct across protocol upgrades that change ledger close time.
+const INSTANCE_LIFETIME_THRESHOLD: Ledgers =
+    Ledgers::covering(Seconds::from_days(30), ASSUMED_CLOSE_TIME);
+const INSTANCE_BUMP_AMOUNT: Ledgers =
+    Ledgers::covering(Seconds::from_days(90), ASSUMED_CLOSE_TIME);
+
+/// Maximum instance TTL extension a single `touch()` call may request. Caps
+/// griefing: a caller pays for the extension, but cannot pin the instance
+/// arbitrarily far into the future in one call.
+const TOUCH_MAX_EXTENSION: Ledgers = Ledgers::from_ledgers(INSTANCE_BUMP_AMOUNT.value());
 
 /// Default soft cap on the number of allowlisted attesters, used until an
 /// admin raises it via `set_max_attesters`. Sized generously above any
@@ -305,6 +369,16 @@ const DEFAULT_MAX_ATTESTERS: u32 = 50_000;
 pub const BATCH_LIMIT: u32 = 40;
 const REGIONAL_BATCH_LIMIT: u32 = 20;
 const REGIONAL_REMOVE_BATCH_LIMIT: u32 = 8;
+
+/// Length of the rolling enrollment window used for windowed registrar caps.
+const REGIONAL_WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+/// Fraction (in percent) of a registrar's quota at which the watchdog should
+/// alert. `RegistrarQuotaConsumed` sets `threshold_crossed` at or above this.
+const REGIONAL_QUOTA_ALERT_PERCENT: u32 = 80;
+
+/// Cool-down after a licence hash is released before it may be re-enrolled.
+const LICENSE_COOLDOWN_SECONDS: u64 = 24 * 60 * 60;
 
 /// Errors returned by the attester registry's public entry points.
 #[contracterror]
@@ -365,6 +439,14 @@ pub enum Error {
     InvalidSessionScope = 20,
     /// The session key expiry is not in the future.
     InvalidSessionExpiry = 21,
+    /// A String/Bytes input exceeds its documented bound.
+    InputTooLong = 22,
+    /// A String input contains characters outside its allowed set.
+    InvalidCharset = 23,
+    /// The attester does not yet satisfy the probation promotion criteria.
+    ProbationCriteriaNotMet = 24,
+    /// The attester is not currently on probation.
+    NotOnProbation = 25,
 }
 
 /// Emitted when admin ownership finishes transferring to a new address.
@@ -509,22 +591,15 @@ pub struct SessionKeyRevoked {
     pub schema_version: u32,
 }
 
-/// Emitted from every attester mutation with the full post-state, so indexers
-/// can rebuild the attesters table without reading storage.
-///
-/// `status` is the computed [`AttesterStatusKind`] encoded as a `Symbol`
-/// (`active`, `suspended`, `not_yet_valid`, `expired`, or `removed`). `tier`
-/// and `info_hash` are optional; `probation` reflects the probation flag.
+/// Emitted when every session key of an attester is invalidated at once by
+/// bumping the attester's session generation.
 #[contractevent]
 #[derive(Clone, Debug)]
-pub struct AttesterStateChanged {
+pub struct SessionsRevoked {
     #[topic]
     pub attester: Address,
-    pub status: Symbol,
-    pub tier: Option<Symbol>,
-    pub region: Option<String>,
-    pub probation: bool,
-    pub info_hash: Option<BytesN<32>>,
+    /// The new session generation; all earlier sessions are now invalid.
+    pub generation: u32,
     pub contract_kind: Symbol,
     pub schema_version: u32,
     /// Per-contract monotonic event sequence number (gap detection).
@@ -555,6 +630,78 @@ pub struct AttesterReinstated {
     pub schema_version: u32,
     /// Per-contract monotonic event sequence number (gap detection).
     pub seq: u64,
+}
+
+/// Emitted when an attester is promoted out of probation.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ProbationCompleted {
+    #[topic]
+    pub attester: Address,
+    pub policy_version: u32,
+    /// Per-contract monotonic event sequence number (gap detection).
+    pub seq: u64,
+}
+
+/// Versioned, objective criteria for exiting probation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProbationPolicy {
+    /// Policy version; bump on any criteria change.
+    pub version: u32,
+    /// Minimum attestations recorded while on probation.
+    pub min_attestations: u32,
+    /// Minimum tenure in seconds since enrollment.
+    pub min_tenure_seconds: u64,
+    /// Maximum upheld disputes permitted.
+    pub max_disputes_upheld: u32,
+    /// Maximum revocations permitted.
+    pub max_revocations: u32,
+}
+
+impl ProbationPolicy {
+    /// The default version-1 policy.
+    pub fn default_policy(_env: &Env) -> Self {
+        Self {
+            version: 1,
+            min_attestations: 10,
+            min_tenure_seconds: 7 * 24 * 60 * 60,
+            max_disputes_upheld: 0,
+            max_revocations: 0,
+        }
+    }
+
+    /// Whether `counters` satisfy every criterion at the current ledger time.
+    pub fn is_satisfied(&self, env: &Env, counters: &ProbationCounters) -> bool {
+        let tenure = env
+            .ledger()
+            .timestamp()
+            .saturating_sub(counters.enrolled_at);
+        counters.attestations >= self.min_attestations
+            && tenure >= self.min_tenure_seconds
+            && counters.disputes_upheld <= self.max_disputes_upheld
+            && counters.revocations <= self.max_revocations
+    }
+}
+
+/// Per-attester counters evaluated by `try_promote`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProbationCounters {
+    pub attestations: u32,
+    pub disputes_upheld: u32,
+    pub revocations: u32,
+    pub enrolled_at: u64,
+}
+
+/// Result of `bond_reconcile`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondReconcileReport {
+    pub ok: bool,
+    pub bonded: i128,
+    pub slashed_unswept: i128,
+    pub token_balance: i128,
 }
 
 /// Emitted when the contract is upgraded to new wasm.
@@ -653,6 +800,20 @@ impl AttesterRegistry {
         let (valid_from, valid_until) = Self::validity(&env, &previous_attester);
         let registrar: Option<Address> =
             storage::get(&env, &DataKey::RegionalAttester(previous_attester.clone()));
+        let rotated_at = env.ledger().timestamp();
+
+        // Migrate the licence index: the new key inherits the licence hash so
+        // the old key cannot be re-enrolled under the same licence.
+        if let Some(license_hash) = info.license_hash.clone() {
+            Self::bind_license(&env, &license_hash, &new_attester)?;
+            Self::release_license(&env, &license_hash, &previous_attester);
+        }
+
+        // Migrate the scheduled removal (if any) to the new key so a
+        // pre-announced removal is never stranded on a rotated-away key.
+        let scheduled: Option<u64> =
+            storage::get(&env, &DataKey::ScheduledRemoval(previous_attester.clone()));
+
         Self::clear_regional_attester(&env, &previous_attester);
         storage::remove(&env, &DataKey::Attester(previous_attester.clone()));
         Self::set_validity(&env, &previous_attester, None, None);
@@ -661,10 +822,19 @@ impl AttesterRegistry {
         if let Some(registrar) = registrar {
             Self::record_regional_attester(&env, &registrar, &new_attester);
         }
+        if let Some(at) = scheduled {
+            storage::set(&env, &DataKey::ScheduledRemoval(new_attester.clone()), &at);
+        }
+
         storage::set(
             &env,
             &DataKey::AttesterRotation(previous_attester.clone()),
             &new_attester,
+        );
+        storage::set(
+            &env,
+            &DataKey::AttesterRotatedAt(previous_attester.clone()),
+            &rotated_at,
         );
         Self::clear_attester_sessions(&env, &previous_attester);
         Self::record_status_change(&env, &previous_attester, false);
@@ -674,6 +844,7 @@ impl AttesterRegistry {
         AttesterRotated {
             previous_attester,
             new_attester,
+            rotated_at,
             seq: storage::next_event_seq(&env),
         }
         .publish(&env);
@@ -694,8 +865,12 @@ impl AttesterRegistry {
             info.suspension_reason = None;
             info.suspended_since = None;
             info.trust_revoked_after = Some(env.ledger().timestamp());
+            if let Some(license_hash) = info.license_hash.clone() {
+                Self::release_license(&env, &license_hash, &attester);
+            }
             storage::set(&env, &DataKey::Attester(attester.clone()), &info);
             Self::clear_regional_attester(&env, &attester);
+            Self::bump_session_generation(&env, &attester);
             Self::clear_attester_sessions(&env, &attester);
             let count = Self::attester_count(&env);
             if count > 0 {
@@ -835,6 +1010,7 @@ impl AttesterRegistry {
     ) -> Result<(), Error> {
         Self::admin(&env)?.require_auth();
         Self::validate_region(&Some(region.clone()))?;
+        Self::validate_ascii(&region, validate::MAX_REGION_LEN)?;
         let key = DataKey::RegionalRegistrar(registrar.clone());
         if let Some(current) = storage::get::<_, RegionalRegistrarInfo>(&env, &key) {
             let count = Self::regional_registrar_count(&env, &registrar);
@@ -877,7 +1053,7 @@ impl AttesterRegistry {
         let expires_at = env
             .ledger()
             .timestamp()
-            .saturating_add(ADMIN_PROPOSAL_TTL_SECONDS);
+            .saturating_add(ADMIN_PROPOSAL_TTL.value());
         storage::set(&env, &DataKey::PendingAdmin, &new_admin);
         storage::set(&env, &DataKey::PendingAdminExpiresAt, &expires_at);
         AdminTransferProposed {
@@ -979,6 +1155,22 @@ impl AttesterRegistry {
         storage::get(&env, &DataKey::Paused).unwrap_or(false)
     }
 
+    /// Permissionless instance/code TTL keep-alive.
+    ///
+    /// Extends the current contract instance and code TTLs so a low-traffic
+    /// deployment cannot be archived out from under its users. Works while
+    /// paused (it is not a state-changing operation on contract data) and
+    /// requires no authorization: the caller pays the rent. The extension is
+    /// capped at [`TOUCH_MAX_EXTENSION`] so it cannot be used to grief.
+    pub fn touch(env: Env) {
+        let threshold = INSTANCE_LIFETIME_THRESHOLD.value();
+        let extend_to = TOUCH_MAX_EXTENSION.value();
+        env.storage().instance().extend_ttl(threshold, extend_to);
+        #[allow(deprecated)]
+        env.deployer()
+            .extend_current_contract_instance_and_code_ttl(threshold, extend_to);
+    }
+
     /// Add `attester` to the allowlist. Requires a global or regional registrar.
     /// Fails with `Error::AllowlistFull` if the allowlist is at capacity and
     /// `attester` is not already present (see `set_max_attesters`). A stale
@@ -1065,6 +1257,9 @@ impl AttesterRegistry {
         let regional_scope = Self::registrar_scope(&env, &registrar)?;
         Self::require_not_paused(&env)?;
         Self::validate_region(&region)?;
+        if let Some(region) = region.as_ref() {
+            Self::validate_ascii(region, validate::MAX_REGION_LEN)?;
+        }
         Self::validate_validity_window(valid_from, valid_until)?;
         let region = Self::scoped_region(regional_scope.as_ref(), region)?;
         let already_present =
@@ -1096,6 +1291,9 @@ impl AttesterRegistry {
                 )?;
             }
             return Ok(());
+        }
+        if let Some(license_hash) = license_hash.clone() {
+            Self::bind_license(&env, &license_hash, &attester)?;
         }
         let info = StoredAttesterInfo {
             license_hash,
@@ -1144,10 +1342,21 @@ impl AttesterRegistry {
         Self::require_role(&env, Role::Registrar, &registrar)?;
         Self::require_not_paused(&env)?;
         Self::validate_region(&region)?;
+        if let Some(region) = region.as_ref() {
+            Self::validate_ascii(region, validate::MAX_REGION_LEN)?;
+        }
         Self::validate_validity_window(valid_from, valid_until)?;
         let existing: StoredAttesterInfo = storage::get(&env, &DataKey::Attester(attester.clone()))
             .filter(|info: &StoredAttesterInfo| !info.removed)
             .ok_or(Error::AttesterNotFound)?;
+        if existing.license_hash != license_hash {
+            if let Some(license_hash) = license_hash.clone() {
+                Self::bind_license(&env, &license_hash, &attester)?;
+            }
+            if let Some(old_hash) = existing.license_hash.clone() {
+                Self::release_license(&env, &old_hash, &attester);
+            }
+        }
         if existing.region != region {
             Self::clear_regional_attester(&env, &attester);
         }
@@ -1292,8 +1501,12 @@ impl AttesterRegistry {
                 info.suspension_reason = None;
                 info.suspended_since = None;
                 info.trust_revoked_after = Some(env.ledger().timestamp());
+                if let Some(license_hash) = info.license_hash.clone() {
+                    Self::release_license(&env, &license_hash, &attester);
+                }
                 storage::set(&env, &key, &info);
                 Self::clear_regional_attester(&env, &attester);
+                Self::bump_session_generation(&env, &attester);
                 Self::clear_attester_sessions(&env, &attester);
                 count = count.saturating_sub(1);
                 Self::record_status_change(&env, &attester, false);
@@ -1328,8 +1541,12 @@ impl AttesterRegistry {
             info.suspension_reason = None;
             info.suspended_since = None;
             info.trust_revoked_after = Some(env.ledger().timestamp());
+            if let Some(license_hash) = info.license_hash.clone() {
+                Self::release_license(&env, &license_hash, &attester);
+            }
             storage::set(&env, &DataKey::Attester(attester.clone()), info);
             Self::clear_regional_attester(&env, &attester);
+            Self::bump_session_generation(&env, &attester);
             Self::clear_attester_sessions(&env, &attester);
         }
         if was_present {
@@ -1396,12 +1613,102 @@ impl AttesterRegistry {
                 == storage::has(&env, &DataKey::PendingAdminExpiresAt),
             "pending_admin_inconsistent",
         );
+        let bond = Self::bond_reconcile(env.clone());
+        check(bond.ok, "bond_accounting_drift");
         InvariantReport {
             ok: violations.is_empty(),
-            checked: 4,
+            checked: 5,
             violations,
         }
     }
+
+    /// Reconcile bond accounting against the token balance held by the
+    /// contract. Read-only and permissionless.
+    ///
+    /// Invariant: `sum(bonds) + slashed_unswept == token.balance(contract)`.
+    /// When no bond token has been configured the module holds no funds and
+    /// the invariant is trivially satisfied.
+    pub fn bond_reconcile(env: Env) -> BondReconcileReport {
+        let bonded: i128 = storage::get(&env, &DataKey::BondTotal).unwrap_or(0);
+        let slashed: i128 = storage::get(&env, &DataKey::BondSlashedUnswept).unwrap_or(0);
+        let accounted = bonded.saturating_add(slashed);
+        let token: Option<Address> = storage::get(&env, &DataKey::BondToken);
+        let actual = match token {
+            Some(token) => {
+                let client = token::Client::new(&env, &token);
+                client.balance(&env.current_contract_address())
+            }
+            None => 0,
+        };
+        BondReconcileReport {
+            ok: accounted == actual,
+            bonded,
+            slashed_unswept: slashed,
+            token_balance: actual,
+        }
+    }
+
+    /// Permissionlessly promote an attester out of probation once the
+    /// versioned [`ProbationPolicy`] criteria are met. Refuses with
+    /// `Error::ProbationCriteriaNotMet` otherwise. The admin may still extend
+    /// probation via [`AttesterRegistry::extend_probation`].
+    pub fn try_promote(env: Env, attester: Address) -> Result<(), Error> {
+        let policy = Self::probation_policy(&env);
+        let counters = Self::probation_counters(&env, &attester);
+        if !probation::is_active(&env, &attester) {
+            return Err(Error::AttesterNotFound);
+        }
+        if !policy.is_satisfied(&env, &counters) {
+            return Err(Error::ProbationCriteriaNotMet);
+        }
+        probation::complete(&env, &attester);
+        ProbationCompleted {
+            attester,
+            policy_version: policy.version,
+            seq: storage::next_event_seq(&env),
+        }
+        .publish(&env);
+        storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    /// Admin-only extension of an attester's probation window. Requires the
+    /// admin's authorization and refuses once the attester has been promoted.
+    pub fn extend_probation(
+        env: Env,
+        attester: Address,
+        additional_seconds: u64,
+    ) -> Result<(), Error> {
+        Self::admin(&env)?.require_auth();
+        probation::extend(&env, &attester, additional_seconds)?;
+        storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    /// The active versioned probation policy.
+    pub fn get_probation_policy(env: Env) -> ProbationPolicy {
+        Self::probation_policy(&env)
+    }
+
+    /// Per-attester probation counters used by `try_promote`.
+    pub fn get_probation_counters(env: Env, attester: Address) -> ProbationCounters {
+        Self::probation_counters(&env, &attester)
+    }
+
+    fn probation_policy(env: &Env) -> ProbationPolicy {
+        storage::get(env, &DataKey::ProbationPolicy).unwrap_or(ProbationPolicy::default_policy(env))
+    }
+
+    fn probation_counters(env: &Env, attester: &Address) -> ProbationCounters {
+        storage::get(env, &DataKey::ProbationCounters(attester.clone()))
+            .unwrap_or(ProbationCounters {
+                attestations: 0,
+                disputes_upheld: 0,
+                revocations: 0,
+                enrolled_at: 0,
+            })
+    }
+=======
 
     /// Suspend an allowlisted attester. A global registrar may suspend any
     /// attester; a regional registrar may suspend only attesters in its region.
@@ -1421,6 +1728,8 @@ impl AttesterRegistry {
     ) -> Result<(), Error> {
         let regional_scope = Self::registrar_scope(&env, &registrar)?;
         Self::require_not_paused(&env)?;
+        let reason_text = reason.to_string();
+        Self::validate_ascii(&reason_text, validate::MAX_REASON_LEN)?;
         let mut info: StoredAttesterInfo = storage::get(&env, &DataKey::Attester(attester.clone()))
             .filter(|info: &StoredAttesterInfo| !info.removed)
             .ok_or(Error::AttesterNotFound)?;
@@ -1437,6 +1746,7 @@ impl AttesterRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::Attester(attester.clone()), &info);
+        Self::bump_session_generation(&env, &attester);
         Self::clear_attester_sessions(&env, &attester);
         Self::record_status_change(&env, &attester, false);
         probation::flag_if_active(&env, &attester, &reason);
@@ -1512,22 +1822,29 @@ impl AttesterRegistry {
             return Err(Error::InvalidSessionExpiry);
         }
 
-        let session = SessionKey {
-            session_pk: session_pk.clone(),
-            attester: attester.clone(),
-            expires_at,
-            scope: scope.clone(),
-        };
-        env.storage()
-            .persistent()
-            .set(&DataKey::SessionKey(session_pk.clone()), &session);
         let index_key = DataKey::AttesterSessions(attester.clone());
         let mut sessions: Vec<BytesN<32>> = env
             .storage()
             .persistent()
             .get(&index_key)
             .unwrap_or_else(|| Vec::new(&env));
-        if !sessions.contains(session_pk.clone()) {
+        let already_indexed = sessions.contains(session_pk.clone());
+        if !already_indexed && sessions.len() >= MAX_SESSIONS_PER_ATTESTER {
+            return Err(Error::TooManySessions);
+        }
+
+        let generation = Self::session_generation(&env, &attester);
+        let session = SessionKey {
+            session_pk: session_pk.clone(),
+            attester: attester.clone(),
+            expires_at,
+            scope: scope.clone(),
+            generation,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::SessionKey(session_pk.clone()), &session);
+        if !already_indexed {
             sessions.push_back(session_pk.clone());
             env.storage().persistent().set(&index_key, &sessions);
         }
@@ -1575,35 +1892,62 @@ impl AttesterRegistry {
         Ok(())
     }
 
+    /// Revoke every session key delegated by `attester` in O(1) writes by
+    /// bumping the attester's session generation. The caller must authorize as
+    /// `attester`. Emits `SessionsRevoked`.
+    pub fn revoke_all_sessions(env: Env, attester: Address) -> Result<(), Error> {
+        attester.require_auth();
+        let generation = Self::bump_session_generation(&env, &attester);
+        Self::clear_attester_sessions(&env, &attester);
+        SessionsRevoked {
+            attester,
+            generation,
+            contract_kind: Symbol::new(&env, "attester_registry"),
+            schema_version: EVENT_SCHEMA_VERSION,
+            seq: storage::next_event_seq(&env),
+        }
+        .publish(&env);
+        storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    /// List the session public keys currently indexed for `attester`. Entries
+    /// may include expired or generation-stale keys; use `is_session_valid` to
+    /// check liveness. Bounded by `MAX_SESSIONS_PER_ATTESTER`.
+    pub fn list_sessions(env: Env, attester: Address) -> Vec<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AttesterSessions(attester))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// The current session generation for `attester`. Sessions issued under a
+    /// different generation are invalid.
+    pub fn get_session_generation(env: Env, attester: Address) -> u32 {
+        Self::session_generation(&env, &attester)
+    }
+
     /// Verify that `session_pk` is a live session key authorized for `scope`.
     ///
     /// Returns distinct errors so callers (notably the `attestation-registry`)
     /// can react precisely: `SessionNotFound` if the key was never delegated
     /// or has been revoked, `SessionExpired` if it is past `expires_at`, and
     /// `SessionScopeMismatch` if it is not authorized for `scope`. Also fails
-    /// with `AttesterNotFound` if the delegating attester is no longer active.
+    /// with `AttesterNotFound` if the delegating attester is no longer active,
+    /// and with `SessionNotFound` if the session's generation is stale.
     pub fn is_session_valid(env: Env, session_pk: BytesN<32>, scope: Symbol) -> Result<(), Error> {
-        let session: SessionKey = env
-            .storage()
-            .persistent()
-            .get(&DataKey::SessionKey(session_pk))
-            .ok_or(Error::SessionNotFound)?;
-        if env.ledger().timestamp() >= session.expires_at {
-            return Err(Error::SessionExpired);
-        }
-        if session.scope != scope {
-            return Err(Error::SessionScopeMismatch);
-        }
-        let active = env
-            .storage()
-            .persistent()
-            .get::<_, StoredAttesterInfo>(&DataKey::Attester(session.attester.clone()))
-            .map(|info| !info.removed && !info.suspended)
-            .unwrap_or(false);
-        if !active {
-            return Err(Error::AttesterNotFound);
-        }
-        Ok(())
+        Self::resolve_session(&env, &session_pk, &scope).map(|_| ())
+    }
+
+    /// Resolve `session_pk` to its live [`SessionKey`] record, enforcing expiry,
+    /// scope, generation, and attester activity. Shared by `is_session_valid`
+    /// and callers that need the resolved record.
+    pub fn resolve_session(
+        env: Env,
+        session_pk: BytesN<32>,
+        scope: Symbol,
+    ) -> Result<SessionKey, Error> {
+        Self::resolve_session(&env, &session_pk, &scope)
     }
 
     /// Return the stored session key record for `session_pk`, if any.
@@ -1637,7 +1981,19 @@ impl AttesterRegistry {
     }
 
     /// Whether `attester` was active at the supplied ledger timestamp.
+    ///
+    /// For a rotated-away key, this returns true for timestamps strictly
+    /// before the rotation and false from the rotation onward, so
+    /// pre-rotation attestations remain verifiable while post-rotation use of
+    /// the old key is rejected.
     pub fn is_attester_at(env: Env, attester: Address, timestamp: u64) -> bool {
+        if let Some(rotated_at) =
+            storage::get::<_, u64>(&env, &DataKey::AttesterRotatedAt(attester.clone()))
+        {
+            if timestamp >= rotated_at {
+                return false;
+            }
+        }
         let count: u32 =
             storage::get(&env, &DataKey::AttesterStatusChangeCount(attester.clone())).unwrap_or(0);
         let mut active = false;
@@ -1682,25 +2038,18 @@ impl AttesterRegistry {
 
     fn validate_region(region: &Option<String>) -> Result<(), Error> {
         if let Some(region) = region {
-            let bytes = region.to_bytes();
-            if bytes.len() < 4 || bytes.len() > 7 || bytes.get(2) != Some(b'-') {
-                return Err(Error::InvalidRegion);
-            }
-            // loop-bound: LOCAL -- region length checked to 4..=7 bytes on the line above
-            for (index, byte) in bytes.iter().enumerate() {
-                let valid = if index == 2 {
-                    byte == b'-'
-                } else if index < 2 {
-                    byte.is_ascii_uppercase()
-                } else {
-                    byte.is_ascii_uppercase() || byte.is_ascii_digit()
-                };
-                if !valid {
-                    return Err(Error::InvalidRegion);
-                }
-            }
+            validate::region_code(region).map_err(|_| Error::InvalidRegion)?;
         }
         Ok(())
+    }
+
+    /// Validate a bounded ASCII string, mapping validator errors to typed
+    /// contract errors.
+    fn validate_ascii(value: &String, max: u32) -> Result<(), Error> {
+        validate::bounded_ascii(value, max).map_err(|err| match err {
+            validate::Error::TooLong => Error::InputTooLong,
+            validate::Error::InvalidCharset => Error::InvalidCharset,
+        })
     }
 
     /// Get `attester`'s metadata with computed validity status. The status
@@ -1869,8 +2218,27 @@ impl AttesterRegistry {
             if Self::regional_registrar_count(env, registrar) >= assignment.quota {
                 return Err(Error::RegionalQuotaExceeded);
             }
+            let caps = Self::regional_caps(assignment);
+            if Self::regional_lifetime(env, registrar) >= caps.lifetime_cap {
+                return Err(Error::RegionalLifetimeQuotaExceeded);
+            }
+            if Self::regional_window(env, registrar) >= caps.window_cap {
+                return Err(Error::RegionalWindowQuotaExceeded);
+            }
         }
         Ok(())
+    }
+
+    /// Derive the lifetime and windowed caps from a registrar's concurrent
+    /// quota. The concurrent quota is the primary control; the lifetime and
+    /// windowed caps bound churn (enroll/remove/re-enroll loops) so a
+    /// compromised registrar cannot create unbounded identities over time.
+    fn regional_caps(assignment: &RegionalRegistrarInfo) -> RegionalRegistrarCaps {
+        RegionalRegistrarCaps {
+            active_cap: assignment.quota,
+            lifetime_cap: assignment.quota.saturating_mul(4),
+            window_cap: assignment.quota.saturating_mul(2),
+        }
     }
 
     fn record_regional_attester(env: &Env, registrar: &Address, attester: &Address) {
@@ -1884,6 +2252,58 @@ impl AttesterRegistry {
             INSTANCE_LIFETIME_THRESHOLD,
             INSTANCE_BUMP_AMOUNT,
         );
+        Self::bump_regional_enrollment(env, registrar);
+    }
+
+    /// Increment the lifetime and windowed enrollment counters for `registrar`
+    /// and emit `RegistrarQuotaConsumed` so the watchdog can alert.
+    fn bump_regional_enrollment(env: &Env, registrar: &Address) {
+        let now = env.ledger().timestamp();
+        let lifetime_key = DataKey::RegionalRegistrarLifetime(registrar.clone());
+        let lifetime = Self::regional_lifetime(env, registrar).saturating_add(1);
+        storage::set(env, &lifetime_key, &lifetime);
+
+        let start_key = DataKey::RegionalRegistrarWindowStart(registrar.clone());
+        let window_key = DataKey::RegionalRegistrarWindow(registrar.clone());
+        let start: u64 = storage::get(env, &start_key).unwrap_or(now);
+        let window = if now.saturating_sub(start) >= REGIONAL_WINDOW_SECONDS {
+            storage::set(env, &start_key, &now);
+            1
+        } else {
+            Self::regional_window(env, registrar).saturating_add(1)
+        };
+        storage::set(env, &window_key, &window);
+
+        let active = Self::regional_registrar_count(env, registrar);
+        let quota = storage::get::<_, RegionalRegistrarInfo>(env, &DataKey::RegionalRegistrar(registrar.clone()))
+            .map(|assignment| assignment.quota)
+            .unwrap_or(0);
+        let threshold_crossed = quota > 0
+            && active.saturating_mul(100) >= quota.saturating_mul(REGIONAL_QUOTA_ALERT_PERCENT);
+        RegistrarQuotaConsumed {
+            registrar: registrar.clone(),
+            active_count: active,
+            lifetime_enrollments: lifetime,
+            window_enrollments: window,
+            quota,
+            threshold_crossed,
+        }
+        .publish(env);
+    }
+
+    fn regional_lifetime(env: &Env, registrar: &Address) -> u32 {
+        storage::get(env, &DataKey::RegionalRegistrarLifetime(registrar.clone())).unwrap_or(0)
+    }
+
+    fn regional_window(env: &Env, registrar: &Address) -> u32 {
+        let now = env.ledger().timestamp();
+        let start: u64 =
+            storage::get(env, &DataKey::RegionalRegistrarWindowStart(registrar.clone()))
+                .unwrap_or(now);
+        if now.saturating_sub(start) >= REGIONAL_WINDOW_SECONDS {
+            return 0;
+        }
+        storage::get(env, &DataKey::RegionalRegistrarWindow(registrar.clone())).unwrap_or(0)
     }
 
     /// Whether a scheduled removal for `attester` has taken effect by `timestamp`.
@@ -1892,6 +2312,44 @@ impl AttesterRegistry {
             .persistent()
             .get::<_, u64>(&DataKey::ScheduledRemoval(attester.clone()))
             .is_some_and(|at| timestamp >= at)
+    }
+
+    /// Bind `license_hash` to `attester`, rejecting duplicates and hashes
+    /// still within their post-removal cool-down.
+    fn bind_license(
+        env: &Env,
+        license_hash: &BytesN<32>,
+        attester: &Address,
+    ) -> Result<(), Error> {
+        let index_key = DataKey::LicenseIndex(license_hash.clone());
+        if let Some(holder) = storage::get::<_, Address>(env, &index_key) {
+            if &holder != attester {
+                return Err(Error::DuplicateLicense);
+            }
+            return Ok(());
+        }
+        let cooldown_key = DataKey::LicenseCooldown(license_hash.clone());
+        if let Some(until) = storage::get::<_, u64>(env, &cooldown_key) {
+            if env.ledger().timestamp() < until {
+                return Err(Error::LicenseCoolingDown);
+            }
+            storage::remove(env, &cooldown_key);
+        }
+        storage::set(env, &index_key, attester);
+        Ok(())
+    }
+
+    /// Release `license_hash` from `attester`, starting its cool-down.
+    fn release_license(env: &Env, license_hash: &BytesN<32>, attester: &Address) {
+        let index_key = DataKey::LicenseIndex(license_hash.clone());
+        if storage::get::<_, Address>(env, &index_key).as_ref() == Some(attester) {
+            storage::remove(env, &index_key);
+            let until = env
+                .ledger()
+                .timestamp()
+                .saturating_add(LICENSE_COOLDOWN_SECONDS);
+            storage::set(env, &DataKey::LicenseCooldown(license_hash.clone()), &until);
+        }
     }
 
     fn clear_regional_attester(env: &Env, attester: &Address) {
@@ -1917,6 +2375,56 @@ impl AttesterRegistry {
                 }
             }
         }
+    }
+
+    /// The current session generation for `attester`, defaulting to 0.
+    fn session_generation(env: &Env, attester: &Address) -> u32 {
+        storage::get(env, &DataKey::SessionGeneration(attester.clone())).unwrap_or(0)
+    }
+
+    /// Increment `attester`'s session generation, invalidating every session
+    /// issued under an earlier generation. Returns the new generation.
+    fn bump_session_generation(env: &Env, attester: &Address) -> u32 {
+        let next = Self::session_generation(env, attester).wrapping_add(1);
+        storage::set(
+            env,
+            &DataKey::SessionGeneration(attester.clone()),
+            &next,
+        );
+        next
+    }
+
+    /// Shared session validation: expiry, scope, generation, and attester
+    /// activity. Returns the resolved session record on success.
+    fn resolve_session(
+        env: &Env,
+        session_pk: &BytesN<32>,
+        scope: &Symbol,
+    ) -> Result<SessionKey, Error> {
+        let session: SessionKey = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SessionKey(session_pk.clone()))
+            .ok_or(Error::SessionNotFound)?;
+        if env.ledger().timestamp() >= session.expires_at {
+            return Err(Error::SessionExpired);
+        }
+        if &session.scope != scope {
+            return Err(Error::SessionScopeMismatch);
+        }
+        if session.generation != Self::session_generation(env, &session.attester) {
+            return Err(Error::SessionNotFound);
+        }
+        let active = env
+            .storage()
+            .persistent()
+            .get::<_, StoredAttesterInfo>(&DataKey::Attester(session.attester.clone()))
+            .map(|info| !info.removed && !info.suspended)
+            .unwrap_or(false);
+        if !active {
+            return Err(Error::AttesterNotFound);
+        }
+        Ok(session)
     }
 
     fn remove_session(env: &Env, attester: &Address, session_pk: &BytesN<32>) {
@@ -2046,51 +2554,12 @@ impl AttesterRegistry {
         storage::get(env, &DataKey::AttesterCount).unwrap_or(0)
     }
 
-    /// Emit the full post-state of `attester` as an `AttesterStateChanged`
-    /// event. Called from every attester mutation path so indexers can rebuild
-    /// the attesters table from events alone.
-    fn emit_state_changed(env: &Env, attester: &Address) {
-        let stored: Option<StoredAttesterInfo> =
-            storage::get(env, &DataKey::Attester(attester.clone()));
-        let (status, region, info_hash) = match stored {
-            Some(info) if !info.removed => {
-                let (valid_from, valid_until) = Self::validity(env, attester);
-                let full = AttesterInfo {
-                    license_hash: info.license_hash.clone(),
-                    region: info.region.clone(),
-                    valid_from,
-                    valid_until,
-                    suspended: info.suspended,
-                    removed: info.removed,
-                    suspension_reason: info.suspension_reason.clone(),
-                    suspended_since: info.suspended_since,
-                    trust_revoked_after: info.trust_revoked_after,
-                };
-                let status = match Self::status(&full, env.ledger().timestamp()) {
-                    AttesterStatusKind::Active => Symbol::new(env, "active"),
-                    AttesterStatusKind::Suspended => Symbol::new(env, "suspended"),
-                    AttesterStatusKind::NotYetValid => Symbol::new(env, "not_yet_valid"),
-                    AttesterStatusKind::Expired => Symbol::new(env, "expired"),
-                };
-                (status, info.region, info.license_hash)
-            }
-            _ => (Symbol::new(env, "removed"), None, None),
-        };
-        let tier: Option<Symbol> = storage::get(env, &DataKey::AttesterTier(attester.clone()));
-        let probation: bool =
-            storage::get(env, &DataKey::AttesterProbation(attester.clone())).unwrap_or(false);
-        AttesterStateChanged {
-            attester: attester.clone(),
-            status,
-            tier,
-            region,
-            probation,
-            info_hash,
-            contract_kind: Symbol::new(env, "attester_registry"),
-            schema_version: EVENT_SCHEMA_VERSION,
-            seq: storage::next_event_seq(env),
-        }
-        .publish(env);
+    /// TTL policy constants exposed for tests and monitors.
+    pub fn ttl_policy() -> (u32, u32) {
+        (
+            INSTANCE_LIFETIME_THRESHOLD.value(),
+            INSTANCE_BUMP_AMOUNT.value(),
+        )
     }
 
     fn record_status_change(env: &Env, attester: &Address, active: bool) {
@@ -2113,6 +2582,36 @@ impl AttesterRegistry {
     }
 }
 
+/// Compile-time assertion that this contract's public interface satisfies the
+/// shared `lafiya_interfaces::attester_registry::AttesterRegistryInterface`
+/// trait that consumers (e.g. `attestation-registry`, `incentive-pool`) are
+/// generated against. If a provider signature drifts from the shared trait,
+/// this `impl` fails to compile, turning runtime host errors into build errors.
+///
+/// The trait is implemented by delegating to the `#[contractimpl]` inherent
+/// methods above; the compiler checks each signature against the trait.
+impl AttesterRegistryInterface for AttesterRegistry {
+    fn is_attester(env: Env, attester: Address) -> bool {
+        AttesterRegistry::is_attester(env, attester)
+    }
+
+    fn is_session_valid(env: Env, session_pk: BytesN<32>, scope: Symbol) -> Result<(), Error> {
+        AttesterRegistry::is_session_valid(env, session_pk, scope)
+    }
+
+    fn get_attester_info(env: Env, attester: Address) -> Option<AttesterInfo> {
+        AttesterRegistry::get_attester_info(env, attester)
+    }
+
+    fn get_admin(env: Env) -> Result<Address, Error> {
+        AttesterRegistry::get_admin(env)
+    }
+
+    fn get_interface(env: Env) -> InterfaceInfo {
+        AttesterRegistry::get_interface(env)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod enumeration_spike;
@@ -2126,3 +2625,7 @@ mod test;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod governance_test;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod probation_test;

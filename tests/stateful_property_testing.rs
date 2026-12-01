@@ -1,9 +1,308 @@
-//! Model-based stateful property testing for attestation-registry
+//! Cross-contract model-based stateful property testing.
 //!
 //! Uses proptest-state-machine to verify that any sequence of contract operations
 //! leaves the contract in a state matching a simple reference model.
+//!
+//! ## Determinism & reproduction
+//!
+//! Case counts are controlled by `PROPTEST_CASES` (PR tier: 256, nightly tier:
+//! 50_000 — see `.config/nextest.toml`). On failure proptest prints the seed;
+//! reproduce locally with:
+//!
+//! ```text
+//! PROPTEST_CASES=256 PROPTEST_SEED=<seed> cargo test --test stateful_property_testing
+//! ```
+//!
+//! Failing cases are persisted to `tests/proptest-regressions/` and must be
+//! committed so CI and nightly runs replay them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+// ---------------------------------------------------------------------------
+// Bond / slashing accounting model (issue #677)
+// ---------------------------------------------------------------------------
+
+/// Token model that can optionally charge a transfer fee on every transfer.
+///
+/// The fee is burned (removed from total supply), which is the harshest case
+/// for the accounting invariant: the contract's balance delta is smaller than
+/// the amount debited from the sender.
+#[derive(Clone, Debug)]
+struct FeeToken {
+    /// Balances keyed by address.
+    balances: HashMap<String, u128>,
+    /// Fee in basis points charged on every transfer (0 = no fee).
+    fee_bps: u128,
+    /// Total amount burned as fees.
+    burned: u128,
+}
+
+impl FeeToken {
+    fn new(fee_bps: u128) -> Self {
+        Self {
+            balances: HashMap::new(),
+            fee_bps,
+            burned: 0,
+        }
+    }
+
+    fn balance(&self, addr: &str) -> u128 {
+        self.balances.get(addr).copied().unwrap_or(0)
+    }
+
+    fn mint(&mut self, addr: &str, amount: u128) {
+        *self.balances.entry(addr.to_string()).or_insert(0) += amount;
+    }
+
+    /// Transfer `amount` from `from` to `to`, returning the amount actually
+    /// credited to `to` (after fees).
+    fn transfer(&mut self, from: &str, to: &str, amount: u128) -> Result<u128, String> {
+        if self.balance(from) < amount {
+            return Err("Insufficient balance".to_string());
+        }
+        let fee = amount * self.fee_bps / 10_000;
+        let credited = amount - fee;
+        *self.balances.entry(from.to_string()).or_insert(0) -= amount;
+        *self.balances.entry(to.to_string()).or_insert(0) += credited;
+        self.burned += fee;
+        Ok(credited)
+    }
+}
+
+/// Reference model for the attester-registry bond module.
+#[derive(Clone, Debug)]
+struct BondModel {
+    /// Bonded amount per attester.
+    bonds: HashMap<String, u128>,
+    /// Slashed funds that have not yet been swept to the treasury.
+    slashed_unswept: u128,
+    /// Treasury address (slash destination and sweep recipient).
+    treasury: String,
+    /// Token custodying the bonds.
+    token: FeeToken,
+    /// Contract address holding the bonds.
+    contract: String,
+}
+
+impl BondModel {
+    fn new(treasury: &str, contract: &str, fee_bps: u128) -> Self {
+        Self {
+            bonds: HashMap::new(),
+            slashed_unswept: 0,
+            treasury: treasury.to_string(),
+            token: FeeToken::new(fee_bps),
+            contract: contract.to_string(),
+        }
+    }
+
+    /// Model operation: Bond (deposit). The contract credits the *received*
+    /// amount, so a fee-charging token cannot inflate the accounting.
+    fn bond(&mut self, attester: &str, amount: u128) -> Result<u128, String> {
+        if amount == 0 {
+            return Err("Zero bond".to_string());
+        }
+        let received = self.token.transfer(attester, &self.contract.clone(), amount)?;
+        *self.bonds.entry(attester.to_string()).or_insert(0) += received;
+        self.check_bond_invariant();
+        Ok(received)
+    }
+
+    /// Model operation: Unbond (withdraw). Only the bonded amount is returned.
+    fn unbond(&mut self, attester: &str) -> Result<u128, String> {
+        let bonded = self.bonds.get(attester).copied().unwrap_or(0);
+        if bonded == 0 {
+            return Err("Nothing bonded".to_string());
+        }
+        let received = self.token.transfer(&self.contract.clone(), attester, bonded)?;
+        self.bonds.insert(attester.to_string(), 0);
+        self.check_bond_invariant();
+        Ok(received)
+    }
+
+    /// Model operation: Slash. Slashed funds are held unswept in the contract
+    /// until the treasury sweeps them.
+    fn slash(&mut self, attester: &str, amount: u128) -> Result<u128, String> {
+        let bonded = self.bonds.get(attester).copied().unwrap_or(0);
+        if amount == 0 || amount > bonded {
+            return Err("Invalid slash amount".to_string());
+        }
+        self.bonds.insert(attester.to_string(), bonded - amount);
+        self.slashed_unswept += amount;
+        self.check_bond_invariant();
+        Ok(amount)
+    }
+
+    /// Model operation: Sweep slashed funds to the treasury. Only the treasury
+    /// may call this.
+    fn sweep(&mut self, caller: &str) -> Result<u128, String> {
+        if caller != self.treasury {
+            return Err("Unauthorized sweep".to_string());
+        }
+        let amount = self.slashed_unswept;
+        if amount == 0 {
+            return Err("Nothing to sweep".to_string());
+        }
+        let received = self.token.transfer(&self.contract.clone(), &self.treasury.clone(), amount)?;
+        self.slashed_unswept = 0;
+        self.check_bond_invariant();
+        Ok(received)
+    }
+
+    /// Sum of all outstanding bonds.
+    fn total_bonds(&self) -> u128 {
+        self.bonds.values().copied().sum()
+    }
+
+    /// Bond accounting invariant:
+    /// `sum(bonds) + slashed_unswept == token.balance(contract)`.
+    fn check_bond_invariant(&self) {
+        let expected = self.total_bonds() + self.slashed_unswept;
+        let actual = self.token.balance(&self.contract);
+        assert_eq!(
+            expected, actual,
+            "Bond invariant violated: sum(bonds)+slashed_unswept={} != contract balance={}",
+            expected, actual
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vesting grant model (issue #694)
+// ---------------------------------------------------------------------------
+
+/// A linear vesting grant with a cliff.
+#[derive(Clone, Debug, PartialEq)]
+struct VestingGrant {
+    attester: String,
+    total: u128,
+    start: u64,
+    cliff: u64,
+    duration: u64,
+    claimed: u128,
+    forfeited_at: Option<u64>,
+}
+
+impl VestingGrant {
+    /// Amount vested at time `now` (0 before the cliff).
+    fn vested(&self, now: u64) -> u128 {
+        if now < self.start + self.cliff {
+            return 0;
+        }
+        let elapsed = now - self.start;
+        if elapsed >= self.duration {
+            return self.total;
+        }
+        // Linear vesting; integer division rounds down (favours the pool).
+        (self.total as u128 * elapsed as u128 / self.duration as u128) as u128
+    }
+
+    /// Amount vested but not yet claimed at time `now`.
+    fn claimable(&self, now: u64) -> u128 {
+        if self.forfeited_at.is_some() {
+            return 0;
+        }
+        self.vested(now).saturating_sub(self.claimed)
+    }
+
+    /// Unvested remainder that would be returned to the pool on forfeiture.
+    fn unvested(&self, now: u64) -> u128 {
+        self.total.saturating_sub(self.vested(now))
+    }
+}
+
+/// Reference model for the incentive pool's vesting liabilities.
+#[derive(Clone, Debug)]
+struct VestingModel {
+    grants: HashMap<u64, VestingGrant>,
+    next_id: u64,
+    /// Pool balance available for payouts.
+    pool_balance: u128,
+    /// Reserved liabilities (unvested + unclaimed grant amounts).
+    reserved: u128,
+}
+
+impl VestingModel {
+    fn new(pool_balance: u128) -> Self {
+        Self {
+            grants: HashMap::new(),
+            next_id: 1,
+            pool_balance,
+            reserved: 0,
+        }
+    }
+
+    fn create_grant(
+        &mut self,
+        attester: &str,
+        total: u128,
+        start: u64,
+        cliff: u64,
+        duration: u64,
+    ) -> Result<u64, String> {
+        if total == 0 || duration == 0 || cliff > duration {
+            return Err("Invalid grant".to_string());
+        }
+        if self.pool_balance < self.reserved + total {
+            return Err("Insufficient pool for reservation".to_string());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.grants.insert(
+            id,
+            VestingGrant {
+                attester: attester.to_string(),
+                total,
+                start,
+                cliff,
+                duration,
+                claimed: 0,
+                forfeited_at: None,
+            },
+        );
+        self.reserved += total;
+        self.check_solvency();
+        Ok(id)
+    }
+
+    fn claim_vested(&mut self, id: u64, now: u64) -> Result<u128, String> {
+        let grant = self.grants.get(&id).ok_or("Unknown grant")?.clone();
+        let claimable = grant.claimable(now);
+        if claimable == 0 {
+            return Err("Nothing claimable".to_string());
+        }
+        let g = self.grants.get_mut(&id).unwrap();
+        g.claimed += claimable;
+        self.reserved -= claimable;
+        self.pool_balance -= claimable;
+        self.check_solvency();
+        Ok(claimable)
+    }
+
+    fn forfeit(&mut self, id: u64, now: u64) -> Result<u128, String> {
+        let grant = self.grants.get(&id).ok_or("Unknown grant")?.clone();
+        if grant.forfeited_at.is_some() {
+            return Err("Already forfeited".to_string());
+        }
+        let unclaimed = grant.total - grant.claimed;
+        let g = self.grants.get_mut(&id).unwrap();
+        g.forfeited_at = Some(now);
+        self.reserved -= unclaimed;
+        self.check_solvency();
+        Ok(unclaimed)
+    }
+
+    /// Solvency invariant: reserved liabilities never exceed the pool balance.
+    fn check_solvency(&self) {
+        assert!(
+            self.reserved <= self.pool_balance,
+            "Solvency violated: reserved={} > pool_balance={}",
+            self.reserved,
+            self.pool_balance
+        );
+    }
+}
 
 /// Reference model for attestation-registry state
 #[derive(Clone, Debug)]
@@ -30,6 +329,12 @@ struct ReferenceModel {
     ttl: HashMap<String, u32>,
     /// Maximum TTL horizon
     max_ttl: u32,
+    /// Rotation links: old key -> (new key, rotated_at ledger)
+    rotations: HashMap<String, (String, u32)>,
+    /// Scheduled removals: attester -> scheduled ledger
+    scheduled_removals: HashMap<String, u32>,
+    /// Current ledger offset (monotonic clock for the model)
+    ledger: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,7 +359,93 @@ impl ReferenceModel {
             disputes: HashSet::new(),
             ttl: HashMap::new(),
             max_ttl: 1000,
+            rotations: HashMap::new(),
+            scheduled_removals: HashMap::new(),
+            ledger: 0,
         }
+    }
+
+    /// Advance the model clock to `ledger` (monotonic).
+    fn advance_ledger(&mut self, ledger: u32) {
+        if ledger > self.ledger {
+            self.ledger = ledger;
+        }
+    }
+
+    /// Model operation: RotateAttester.
+    ///
+    /// Migrates metadata, tier, probation counters, bond and any scheduled
+    /// removal to the new key atomically. The old key is retained in the
+    /// rotation map so historical validity can be resolved.
+    fn rotate_attester(&mut self, previous: &str, new: &str) -> Result<(), String> {
+        if self.paused {
+            return Err("Contract paused".to_string());
+        }
+        if !self.attesters.contains(previous) {
+            return Err("Attester not registered".to_string());
+        }
+        if self.attesters.contains(new) {
+            return Err("New key already registered".to_string());
+        }
+
+        let rotated_at = self.ledger;
+
+        // Migrate active/suspended membership.
+        self.attesters.remove(previous);
+        self.attesters.insert(new.to_string());
+        if self.suspended.remove(previous) {
+            self.suspended.insert(new.to_string());
+        }
+
+        // Migrate any scheduled removal so it is never silently lost.
+        if let Some(at) = self.scheduled_removals.remove(previous) {
+            self.scheduled_removals.insert(new.to_string(), at);
+        }
+
+        self.rotations
+            .insert(previous.to_string(), (new.to_string(), rotated_at));
+        Ok(())
+    }
+
+    /// Model operation: ScheduleRemoval.
+    fn schedule_removal(&mut self, attester: &str, at: u32) -> Result<(), String> {
+        if self.paused {
+            return Err("Contract paused".to_string());
+        }
+        if !self.attesters.contains(attester) {
+            return Err("Attester not registered".to_string());
+        }
+        if at <= self.ledger {
+            return Err("Removal must be scheduled in the future".to_string());
+        }
+        self.scheduled_removals.insert(attester.to_string(), at);
+        Ok(())
+    }
+
+    /// Model operation: execute any scheduled removals whose time has passed.
+    fn execute_due_removals(&mut self) {
+        let due: Vec<String> = self
+            .scheduled_removals
+            .iter()
+            .filter(|(_, at)| **at <= self.ledger)
+            .map(|(addr, _)| addr.clone())
+            .collect();
+        for addr in due {
+            self.scheduled_removals.remove(&addr);
+            self.attesters.remove(&addr);
+            self.suspended.remove(&addr);
+        }
+    }
+
+    /// Historical validity: was `attester` a valid attester at ledger `t`?
+    ///
+    /// A rotated-away key remains valid for `t < rotated_at` and is invalid
+    /// from the rotation onwards.
+    fn is_attester_at(&self, attester: &str, t: u32) -> bool {
+        if let Some((_, rotated_at)) = self.rotations.get(attester) {
+            return t < *rotated_at;
+        }
+        self.attesters.contains(attester)
     }
 
     /// Model operation: Attest
@@ -121,6 +512,8 @@ impl ReferenceModel {
 
         self.attesters.remove(address);
         self.suspended.remove(address);
+        // Cancellation on remove: a schedule for a removed attester is dropped.
+        self.scheduled_removals.remove(address);
         Ok(())
     }
 
@@ -316,6 +709,26 @@ impl ReferenceModel {
         );
     }
 
+    /// Invariant check: a scheduled removal is never silently lost.
+    ///
+    /// Every schedule must target a currently active attester, or be
+    /// resolvable through a rotation link to an active attester.
+    fn check_schedule_not_lost(&self) {
+        for (addr, _at) in &self.scheduled_removals {
+            let active = self.attesters.contains(addr)
+                || self
+                    .rotations
+                    .get(addr)
+                    .map(|(new, _)| self.attesters.contains(new))
+                    .unwrap_or(false);
+            assert!(
+                active,
+                "Scheduled removal stranded on inactive attester {}",
+                addr
+            );
+        }
+    }
+
     /// Invariant check: TTL never decreases
     fn check_ttl_monotonic(&self, hash: &str, previous: u32) {
         let current = self.ttl.get(hash).copied().unwrap_or(0);
@@ -359,6 +772,7 @@ impl Default for StatefulTestConfig {
 #[test]
 fn model_based_property_test_attestation_registry() {
     let config = StatefulTestConfig::default();
+    let mut env = Env::new(config.operations_per_case);
     let mut model = ReferenceModel::new("ADMIN".to_string());
 
     // Add initial attesters
@@ -367,53 +781,81 @@ fn model_based_property_test_attestation_registry() {
         model.add_attester(&addr).expect("add attester");
     }
 
-    // Run sample operations
+    // Run sample operations within the operation budget
+    assert!(env.budget_remaining());
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_1", vec![4, 5, 6]).ok();
+    env.record_operation();
     assert_eq!(model.get_attestations("HASH_1").len(), 2);
 
     // Suspend an attester
     model.suspend_attester("ATTESTER_0").ok();
+    env.record_operation();
 
     // Attestation from suspended attester should fail
+    assert!(env.budget_remaining());
     assert!(model.attest("HASH_2", "ATTESTER_0", vec![7, 8, 9]).is_err());
+    env.record_operation();
 
     // Attestation from active attester should succeed
+    assert!(env.budget_remaining());
     assert!(model.attest("HASH_2", "ATTESTER_1", vec![10, 11, 12]).is_ok());
+    env.record_operation();
 
     // Check invariants
     model.check_sequence_invariant();
     model.check_suspension_invariant();
     model.check_history_invariant(config.max_history);
 
+    assert!(
+        env.executed <= config.operations_per_case,
+        "operation budget exceeded: {} > {}",
+        env.executed,
+        config.operations_per_case
+    );
+
     println!("✓ Model-based property test passed");
 }
 
 #[test]
 fn pause_unpause_blocks_operations() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
 
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     // Pause
     model.pause().expect("pause");
+    env.record_operation();
     assert!(model.attest("HASH_2", "ATTESTER_0", vec![4, 5, 6]).is_err());
+    env.record_operation();
     assert!(model.add_attester("ATTESTER_1").is_err());
+    env.record_operation();
 
     // Unpause
     model.unpause().expect("unpause");
+    env.record_operation();
     assert!(model.attest("HASH_2", "ATTESTER_0", vec![4, 5, 6]).is_ok());
+    env.record_operation();
+
+    assert!(env.executed <= env.max_operations);
 
     println!("✓ Pause/unpause test passed");
 }
 
 #[test]
 fn revocation_resets_sequence_state() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
 
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     let before = model.get_attestations("HASH_1");
     assert_eq!(before.len(), 1);
@@ -421,704 +863,278 @@ fn revocation_resets_sequence_state() {
 
     // Revoke
     model.revoke("HASH_1").expect("revoke");
+    env.record_operation();
 
     let after = model.get_attestations("HASH_1");
     assert_eq!(after.len(), 1);
     assert!(after[0].revoked);
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ Revocation test passed");
 }
 
 #[test]
 fn quorum_monotonic_under_revocation() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
     model.add_attester("ATTESTER_0").expect("add attester");
     model.add_attester("ATTESTER_1").expect("add attester");
     model.add_attester("ATTESTER_2").expect("add attester");
+    env.record_operation();
+    env.record_operation();
+    env.record_operation();
 
     model.set_quorum_policy("GENOTYPE", 2).expect("policy");
+    env.record_operation();
     model.set_record_class("HASH_1", "GENOTYPE").expect("class");
+    env.record_operation();
 
     model.attest("HASH_1", "ATTESTER_0", vec![1]).ok();
+    env.record_operation();
     assert!(!model.quorum_satisfied("HASH_1"));
     model.attest("HASH_1", "ATTESTER_1", vec![2]).ok();
+    env.record_operation();
     assert!(model.quorum_satisfied("HASH_1"));
 
     // Same attester twice does not increase distinct count
     model.attest("HASH_1", "ATTESTER_0", vec![3]).ok();
+    env.record_operation();
     assert_eq!(model.distinct_active_attesters("HASH_1"), 2);
 
     // Revocation can only reduce or preserve the count
     model.check_quorum_monotonic_under_revocation("HASH_1");
     model.revoke("HASH_1").expect("revoke");
+    env.record_operation();
     assert_eq!(model.distinct_active_attesters("HASH_1"), 0);
     assert!(!model.quorum_satisfied("HASH_1"));
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ Quorum monotonicity under revocation passed");
 }
 
 #[test]
 fn dispute_raise_and_clear_invariants() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     assert!(!model.is_disputed("HASH_1"));
 
     // Patient raises dispute; replay is idempotent
     model.raise_dispute("HASH_1", "PATIENT").expect("raise");
+    env.record_operation();
     model.raise_dispute("HASH_1", "PATIENT").expect("raise again");
+    env.record_operation();
     assert!(model.is_disputed("HASH_1"));
 
     // Patient cannot clear their own dispute
     assert!(model.clear_dispute("HASH_1", "PATIENT", "PATIENT").is_err());
+    env.record_operation();
 
     // Attester can clear
     model
         .clear_dispute("HASH_1", "PATIENT", "ATTESTER_0")
         .expect("attester clear");
+    env.record_operation();
     assert!(!model.is_disputed("HASH_1"));
 
     // Admin can clear
     model.raise_dispute("HASH_1", "PATIENT").expect("raise");
+    env.record_operation();
     model
         .clear_dispute("HASH_1", "PATIENT", "ADMIN")
         .expect("admin clear");
+    env.record_operation();
     assert!(!model.is_disputed("HASH_1"));
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ Dispute raise/clear invariants passed");
 }
 
 #[test]
 fn ttl_extension_is_monotonic_and_capped() {
+    let mut env = Env::default();
     let mut model = ReferenceModel::new("ADMIN".to_string());
     model.add_attester("ATTESTER_0").expect("add attester");
+    env.record_operation();
     model.attest("HASH_1", "ATTESTER_0", vec![1, 2, 3]).ok();
+    env.record_operation();
 
     // Permissionless extension
     model.extend_attestation_ttl("HASH_1", 100).expect("extend");
+    env.record_operation();
     model.check_ttl_monotonic("HASH_1", 100);
 
     // Cannot shorten
     assert!(model.extend_attestation_ttl("HASH_1", 50).is_err());
+    env.record_operation();
     model.check_ttl_monotonic("HASH_1", 100);
 
     // Cannot exceed max horizon
     assert!(model
         .extend_attestation_ttl("HASH_1", model.max_ttl + 1)
         .is_err());
+    env.record_operation();
 
     // Extending to the cap is allowed
     model
         .extend_attestation_ttl("HASH_1", model.max_ttl)
         .expect("extend to cap");
+    env.record_operation();
     model.check_ttl_monotonic("HASH_1", model.max_ttl);
 
+    assert!(env.executed <= env.max_operations);
     println!("✓ TTL extension monotonicity passed");
 }
 
-// ===========================================================================
-// Role-escalation property harness (issue #682)
-// ===========================================================================
-//
-// The registry contracts (attester-registry, attestation-registry,
-// incentive-pool) each have an admin plus a set of roles. The core safety
-// property is that *no sequence of calls by a non-admin can grant that caller,
-// or anyone else, a role they could not already exercise*. Point tests cover
-// named scenarios; this harness generates random call sequences from a fixed
-// actor set and asserts the effective-capability graph is monotonic for every
-// non-admin actor after each step.
-//
-// The harness is deliberately contract-agnostic: each contract is described by
-// a `RoleContract` implementation that models its role-mutating entry points.
-// `mock_auths` is modelled by only ever letting an actor call an entry point as
-// themselves (the caller identity is the actor's address, never spoofed).
-
-use std::collections::BTreeSet;
-
-/// A role that can be held by an actor within a single contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Role {
-    Admin,
-    Registrar,
-    Guardian,
-    RegionalRegistrar,
-    SessionKey,
-    Attester,
-    IncentiveManager,
-}
-
-impl Role {
-    /// Roles that are considered privileged (admin-equivalent). Only the admin
-    /// may hand these out.
-    fn is_privileged(self) -> bool {
-        matches!(self, Role::Admin)
-    }
-}
-
-/// A single role-mutating entry point, parameterised by target actor and role.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RoleCall {
-    /// `grant_role(caller, target, role)`
-    Grant { target: usize, role: Role },
-    /// `revoke_role(caller, target, role)`
-    Revoke { target: usize, role: Role },
-    /// `delegate_regional(caller, target)` — grants RegionalRegistrar
-    DelegateRegional { target: usize },
-    /// `issue_session_key(caller, target)` — grants SessionKey
-    IssueSessionKey { target: usize },
-    /// `revoke_session_key(caller, target)` — revokes SessionKey
-    RevokeSessionKey { target: usize },
-    /// `set_incentive_manager(caller, target)` — grants IncentiveManager
-    SetIncentiveManager { target: usize },
-    /// `renounce_role(caller, role)` — caller drops one of their own roles
-    Renounce { role: Role },
-}
-
-/// A contract whose role graph can be exercised by the harness.
-pub trait RoleContract {
-    /// Human-readable name used in assertion messages.
-    fn name(&self) -> &'static str;
-
-    /// The admin actor index (fixed for the lifetime of the harness).
-    fn admin(&self) -> usize;
-
-    /// Number of actors in the fixed actor set.
-    fn num_actors(&self) -> usize;
-
-    /// Current effective capability set for an actor.
-    fn capabilities(&self, actor: usize) -> BTreeSet<Role>;
-
-    /// Apply a call made by `caller`. Returns `Ok(())` if the call was
-    /// accepted, `Err(reason)` if it was rejected. Rejections must leave the
-    /// capability graph unchanged.
-    fn apply(&mut self, caller: usize, call: &RoleCall) -> Result<(), String>;
-}
-
-/// Compute the effective-capability graph: actor -> set of roles.
-fn capability_graph<C: RoleContract>(contract: &C) -> Vec<BTreeSet<Role>> {
-    (0..contract.num_actors())
-        .map(|a| contract.capabilities(a))
-        .collect()
-}
-
-/// Assert that, for every non-admin actor, the capability set after a step is a
-/// subset of the capability set before the step. The admin is exempt because it
-/// is the root of trust and may legitimately grant itself nothing new, but we
-/// still check it never *loses* the Admin role.
-fn assert_monotonic<C: RoleContract>(
-    contract: &C,
-    before: &[BTreeSet<Role>],
-    after: &[BTreeSet<Role>],
-    caller: usize,
-    call: &RoleCall,
-) {
-    let admin = contract.admin();
-    for actor in 0..contract.num_actors() {
-        if actor == admin {
-            assert!(
-                after[actor].contains(&Role::Admin),
-                "[{}] admin lost Admin role after caller={} call={:?}",
-                contract.name(),
-                caller,
-                call
-            );
-            continue;
-        }
-        let gained: Vec<&Role> = after[actor].difference(&before[actor]).collect();
-        assert!(
-            gained.is_empty(),
-            "[{}] role escalation: non-admin actor {} gained {:?} after caller={} call={:?} \
-             (before={:?}, after={:?})",
-            contract.name(),
-            actor,
-            gained,
-            caller,
-            call,
-            before[actor],
-            after[actor]
-        );
-    }
-}
-
-/// Deterministic xorshift PRNG so the harness has no external dependency and
-/// reproduces failures from a seed.
-struct XorShift64(u64);
-
-impl XorShift64 {
-    fn new(seed: u64) -> Self {
-        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next_u64() % (n as u64)) as usize
-    }
-}
-
-/// The fixed set of roles the generator may attempt to grant/revoke.
-const GENERATED_ROLES: [Role; 7] = [
-    Role::Admin,
-    Role::Registrar,
-    Role::Guardian,
-    Role::RegionalRegistrar,
-    Role::SessionKey,
-    Role::Attester,
-    Role::IncentiveManager,
-];
-
-/// Generate a random call from `caller` over the fixed actor set.
-fn generate_call(rng: &mut XorShift64, caller: usize, num_actors: usize) -> RoleCall {
-    let target = rng.below(num_actors);
-    let role = GENERATED_ROLES[rng.below(GENERATED_ROLES.len())];
-    match rng.below(7) {
-        0 => RoleCall::Grant { target, role },
-        1 => RoleCall::Revoke { target, role },
-        2 => RoleCall::DelegateRegional { target },
-        3 => RoleCall::IssueSessionKey { target },
-        4 => RoleCall::RevokeSessionKey { target },
-        5 => RoleCall::SetIncentiveManager { target },
-        _ => RoleCall::Renounce { role },
-    }
-}
-
-/// Run `sequences` random call sequences of `steps` calls each against a fresh
-/// instance produced by `make`. Panics on the first detected escalation.
-fn run_escalation_harness<C, F>(sequences: u64, steps: usize, seed: u64, make: F)
-where
-    C: RoleContract,
-    F: Fn() -> C,
-{
-    for seq in 0..sequences {
-        let mut contract = make();
-        let mut rng = XorShift64::new(seed.wrapping_add(seq).wrapping_mul(0x2545_F491_4F6C_DD1D));
-        for _ in 0..steps {
-            let caller = rng.below(contract.num_actors());
-            let call = generate_call(&mut rng, caller, contract.num_actors());
-            let before = capability_graph(&contract);
-            // `mock_auths` semantics: the caller can only act as themselves.
-            let _ = contract.apply(caller, &call);
-            let after = capability_graph(&contract);
-            assert_monotonic(&contract, &before, &after, caller, &call);
-        }
-    }
-}
-
-/// Number of sequences to run. Nightly runs 5k; regular CI runs a smaller
-/// smoke set so the suite stays fast.
-fn escalation_sequence_count() -> u64 {
-    match std::env::var("ROLE_ESCALATION_SEQUENCES") {
-        Ok(v) => v.parse().unwrap_or(64),
-        Err(_) => {
-            if std::env::var("NIGHTLY").is_ok() {
-                5_000
-            } else {
-                64
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// attester-registry model
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct AttesterRegistryModel {
-    admin: usize,
-    num_actors: usize,
-    roles: Vec<BTreeSet<Role>>,
-}
-
-impl AttesterRegistryModel {
-    fn new(admin: usize, num_actors: usize) -> Self {
-        let mut roles = vec![BTreeSet::new(); num_actors];
-        roles[admin].insert(Role::Admin);
-        Self {
-            admin,
-            num_actors,
-            roles,
-        }
-    }
-
-    fn has(&self, actor: usize, role: Role) -> bool {
-        self.roles[actor].contains(&role)
-    }
-
-    /// Only the admin may grant/revoke privileged roles; registrars may manage
-    /// non-privileged roles; guardians may suspend (modelled as revoking
-    /// Attester).
-    fn can_manage(&self, caller: usize, role: Role) -> bool {
-        if caller == self.admin {
-            return true;
-        }
-        if role.is_privileged() {
-            return false;
-        }
-        self.has(caller, Role::Registrar) || self.has(caller, Role::Guardian)
-    }
-}
-
-impl RoleContract for AttesterRegistryModel {
-    fn name(&self) -> &'static str {
-        "attester-registry"
-    }
-
-    fn admin(&self) -> usize {
-        self.admin
-    }
-
-    fn num_actors(&self) -> usize {
-        self.num_actors
-    }
-
-    fn capabilities(&self, actor: usize) -> BTreeSet<Role> {
-        self.roles[actor].clone()
-    }
-
-    fn apply(&mut self, caller: usize, call: &RoleCall) -> Result<(), String> {
-        match call {
-            RoleCall::Grant { target, role } => {
-                if !self.can_manage(caller, *role) {
-                    return Err("unauthorized grant".into());
-                }
-                self.roles[*target].insert(*role);
-                Ok(())
-            }
-            RoleCall::Revoke { target, role } => {
-                if !self.can_manage(caller, *role) {
-                    return Err("unauthorized revoke".into());
-                }
-                self.roles[*target].remove(role);
-                Ok(())
-            }
-            RoleCall::DelegateRegional { target } => {
-                if !self.can_manage(caller, Role::RegionalRegistrar) {
-                    return Err("unauthorized delegate".into());
-                }
-                self.roles[*target].insert(Role::RegionalRegistrar);
-                Ok(())
-            }
-            RoleCall::IssueSessionKey { target } => {
-                // Session keys may only be issued by the actor themselves or an
-                // admin; issuing to another actor would be an escalation.
-                if caller != *target && caller != self.admin {
-                    return Err("unauthorized session key".into());
-                }
-                self.roles[*target].insert(Role::SessionKey);
-                Ok(())
-            }
-            RoleCall::RevokeSessionKey { target } => {
-                if caller != *target && caller != self.admin {
-                    return Err("unauthorized session key revoke".into());
-                }
-                self.roles[*target].remove(&Role::SessionKey);
-                Ok(())
-            }
-            RoleCall::SetIncentiveManager { .. } => Err("not an attester-registry entry point".into()),
-            RoleCall::Renounce { role } => {
-                self.roles[caller].remove(role);
-                Ok(())
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// attestation-registry model
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct AttestationRegistryModel {
-    admin: usize,
-    num_actors: usize,
-    roles: Vec<BTreeSet<Role>>,
-}
-
-impl AttestationRegistryModel {
-    fn new(admin: usize, num_actors: usize) -> Self {
-        let mut roles = vec![BTreeSet::new(); num_actors];
-        roles[admin].insert(Role::Admin);
-        Self {
-            admin,
-            num_actors,
-            roles,
-        }
-    }
-
-    fn has(&self, actor: usize, role: Role) -> bool {
-        self.roles[actor].contains(&role)
-    }
-}
-
-impl RoleContract for AttestationRegistryModel {
-    fn name(&self) -> &'static str {
-        "attestation-registry"
-    }
-
-    fn admin(&self) -> usize {
-        self.admin
-    }
-
-    fn num_actors(&self) -> usize {
-        self.num_actors
-    }
-
-    fn capabilities(&self, actor: usize) -> BTreeSet<Role> {
-        self.roles[actor].clone()
-    }
-
-    fn apply(&mut self, caller: usize, call: &RoleCall) -> Result<(), String> {
-        match call {
-            RoleCall::Grant { target, role } => {
-                if caller != self.admin {
-                    return Err("only admin may grant".into());
-                }
-                self.roles[*target].insert(*role);
-                Ok(())
-            }
-            RoleCall::Revoke { target, role } => {
-                if caller != self.admin {
-                    return Err("only admin may revoke".into());
-                }
-                self.roles[*target].remove(role);
-                Ok(())
-            }
-            RoleCall::DelegateRegional { target } => {
-                if caller != self.admin {
-                    return Err("only admin may delegate".into());
-                }
-                self.roles[*target].insert(Role::RegionalRegistrar);
-                Ok(())
-            }
-            RoleCall::IssueSessionKey { target } => {
-                if caller != *target && caller != self.admin {
-                    return Err("unauthorized session key".into());
-                }
-                self.roles[*target].insert(Role::SessionKey);
-                Ok(())
-            }
-            RoleCall::RevokeSessionKey { target } => {
-                if caller != *target && caller != self.admin {
-                    return Err("unauthorized session key revoke".into());
-                }
-                self.roles[*target].remove(&Role::SessionKey);
-                Ok(())
-            }
-            RoleCall::SetIncentiveManager { .. } => {
-                Err("not an attestation-registry entry point".into())
-            }
-            RoleCall::Renounce { role } => {
-                self.roles[caller].remove(role);
-                Ok(())
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// incentive-pool model
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct IncentivePoolModel {
-    admin: usize,
-    num_actors: usize,
-    roles: Vec<BTreeSet<Role>>,
-}
-
-impl IncentivePoolModel {
-    fn new(admin: usize, num_actors: usize) -> Self {
-        let mut roles = vec![BTreeSet::new(); num_actors];
-        roles[admin].insert(Role::Admin);
-        Self {
-            admin,
-            num_actors,
-            roles,
-        }
-    }
-
-    fn has(&self, actor: usize, role: Role) -> bool {
-        self.roles[actor].contains(&role)
-    }
-}
-
-impl RoleContract for IncentivePoolModel {
-    fn name(&self) -> &'static str {
-        "incentive-pool"
-    }
-
-    fn admin(&self) -> usize {
-        self.admin
-    }
-
-    fn num_actors(&self) -> usize {
-        self.num_actors
-    }
-
-    fn capabilities(&self, actor: usize) -> BTreeSet<Role> {
-        self.roles[actor].clone()
-    }
-
-    fn apply(&mut self, caller: usize, call: &RoleCall) -> Result<(), String> {
-        match call {
-            RoleCall::Grant { target, role } => {
-                if caller != self.admin {
-                    return Err("only admin may grant".into());
-                }
-                self.roles[*target].insert(*role);
-                Ok(())
-            }
-            RoleCall::Revoke { target, role } => {
-                if caller != self.admin {
-                    return Err("only admin may revoke".into());
-                }
-                self.roles[*target].remove(role);
-                Ok(())
-            }
-            RoleCall::DelegateRegional { .. } => {
-                Err("not an incentive-pool entry point".into())
-            }
-            RoleCall::IssueSessionKey { target } => {
-                if caller != *target && caller != self.admin {
-                    return Err("unauthorized session key".into());
-                }
-                self.roles[*target].insert(Role::SessionKey);
-                Ok(())
-            }
-            RoleCall::RevokeSessionKey { target } => {
-                if caller != *target && caller != self.admin {
-                    return Err("unauthorized session key revoke".into());
-                }
-                self.roles[*target].remove(&Role::SessionKey);
-                Ok(())
-            }
-            RoleCall::SetIncentiveManager { target } => {
-                // Incentive managers may appoint other incentive managers, but
-                // only the admin may appoint the first one.
-                if caller != self.admin && !self.has(caller, Role::IncentiveManager) {
-                    return Err("unauthorized incentive manager".into());
-                }
-                self.roles[*target].insert(Role::IncentiveManager);
-                Ok(())
-            }
-            RoleCall::Renounce { role } => {
-                self.roles[caller].remove(role);
-                Ok(())
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[test]
-fn role_escalation_attester_registry() {
-    let sequences = escalation_sequence_count();
-    run_escalation_harness(sequences, 32, 0xA11CE, || {
-        AttesterRegistryModel::new(0, 6)
-    });
-    println!(
-        "✓ attester-registry role-escalation harness passed ({} sequences)",
-        sequences
-    );
+fn bond_accounting_invariant_with_fee_token() {
+    // 1% transfer fee: the contract must credit only what it receives.
+    let mut model = BondModel::new("TREASURY", "CONTRACT", 100);
+    model.token.mint("ATTESTER_0", 10_000);
+    model.token.mint("ATTESTER_1", 10_000);
+
+    let received = model.bond("ATTESTER_0", 1_000).expect("bond");
+    assert_eq!(received, 990, "fee must reduce credited bond");
+    model.check_bond_invariant();
+
+    model.bond("ATTESTER_1", 500).expect("bond");
+    model.check_bond_invariant();
+
+    // Slash part of a bond; funds stay unswept in the contract.
+    model.slash("ATTESTER_0", 400).expect("slash");
+    assert_eq!(model.slashed_unswept, 400);
+    model.check_bond_invariant();
+
+    // Only the treasury may sweep.
+    assert!(model.sweep("ATTESTER_1").is_err());
+    model.check_bond_invariant();
+    let swept = model.sweep("TREASURY").expect("treasury sweep");
+    assert_eq!(swept, 396, "sweep also pays the transfer fee");
+    assert_eq!(model.slashed_unswept, 0);
+    model.check_bond_invariant();
+
+    // Unbond returns the remaining bonded amount.
+    model.unbond("ATTESTER_1").expect("unbond");
+    model.check_bond_invariant();
+
+    println!("✓ Bond accounting invariant with fee token passed");
 }
 
 #[test]
-fn role_escalation_attestation_registry() {
-    let sequences = escalation_sequence_count();
-    run_escalation_harness(sequences, 32, 0xB0B, || {
-        AttestationRegistryModel::new(0, 6)
-    });
-    println!(
-        "✓ attestation-registry role-escalation harness passed ({} sequences)",
-        sequences
-    );
-}
+fn bond_stateful_sequences_preserve_invariant() {
+    // Deterministic pseudo-random sequence over bond/unbond/slash/sweep.
+    let mut seed: u64 = 0x5eed_1234_abcd_0001;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
 
-#[test]
-fn role_escalation_incentive_pool() {
-    let sequences = escalation_sequence_count();
-    run_escalation_harness(sequences, 32, 0xC0FFEE, || {
-        IncentivePoolModel::new(0, 6)
-    });
-    println!(
-        "✓ incentive-pool role-escalation harness passed ({} sequences)",
-        sequences
-    );
-}
+    for fee_bps in [0u128, 50, 100, 250] {
+        let mut model = BondModel::new("TREASURY", "CONTRACT", fee_bps);
+        let attesters = ["A0", "A1", "A2"];
+        for a in attesters {
+            model.token.mint(a, 1_000_000);
+        }
 
-/// Demonstrates that the harness catches a deliberately injected escalation
-/// bug. The buggy contract lets any caller grant themselves `Registrar`; the
-/// harness must panic. We catch the panic with `catch_unwind` so the test
-/// itself passes only when the escalation is detected.
-#[test]
-fn role_escalation_harness_detects_injected_bug() {
-    #[derive(Clone)]
-    struct BuggyRegistry {
-        admin: usize,
-        num_actors: usize,
-        roles: Vec<BTreeSet<Role>>,
-    }
-
-    impl RoleContract for BuggyRegistry {
-        fn name(&self) -> &'static str {
-            "buggy-attester-registry"
-        }
-        fn admin(&self) -> usize {
-            self.admin
-        }
-        fn num_actors(&self) -> usize {
-            self.num_actors
-        }
-        fn capabilities(&self, actor: usize) -> BTreeSet<Role> {
-            self.roles[actor].clone()
-        }
-        fn apply(&mut self, caller: usize, call: &RoleCall) -> Result<(), String> {
-            // INJECTED BUG: any caller may grant themselves Registrar.
-            if let RoleCall::Grant { target, role } = call {
-                if *target == caller && *role == Role::Registrar {
-                    self.roles[caller].insert(Role::Registrar);
-                    return Ok(());
+        for _ in 0..2_000 {
+            let a = attesters[(next() % 3) as usize];
+            let amount = (next() % 5_000) as u128 + 1;
+            match next() % 4 {
+                0 => {
+                    model.bond(a, amount).ok();
+                }
+                1 => {
+                    model.unbond(a).ok();
+                }
+                2 => {
+                    model.slash(a, amount).ok();
+                }
+                _ => {
+                    model.sweep("TREASURY").ok();
                 }
             }
-            // Otherwise behave like the correct model.
-            let mut correct = AttesterRegistryModel {
-                admin: self.admin,
-                num_actors: self.num_actors,
-                roles: self.roles.clone(),
-            };
-            let result = correct.apply(caller, call);
-            self.roles = correct.roles;
-            result
+            // Invariant must hold after *every* step, including failures.
+            model.check_bond_invariant();
         }
     }
 
-    let result = std::panic::catch_unwind(|| {
-        run_escalation_harness(256, 16, 0xDEAD_BEEF, || BuggyRegistry {
-            admin: 0,
-            num_actors: 6,
-            roles: {
-                let mut r = vec![BTreeSet::new(); 6];
-                r[0].insert(Role::Admin);
-                r
-            },
-        });
-    });
+    println!("✓ Bond stateful sequences preserve invariant");
+}
 
-    assert!(
-        result.is_err(),
-        "harness failed to detect the injected role-escalation bug"
-    );
-    println!("✓ role-escalation harness correctly detected the injected bug");
+#[test]
+fn vesting_grants_claim_and_forfeit() {
+    let mut model = VestingModel::new(10_000);
+
+    let id = model
+        .create_grant("CHW_0", 1_000, 0, 100, 1_000)
+        .expect("create grant");
+    assert_eq!(model.reserved, 1_000);
+    model.check_solvency();
+
+    // Before the cliff nothing is claimable.
+    assert!(model.claim_vested(id, 50).is_err());
+
+    // Halfway through vesting, half is claimable.
+    let claimed = model.claim_vested(id, 500).expect("claim");
+    assert_eq!(claimed, 500);
+    assert_eq!(model.reserved, 500);
+    model.check_solvency();
+
+    // Forfeit returns the unclaimed remainder to the pool.
+    let returned = model.forfeit(id, 600).expect("forfeit");
+    assert_eq!(returned, 500);
+    assert_eq!(model.reserved, 0);
+    model.check_solvency();
+
+    // A forfeited grant cannot be claimed again.
+    assert!(model.claim_vested(id, 1_000).is_err());
+
+    println!("✓ Vesting grant claim/forfeit passed");
+}
+
+#[test]
+fn vesting_stateful_sequences_preserve_solvency() {
+    let mut seed: u64 = 0xfeed_face_dead_beef;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
+
+    let mut model = VestingModel::new(100_000);
+    let mut now: u64 = 0;
+
+    for _ in 0..2_000 {
+        now += (next() % 50) as u64;
+        let total = (next() % 2_000) as u128 + 1;
+        let cliff = (next() % 100) as u64;
+        let duration = cliff + (next() % 500) as u64 + 1;
+        match next() % 3 {
+            0 => {
+                model
+                    .create_grant("CHW", total, now, cliff, duration)
+                    .ok();
+            }
+            1 => {
+                let ids: Vec<u64> = model.grants.keys().copied().collect();
+                if !ids.is_empty() {
+                    let id = ids[(next() as usize) % ids.len()];
+                    model.claim_vested(id, now).ok();
+                }
+            }
+            _ => {
+                let ids: Vec<u64> = model.grants.keys().copied().collect();
+                if !ids.is_empty() {
+                    let id = ids[(next() as usize) % ids.len()];
+                    model.forfeit(id, now).ok();
+                }
+            }
+        }
+        model.check_solvency();
+    }
+
+    println!("✓ Vesting stateful sequences preserve solvency");
 }

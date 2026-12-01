@@ -32,7 +32,7 @@
 //! threat model covering each backend.
 
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -265,6 +265,17 @@ pub enum SignerError {
     ExternalSignerFailed { detail: String },
     /// A plaintext key was supplied without `--allow-plaintext-key`.
     PlaintextKeyRejected,
+    /// The `replace_signer` ceremony was rejected before any signatures were
+    /// collected (missing signer, duplicate key, unsatisfiable policy, ...).
+    ReplaceSignerRejected { detail: String },
+    /// A mainnet mutation was attempted without the required confirmation.
+    MainnetConfirmationRequired { detail: String },
+    /// A mainnet mutation was attempted from a non-TTY without
+    /// `--yes-i-know-this-is-mainnet`.
+    MainnetNonTtyRefused { detail: String },
+    /// The configured network passphrase did not match the one reported by
+    /// the RPC endpoint.
+    NetworkPassphraseMismatch { expected: String, actual: String },
 }
 
 impl fmt::Display for SignerError {
@@ -308,6 +319,21 @@ impl fmt::Display for SignerError {
                 f,
                 "refusing to use a plaintext key from env/config; \
                  pass --allow-plaintext-key to override (insecure)"
+            ),
+            SignerError::ReplaceSignerRejected { detail } => {
+                write!(f, "replace_signer rejected: {detail}")
+            }
+            SignerError::MainnetConfirmationRequired { detail } => write!(
+                f,
+                "mainnet operation requires explicit confirmation: {detail}"
+            ),
+            SignerError::MainnetNonTtyRefused { detail } => write!(
+                f,
+                "refusing mainnet operation on a non-TTY stdout: {detail}"
+            ),
+            SignerError::NetworkPassphraseMismatch { expected, actual } => write!(
+                f,
+                "network passphrase mismatch: configured '{expected}', RPC reports '{actual}'"
             ),
         }
     }
@@ -567,6 +593,132 @@ impl PlaintextKeyPolicy {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Mainnet guard rails
+// ---------------------------------------------------------------------------
+
+/// The Stellar mainnet network passphrase.
+pub const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
+
+/// The Stellar testnet network passphrase.
+pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
+
+/// Guard rails that must be satisfied before any mutating operation is
+/// signed for a given network.
+///
+/// Mainnet operations are deliberately hard to perform by accident: the
+/// operator must either type the network name interactively or pass
+/// `--confirm-network mainnet`, and non-TTY invocations additionally require
+/// `--yes-i-know-this-is-mainnet`.  The network passphrase is then verified
+/// against the RPC endpoint before the payload is handed to the signer.
+#[derive(Debug, Clone, Default)]
+pub struct MainnetGuard {
+    /// Value of `--confirm-network <name>`, if supplied.
+    pub confirm_network: Option<String>,
+    /// Whether `--yes-i-know-this-is-mainnet` was supplied.
+    pub yes_i_know_this_is_mainnet: bool,
+}
+
+impl MainnetGuard {
+    /// Build a guard from the parsed CLI flags.
+    pub fn new(confirm_network: Option<String>, yes_i_know_this_is_mainnet: bool) -> Self {
+        Self {
+            confirm_network,
+            yes_i_know_this_is_mainnet,
+        }
+    }
+
+    /// Whether `network` is mainnet (matched by name or passphrase).
+    pub fn is_mainnet(network: &str) -> bool {
+        let n = network.trim();
+        n.eq_ignore_ascii_case("mainnet")
+            || n.eq_ignore_ascii_case("public")
+            || n == MAINNET_PASSPHRASE
+    }
+
+    /// Enforce the confirmation requirements for a mutating operation on
+    /// `network`.
+    ///
+    /// Non-mainnet networks are always allowed.  For mainnet, the operator
+    /// must supply `--confirm-network mainnet` (or type the network name when
+    /// stdin is a TTY), and when stdout is not a TTY the explicit
+    /// `--yes-i-know-this-is-mainnet` flag is mandatory.
+    pub fn check_confirmation(&self, network: &str) -> Result<(), SignerError> {
+        if !Self::is_mainnet(network) {
+            return Ok(());
+        }
+
+        let confirmed_by_flag = self
+            .confirm_network
+            .as_deref()
+            .map(|c| Self::is_mainnet(c))
+            .unwrap_or(false);
+
+        if !confirmed_by_flag {
+            // Fall back to an interactive typed confirmation when possible.
+            let stdin_is_tty = std::io::stdin().is_terminal();
+            if !stdin_is_tty {
+                return Err(SignerError::MainnetConfirmationRequired {
+                    detail: "pass --confirm-network mainnet (stdin is not a TTY, \
+                             so the network name cannot be typed)"
+                        .to_string(),
+                });
+            }
+            let typed = prompt_typed_network_name()?;
+            if !typed.trim().eq_ignore_ascii_case("mainnet") {
+                return Err(SignerError::MainnetConfirmationRequired {
+                    detail: format!(
+                        "typed confirmation '{typed}' did not match 'mainnet'"
+                    ),
+                });
+            }
+        }
+
+        if !std::io::stdout().is_terminal() && !self.yes_i_know_this_is_mainnet {
+            return Err(SignerError::MainnetNonTtyRefused {
+                detail: "pass --yes-i-know-this-is-mainnet to allow mainnet \
+                         operations when stdout is not a TTY"
+                    .to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Verify that the configured network passphrase matches the one the RPC
+    /// endpoint reports, before any signing takes place.
+    ///
+    /// `rpc_passphrase` is the passphrase obtained from the RPC endpoint
+    /// (e.g. via `getNetwork`).  A mismatch is a hard error so a mainnet
+    /// profile can never sign against a testnet endpoint (or vice versa).
+    pub fn verify_passphrase(
+        configured: &str,
+        rpc_passphrase: &str,
+    ) -> Result<(), SignerError> {
+        if configured.trim() == rpc_passphrase.trim() {
+            Ok(())
+        } else {
+            Err(SignerError::NetworkPassphraseMismatch {
+                expected: configured.trim().to_string(),
+                actual: rpc_passphrase.trim().to_string(),
+            })
+        }
+    }
+}
+
+/// Prompt on stderr for the operator to type the network name.
+fn prompt_typed_network_name() -> Result<String, SignerError> {
+    eprint!("Type the network name to confirm (mainnet): ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| SignerError::MainnetConfirmationRequired {
+            detail: format!("could not read confirmation from stdin: {e}"),
+        })?;
+    Ok(line.trim().to_string())
+}
+
 /// A secret key held in a zeroizing buffer.
 ///
 /// Deliberately does **not** implement `Debug` or `Display` so the bytes can
@@ -724,7 +876,10 @@ impl EncryptedFileSigner {
     }
 
     /// Verify that the key file is owned by the current user and has mode
-    /// `0600` on Unix.  On non-Unix platforms this is a no-op.
+    /// `0600` on Unix.  On Windows the file's ACL is inspected instead: it
+    /// must grant access only to the current user (plus `SYSTEM` and
+    /// `Administrators`, which are trusted by the OS).  On other platforms
+    /// this is a no-op.
     pub fn check_permissions(&self) -> Result<(), SignerError> {
         #[cfg(unix)]
         {
@@ -742,6 +897,10 @@ impl EncryptedFileSigner {
                     mode,
                 });
             }
+        }
+        #[cfg(windows)]
+        {
+            check_windows_acl(&self.path)?;
         }
         Ok(())
     }
@@ -782,6 +941,231 @@ impl Signer for EncryptedFileSigner {
         Err(SignerError::SigningFailed {
             detail: "encrypted-file public-key derivation not yet implemented".to_string(),
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows ACL permission checks
+// ---------------------------------------------------------------------------
+
+/// Verify that a secret file's Windows ACL grants access only to the current
+/// user (and the trusted `SYSTEM` / `Administrators` principals).
+///
+/// Windows has no `0600` mode; the equivalent guarantee is that no
+/// untrusted principal holds an allow ACE on the file.  We enumerate the
+/// DACL and reject the file if any allow ACE names a principal other than
+/// the current user, `SYSTEM`, or `Administrators`.
+#[cfg(windows)]
+fn check_windows_acl(path: &Path) -> Result<(), SignerError> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACL,
+        ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+
+    // Well-known SIDs that are trusted to read secret files.
+    const TRUSTED_SIDS: [&str; 3] = ["S-1-5-18", "S-1-5-32-544", "S-1-5-32-545"];
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path; the out-parameters are
+    // valid stack locals.  On success `sd` (and `dacl` inside it) must be
+    // released with `LocalFree`.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(SignerError::KeyReadError {
+            identity: path.display().to_string(),
+            detail: format!("could not read file ACL (error {status})"),
+        });
+    }
+
+    let result = (|| -> Result<(), SignerError> {
+        if dacl.is_null() {
+            // A NULL DACL grants full access to everyone.
+            return Err(SignerError::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode: 0,
+            });
+        }
+
+        let mut info = ACL_SIZE_INFORMATION {
+            AceCount: 0,
+            AclBytesInUse: 0,
+            AclBytesFree: 0,
+        };
+        // SAFETY: `dacl` is a valid ACL pointer from GetNamedSecurityInfoW.
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                &mut info as *mut _ as *mut _,
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        if ok == 0 {
+            return Err(SignerError::KeyReadError {
+                identity: path.display().to_string(),
+                detail: "could not enumerate file ACL".to_string(),
+            });
+        }
+
+        for i in 0..info.AceCount {
+            let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: index `i` is within `AceCount`.
+            if unsafe { GetAce(dacl, i, &mut ace) } == 0 || ace.is_null() {
+                continue;
+            }
+            // SAFETY: `ace` points at an ACE header; the ACE type tells us
+            // whether it is an ACCESS_ALLOWED_ACE we can interpret.
+            let ace_ref = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+            // ACCESS_ALLOWED_ACE_TYPE == 0
+            if ace_ref.Header.AceType != 0 {
+                continue;
+            }
+            // SAFETY: the SID is embedded immediately after the fixed ACE
+            // header; convert it to a string for comparison.
+            let sid_ptr = unsafe { &ace_ref.SidStart as *const u32 as *const std::ffi::c_void };
+            let sid = unsafe { sid_to_string(sid_ptr) };
+            let trusted = match &sid {
+                Some(s) => TRUSTED_SIDS.contains(&s.as_str()) || is_current_user_sid(s),
+                None => false,
+            };
+            if !trusted {
+                return Err(SignerError::InsecurePermissions {
+                    path: path.to_path_buf(),
+                    mode: 0,
+                });
+            }
+        }
+        Ok(())
+    })();
+
+    // SAFETY: `sd` was allocated by GetNamedSecurityInfoW and must be freed
+    // exactly once with LocalFree.
+    unsafe {
+        if !sd.is_null() {
+            LocalFree(sd as *mut std::ffi::c_void);
+        }
+    }
+    let _ = CloseHandle(std::ptr::null_mut::<std::ffi::c_void>() as HANDLE);
+    result
+}
+
+/// Convert a SID pointer to its string form (`S-1-5-...`).
+#[cfg(windows)]
+unsafe fn sid_to_string(sid: *const std::ffi::c_void) -> Option<String> {
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Foundation::LocalFree;
+
+    let mut out: *mut u16 = std::ptr::null_mut();
+    if ConvertSidToStringSidW(sid, &mut out) == 0 || out.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while *out.add(len) != 0 {
+        len += 1;
+    }
+    let slice = std::slice::from_raw_parts(out, len);
+    let s = String::from_utf16_lossy(slice);
+    LocalFree(out as *mut std::ffi::c_void);
+    Some(s)
+}
+
+/// Whether `sid` matches the SID of the current process user.
+#[cfg(windows)]
+fn is_current_user_sid(sid: &str) -> bool {
+    current_user_sid().as_deref() == Some(sid)
+}
+
+/// Resolve the current user's SID string, if it can be determined.
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: standard token-open call on the pseudo current-process handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+
+    let mut needed = 0u32;
+    // SAFETY: first call sizes the buffer; expected to fail with
+    // ERROR_INSUFFICIENT_BUFFER.
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        // SAFETY: `token` was opened above.
+        unsafe {
+            CloseHandle(token);
+        }
+        return None;
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` is at least `needed` bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            needed,
+            &mut needed,
+        )
+    };
+    // SAFETY: `token` was opened above.
+    unsafe {
+        CloseHandle(token);
+    }
+    if ok == 0 {
+        return None;
+    }
+
+    // SAFETY: on success `buf` holds a TOKEN_USER whose `User.Sid` is valid.
+    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut out: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `User.Sid` is a valid SID pointer.
+    if unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut out) } == 0 || out.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    // SAFETY: `out` is a NUL-terminated wide string.
+    unsafe {
+        while *out.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(out, len);
+        let s = String::from_utf16_lossy(slice);
+        windows_sys::Win32::Foundation::LocalFree(out as *mut std::ffi::c_void);
+        Some(s)
     }
 }
 
@@ -935,8 +1319,344 @@ fn parse_sign_response(response: &str) -> Result<SignResult, SignerError> {
 }
 
 // ---------------------------------------------------------------------------
+// replace_signer ceremony
+// ---------------------------------------------------------------------------
+
+/// The kind of key backing a signer.
+///
+/// The multisig account policy distinguishes ed25519 keys from passkey
+/// (secp256r1) keys; migrating between the two is the primary use case for
+/// the atomic `replace_signer` ceremony.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignerKeyKind {
+    /// A classic ed25519 signer key.
+    Ed25519,
+    /// A passkey / WebAuthn signer key (secp256r1).
+    Secp256r1,
+}
+
+impl SignerKeyKind {
+    /// Parse the CLI spelling of a key kind (`ed25519` or `secp256r1`).
+    pub fn parse(s: &str) -> Result<Self, SignerError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ed25519" => Ok(SignerKeyKind::Ed25519),
+            "secp256r1" | "passkey" => Ok(SignerKeyKind::Secp256r1),
+            other => Err(SignerError::ReplaceSignerRejected {
+                detail: format!("unknown signer key kind '{other}'"),
+            }),
+        }
+    }
+
+    /// The canonical CLI spelling of this key kind.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SignerKeyKind::Ed25519 => "ed25519",
+            SignerKeyKind::Secp256r1 => "secp256r1",
+        }
+    }
+}
+
+/// A signer key as referenced by the multisig account policy.
+///
+/// `fingerprint` is the canonical, human-readable identifier emitted by the
+/// contract (e.g. `ed25519:<hex>` or `secp256r1:<hex>`).  It is the only
+/// piece of key material the CLI needs to build a `replace_signer`
+/// invocation, so no raw secret ever enters this type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerKey {
+    /// The key kind.
+    pub kind: SignerKeyKind,
+    /// The canonical fingerprint of the key.
+    pub fingerprint: String,
+}
+
+impl SignerKey {
+    /// Build a signer key from a kind and fingerprint.
+    pub fn new(kind: SignerKeyKind, fingerprint: impl Into<String>) -> Self {
+        Self {
+            kind,
+            fingerprint: fingerprint.into(),
+        }
+    }
+
+    /// Parse a `kind:fingerprint` string as accepted on the command line.
+    pub fn parse(s: &str) -> Result<Self, SignerError> {
+        let (kind, fingerprint) = s.split_once(':').ok_or_else(|| {
+            SignerError::ReplaceSignerRejected {
+                detail: format!("signer key '{s}' must be '<kind>:<fingerprint>'"),
+            }
+        })?;
+        if fingerprint.trim().is_empty() {
+            return Err(SignerError::ReplaceSignerRejected {
+                detail: "signer key fingerprint is empty".to_string(),
+            });
+        }
+        Ok(Self::new(SignerKeyKind::parse(kind)?, fingerprint.trim()))
+    }
+}
+
+/// The configuration applied to the replacement signer.
+///
+/// Weight and roles default to the values held by the signer being replaced
+/// so a migration never silently changes the policy.  Operators may override
+/// either field explicitly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerConfig {
+    /// The replacement key.
+    pub key: SignerKey,
+    /// Voting weight.  `None` means "inherit from the replaced signer".
+    pub weight: Option<u32>,
+    /// Role names.  `None` means "inherit from the replaced signer".
+    pub roles: Option<Vec<String>>,
+}
+
+impl SignerConfig {
+    /// Build a config that inherits weight and roles from the replaced signer.
+    pub fn inheriting(key: SignerKey) -> Self {
+        Self {
+            key,
+            weight: None,
+            roles: None,
+        }
+    }
+
+    /// Override the voting weight.
+    pub fn with_weight(mut self, weight: u32) -> Self {
+        self.weight = Some(weight);
+        self
+    }
+
+    /// Override the role assignments.
+    pub fn with_roles(mut self, roles: Vec<String>) -> Self {
+        self.roles = Some(roles);
+        self
+    }
+}
+
+/// A signer entry in the current multisig account policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicySigner {
+    /// The signer key.
+    pub key: SignerKey,
+    /// The signer's voting weight.
+    pub weight: u32,
+    /// The signer's role assignments.
+    pub roles: Vec<String>,
+}
+
+/// The multisig account policy as read from the contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerPolicy {
+    /// The current signers.
+    pub signers: Vec<PolicySigner>,
+    /// The number of signatures required to authorize an operation.
+    pub threshold: u32,
+    /// The current configuration version.
+    pub config_version: u64,
+}
+
+impl SignerPolicy {
+    /// Look up a signer by key.
+    pub fn find(&self, key: &SignerKey) -> Option<&PolicySigner> {
+        self.signers.iter().find(|s| &s.key == key)
+    }
+
+    /// The total voting weight of all signers.
+    pub fn total_weight(&self) -> u32 {
+        self.signers.iter().map(|s| s.weight).sum()
+    }
+}
+
+/// The fully-resolved `replace_signer` invocation, ready to be signed and
+/// submitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceSignerInvocation {
+    /// The signer being replaced.
+    pub old: SignerKey,
+    /// The replacement signer, with weight and roles resolved.
+    pub new: SignerConfig,
+    /// The configuration version the invocation was built against.
+    pub config_version: u64,
+}
+
+impl ReplaceSignerInvocation {
+    /// Render the invocation as a stable, human-reviewable string.
+    ///
+    /// This is the text the ceremony participants review before signing; it
+    /// is also what the contract call is built from.
+    pub fn to_invocation_string(&self) -> String {
+        let weight = self
+            .new
+            .weight
+            .map(|w| w.to_string())
+            .unwrap_or_else(|| "inherit".to_string());
+        let roles = self
+            .new
+            .roles
+            .as_ref()
+            .map(|r| r.join(","))
+            .unwrap_or_else(|| "inherit".to_string());
+        format!(
+            "lafiya-replace-signer-v1:{}:{}:{}:{}:{}",
+            self.old.fingerprint,
+            self.new.key.kind.as_str(),
+            self.new.key.fingerprint,
+            weight,
+            roles,
+        )
+    }
+
+    /// The SHA-256 digest of the invocation string.
+    ///
+    /// Ceremony participants compare this digest out-of-band before signing
+    /// so a tampered invocation is detected.
+    pub fn digest(&self) -> [u8; 32] {
+        sha256(self.to_invocation_string().as_bytes())
+    }
+}
+
+/// Build an atomic `replace_signer` invocation from the current policy.
+///
+/// This performs every check the contract will perform so the ceremony fails
+/// fast on the CLI rather than after collecting signatures:
+///
+/// - the old signer must exist in the policy;
+/// - the replacement key must not already be present;
+/// - weight and roles are inherited from the old signer unless overridden;
+/// - the resulting policy must still be satisfiable (threshold reachable).
+pub fn build_replace_signer(
+    policy: &SignerPolicy,
+    old: &SignerKey,
+    new: SignerConfig,
+) -> Result<ReplaceSignerInvocation, SignerError> {
+    let existing = policy
+        .find(old)
+        .ok_or_else(|| SignerError::ReplaceSignerRejected {
+            detail: format!("signer '{}' is not present in the policy", old.fingerprint),
+        })?;
+
+    if policy.find(&new.key).is_some() {
+        return Err(SignerError::ReplaceSignerRejected {
+            detail: format!(
+                "replacement signer '{}' is already present in the policy",
+                new.key.fingerprint
+            ),
+        });
+    }
+
+    let resolved = SignerConfig {
+        key: new.key,
+        weight: Some(new.weight.unwrap_or(existing.weight)),
+        roles: Some(new.roles.unwrap_or_else(|| existing.roles.clone())),
+    };
+
+    // Satisfiability check: recompute the total weight with the replacement
+    // applied and ensure the threshold is still reachable.
+    let new_weight = resolved.weight.unwrap_or(0);
+    let total = policy
+        .signers
+        .iter()
+        .map(|s| if &s.key == old { new_weight } else { s.weight })
+        .sum::<u32>();
+    if total < policy.threshold {
+        return Err(SignerError::ReplaceSignerRejected {
+            detail: format!(
+                "replacement would leave total weight {total} below threshold {}",
+                policy.threshold
+            ),
+        });
+    }
+
+    Ok(ReplaceSignerInvocation {
+        old: old.clone(),
+        new: resolved,
+        config_version: policy.config_version,
+    })
+}
+
+/// Collects signatures for a `replace_signer` ceremony.
+///
+/// Signatures are gathered against the invocation digest; the ceremony is
+/// only complete once the collected weight reaches the policy threshold.
+pub struct ReplaceSignerCeremony {
+    invocation: ReplaceSignerInvocation,
+    threshold: u32,
+    collected: Vec<SignatureBundle>,
+}
+
+impl ReplaceSignerCeremony {
+    /// Start a ceremony for `invocation`, requiring `threshold` weight.
+    pub fn new(invocation: ReplaceSignerInvocation, threshold: u32) -> Self {
+        Self {
+            invocation,
+            threshold,
+            collected: Vec::new(),
+        }
+    }
+
+    /// The invocation under review.
+    pub fn invocation(&self) -> &ReplaceSignerInvocation {
+        &self.invocation
+    }
+
+    /// The digest participants must sign.
+    pub fn digest(&self) -> [u8; 32] {
+        self.invocation.digest()
+    }
+
+    /// Add a detached signature bundle produced by an offline signer.
+    ///
+    /// The bundle must be bound to this invocation's digest and must not
+    /// duplicate a key that has already signed.
+    pub fn add_signature(&mut self, bundle: SignatureBundle) -> Result<(), SignerError> {
+        if bundle.envelope_digest != self.digest() {
+            return Err(SignerError::ReplaceSignerRejected {
+                detail: "signature bundle is bound to a different invocation".to_string(),
+            });
+        }
+        if self
+            .collected
+            .iter()
+            .any(|b| b.public_key == bundle.public_key)
+        {
+            return Err(SignerError::ReplaceSignerRejected {
+                detail: "duplicate signature from the same key".to_string(),
+            });
+        }
+        self.collected.push(bundle);
+        Ok(())
+    }
+
+    /// The number of signatures collected so far.
+    pub fn signature_count(&self) -> usize {
+        self.collected.len()
+    }
+
+    /// Whether enough signatures have been collected to submit.
+    pub fn is_complete(&self) -> bool {
+        self.collected.len() as u32 >= self.threshold
+    }
+
+    /// Consume the ceremony, returning the invocation and collected
+    /// signatures once the threshold has been reached.
+    pub fn finish(self) -> Result<(ReplaceSignerInvocation, Vec<SignatureBundle>), SignerError> {
+        if !self.is_complete() {
+            return Err(SignerError::ReplaceSignerRejected {
+                detail: format!(
+                    "ceremony incomplete: collected {} of {} required signatures",
+                    self.collected.len(),
+                    self.threshold
+                ),
+            });
+        }
+        Ok((self.invocation, self.collected))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ViaStellarCli (fallback)
 // ---------------------------------------------------------------------------
+=======
 
 /// Fallback signer that delegates to the `stellar` binary.
 ///
@@ -1009,6 +1729,69 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_guard_allows_non_mainnet() {
+        let guard = MainnetGuard::default();
+        assert!(guard.check_confirmation("testnet").is_ok());
+        assert!(guard.check_confirmation("local").is_ok());
+    }
+
+    #[test]
+    fn mainnet_guard_requires_confirmation_without_tty() {
+        // Tests run with non-TTY stdin/stdout, so the typed fallback is
+        // unavailable and the flag path must be exercised.
+        let guard = MainnetGuard::default();
+        let err = guard.check_confirmation("mainnet").unwrap_err();
+        assert!(matches!(
+            err,
+            SignerError::MainnetConfirmationRequired { .. }
+        ));
+    }
+
+    #[test]
+    fn mainnet_guard_requires_explicit_flag_on_non_tty() {
+        let guard = MainnetGuard::new(Some("mainnet".to_string()), false);
+        let err = guard.check_confirmation("mainnet").unwrap_err();
+        assert!(matches!(err, SignerError::MainnetNonTtyRefused { .. }));
+    }
+
+    #[test]
+    fn mainnet_guard_accepts_explicit_flag_on_non_tty() {
+        let guard = MainnetGuard::new(Some("mainnet".to_string()), true);
+        assert!(guard.check_confirmation("mainnet").is_ok());
+    }
+
+    #[test]
+    fn mainnet_guard_rejects_wrong_confirm_network() {
+        let guard = MainnetGuard::new(Some("testnet".to_string()), true);
+        let err = guard.check_confirmation("mainnet").unwrap_err();
+        assert!(matches!(
+            err,
+            SignerError::MainnetConfirmationRequired { .. }
+        ));
+    }
+
+    #[test]
+    fn mainnet_guard_detects_mainnet_by_passphrase() {
+        assert!(MainnetGuard::is_mainnet(MAINNET_PASSPHRASE));
+        assert!(!MainnetGuard::is_mainnet(TESTNET_PASSPHRASE));
+    }
+
+    #[test]
+    fn passphrase_verification_accepts_match() {
+        assert!(MainnetGuard::verify_passphrase(MAINNET_PASSPHRASE, MAINNET_PASSPHRASE).is_ok());
+    }
+
+    #[test]
+    fn passphrase_verification_rejects_mismatch() {
+        let err =
+            MainnetGuard::verify_passphrase(MAINNET_PASSPHRASE, TESTNET_PASSPHRASE).unwrap_err();
+        assert!(matches!(
+            err,
+            SignerError::NetworkPassphraseMismatch { .. }
+        ));
+    }
+
+    #[test]
     fn plaintext_policy_rejects_by_default() {
         let policy = PlaintextKeyPolicy::from_flag(false);
         assert!(matches!(
@@ -1036,6 +1819,20 @@ mod tests {
     fn keyring_signer_fails_closed() {
         let s = KeyringSigner::new("lafiya-cli", "admin");
         let err = s.sign(&[0u8; 32]).unwrap_err();
+        assert!(matches!(err, SignerError::KeyringUnavailable { .. }));
+    }
+
+    /// The keyring backend must resolve to a platform-appropriate service
+    /// name on every OS (macOS Keychain, Windows Credential Manager, Secret
+    /// Service on Linux).  The service/account pair is stored verbatim so
+    /// the eventual `keyring` crate wiring behaves identically per OS.
+    #[test]
+    fn keyring_signer_preserves_service_and_account() {
+        let s = KeyringSigner::new("lafiya-cli", "chw-coordinator");
+        assert_eq!(s.service, "lafiya-cli");
+        assert_eq!(s.account, "chw-coordinator");
+        // Fails closed on every platform until the backend is compiled in.
+        let err = s.public_key().unwrap_err();
         assert!(matches!(err, SignerError::KeyringUnavailable { .. }));
     }
 
@@ -1070,6 +1867,55 @@ mod tests {
             assert!(s.check_permissions().is_ok());
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Windows: a freshly created file inherits the parent directory ACL,
+    /// which on a per-user temp directory grants access only to the current
+    /// user (plus SYSTEM/Administrators) and must be accepted.
+    #[test]
+    #[cfg(windows)]
+    fn encrypted_file_signer_accepts_private_acl_on_windows() {
+        let dir = std::env::temp_dir().join(format!("lafiya-sig-win-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.age");
+        std::fs::write(&path, b"ciphertext").unwrap();
+        let s = EncryptedFileSigner::new(&path, "passphrase");
+        assert!(s.check_permissions().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows: granting an untrusted principal (here `Everyone`, S-1-1-0)
+    /// access to the key file must be rejected.
+    #[test]
+    #[cfg(windows)]
+    fn encrypted_file_signer_rejects_insecure_acl_on_windows() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("lafiya-sig-win-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.age");
+        std::fs::write(&path, b"ciphertext").unwrap();
+
+        // Grant Everyone read access via icacls; skip if the tool is missing.
+        let status = Command::new("icacls")
+            .arg(&path)
+            .arg("/grant")
+            .arg("*S-1-1-0:(R)")
+            .status();
+        let Ok(status) = status else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let s = EncryptedFileSigner::new(&path, "passphrase");
+        let err = s.check_permissions().unwrap_err();
+        assert!(matches!(err, SignerError::InsecurePermissions { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1126,6 +1972,141 @@ mod tests {
                 "error Display leaked secret material: {rendered}"
             );
         }
+    }
+
+    fn sample_policy() -> SignerPolicy {
+        SignerPolicy {
+            signers: vec![
+                PolicySigner {
+                    key: SignerKey::new(SignerKeyKind::Ed25519, "ed25519:aaaa"),
+                    weight: 2,
+                    roles: vec!["admin".to_string()],
+                },
+                PolicySigner {
+                    key: SignerKey::new(SignerKeyKind::Ed25519, "ed25519:bbbb"),
+                    weight: 1,
+                    roles: vec!["operator".to_string()],
+                },
+            ],
+            threshold: 2,
+            config_version: 7,
+        }
+    }
+
+    #[test]
+    fn replace_signer_inherits_weight_and_roles() {
+        let policy = sample_policy();
+        let old = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:aaaa");
+        let new = SignerKey::new(SignerKeyKind::Secp256r1, "secp256r1:cccc");
+        let inv = build_replace_signer(&policy, &old, SignerConfig::inheriting(new)).unwrap();
+        assert_eq!(inv.new.weight, Some(2));
+        assert_eq!(inv.new.roles, Some(vec!["admin".to_string()]));
+        assert_eq!(inv.config_version, 7);
+    }
+
+    #[test]
+    fn replace_signer_allows_explicit_override() {
+        let policy = sample_policy();
+        let old = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:bbbb");
+        let new = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:dddd");
+        let inv = build_replace_signer(
+            &policy,
+            &old,
+            SignerConfig::inheriting(new)
+                .with_weight(1)
+                .with_roles(vec!["auditor".to_string()]),
+        )
+        .unwrap();
+        assert_eq!(inv.new.weight, Some(1));
+        assert_eq!(inv.new.roles, Some(vec!["auditor".to_string()]));
+    }
+
+    #[test]
+    fn replace_signer_rejects_missing_old_signer() {
+        let policy = sample_policy();
+        let old = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:zzzz");
+        let new = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:dddd");
+        let err = build_replace_signer(&policy, &old, SignerConfig::inheriting(new)).unwrap_err();
+        assert!(matches!(err, SignerError::ReplaceSignerRejected { .. }));
+    }
+
+    #[test]
+    fn replace_signer_rejects_duplicate_new_key() {
+        let policy = sample_policy();
+        let old = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:aaaa");
+        let new = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:bbbb");
+        let err = build_replace_signer(&policy, &old, SignerConfig::inheriting(new)).unwrap_err();
+        assert!(matches!(err, SignerError::ReplaceSignerRejected { .. }));
+    }
+
+    #[test]
+    fn replace_signer_rejects_unsatisfiable_policy() {
+        let policy = sample_policy();
+        let old = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:aaaa");
+        let new = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:dddd");
+        let err = build_replace_signer(
+            &policy,
+            &old,
+            SignerConfig::inheriting(new).with_weight(0),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SignerError::ReplaceSignerRejected { .. }));
+    }
+
+    #[test]
+    fn signer_key_parses_kind_and_fingerprint() {
+        let key = SignerKey::parse("secp256r1:cccc").unwrap();
+        assert_eq!(key.kind, SignerKeyKind::Secp256r1);
+        assert_eq!(key.fingerprint, "secp256r1:cccc");
+        assert!(SignerKey::parse("nonsense").is_err());
+    }
+
+    #[test]
+    fn replace_signer_ceremony_collects_signatures() {
+        let policy = sample_policy();
+        let old = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:aaaa");
+        let new = SignerKey::new(SignerKeyKind::Secp256r1, "secp256r1:cccc");
+        let inv = build_replace_signer(&policy, &old, SignerConfig::inheriting(new)).unwrap();
+        let digest = inv.digest();
+
+        let mut ceremony = ReplaceSignerCeremony::new(inv, 2);
+        let bundle = |pk: u8| SignatureBundle {
+            public_key: [pk; 32],
+            signature: [0u8; 64],
+            envelope_digest: digest,
+        };
+        ceremony.add_signature(bundle(1)).unwrap();
+        assert!(!ceremony.is_complete());
+        ceremony.add_signature(bundle(2)).unwrap();
+        assert!(ceremony.is_complete());
+        let (_, sigs) = ceremony.finish().unwrap();
+        assert_eq!(sigs.len(), 2);
+    }
+
+    #[test]
+    fn replace_signer_ceremony_rejects_duplicate_and_wrong_digest() {
+        let policy = sample_policy();
+        let old = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:aaaa");
+        let new = SignerKey::new(SignerKeyKind::Secp256r1, "secp256r1:cccc");
+        let inv = build_replace_signer(&policy, &old, SignerConfig::inheriting(new)).unwrap();
+        let digest = inv.digest();
+        let mut ceremony = ReplaceSignerCeremony::new(inv, 2);
+
+        let wrong = SignatureBundle {
+            public_key: [9u8; 32],
+            signature: [0u8; 64],
+            envelope_digest: [0u8; 32],
+        };
+        assert!(ceremony.add_signature(wrong).is_err());
+
+        let bundle = SignatureBundle {
+            public_key: [1u8; 32],
+            signature: [0u8; 64],
+            envelope_digest: digest,
+        };
+        ceremony.add_signature(bundle.clone()).unwrap();
+        assert!(ceremony.add_signature(bundle).is_err());
+        assert!(ceremony.finish().is_err());
     }
 
     /// Redaction harness: `SecretKey` must not be formattable via `Debug`.

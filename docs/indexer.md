@@ -215,7 +215,7 @@ restarts cannot fix it, only a backfill can.
 |---|---|
 | `lafiya_indexer_lag_ledgers` | > 60 for 5 minutes (about 5 minutes behind). |
 | `rate(lafiya_indexer_events_total[1m])` | Events per second, for dashboards. |
-| `lafiya_indexer_event_seq_gaps_total` | Gaps in a contract's event sequence numbers (see below). Any increase means the RPC dropped events. |
+| `lafiya_indexer_event_gaps_total` | Gaps in a contract's event ordering key (see below). Any increase means the RPC dropped events. |
 | `lafiya_indexer_ingest_errors_total` | Increasing steadily (RPC or database problems; retried with backoff). |
 | `lafiya_indexer_reconcile_mismatches_total{kind}` | Any sustained increase: derived state disagrees with chain. |
 | `lafiya_indexer_checkpoint_ledger` | Not advancing. |
@@ -417,23 +417,83 @@ DATABASE_URL=postgres://postgres:pg@localhost:5432/postgres crates/lafiya-indexe
 Database tests create an isolated schema per test and are skipped when
 `DATABASE_URL` is unset.
 
+## Schema migrations
+
+Migrations live in `crates/lafiya-indexer/migrations/` and are embedded in the
+binary (`sqlx::migrate!`). They run automatically on start and via
+`lafiya-indexer migrate`. The discipline is **forward-only and zero-downtime**:
+
+- **Forward-only.** A migration that has shipped is never edited or deleted;
+  sqlx records a checksum and refuses to run a changed file. Fix a mistake with
+  a new migration. There are no `down` migrations: recovery is restore-from-
+  backup, not rollback.
+- **Zero-downtime.** The old binary keeps serving while the new one starts, so
+  every migration must be compatible with the previous release:
+  1. *Expand* — add nullable columns, new tables, new indexes. Never rename or
+     drop in the same release that stops using them.
+  2. *Migrate* — backfill in bounded batches outside the migration transaction
+     (a separate `lafiya-indexer` command or a one-off SQL script), never a
+     single `UPDATE` over a large table.
+  3. *Contract* — drop the old column/table in a later release, after no
+     deployed binary reads it.
+- **Locking.** Migrations run inside a transaction, so `CREATE INDEX
+  CONCURRENTLY` is not allowed there. Add indexes on large tables as a separate
+  non-transactional step (`-- no-transaction` header) or accept the brief
+  `SHARE` lock on small tables only. Never take `ACCESS EXCLUSIVE` on
+  `raw_events` or `attestations` for longer than a metadata change.
+- **Defaults.** `ADD COLUMN ... NOT NULL DEFAULT` rewrites the table on
+  Postgres < 11 and takes a lock; add the column nullable, backfill, then set
+  `NOT NULL` with a validated constraint.
+- **Lint.** `squawk` runs in CI on every migration file (see
+  `.github/workflows/ci.yml`, job `migrations-lint`). It rejects blocking
+  operations, unvalidated constraints, and unsafe type changes.
+- **Test harness.** `crates/lafiya-indexer/tests/migrations.rs` applies the
+  full migration set to a seeded Postgres (the CI `postgres:16` service) and
+  then exercises the API, so a migration that breaks a query fails CI. Run it
+  with `DATABASE_URL` set; it is skipped otherwise, like the other database
+  tests.
+
 ## Event sequence numbers (gap detection)
 
-Every event emitted by `attester-registry` and `attestation-registry` carries a
-trailing `seq: u64` data field: a per-contract counter in instance storage that
-starts at 1 and advances by one per event, in the same transaction as the
-emission (a reverted call also reverts its increment). The indexer tracks the
-last `seq` per contract; a jump logs an error and increments
-`lafiya_indexer_event_seq_gaps_total`. A dropped event is detected within the
-page it would have appeared in, or on the next page if it was the last event of
-a page.
+Events are ordered by the RPC event id, `<19-digit TOID>-<10-digit event
+index>`, which sorts in chain order. The contracts no longer keep a global
+event counter in instance storage: a shared counter would serialize every
+event-emitting call against every other one under parallel execution, and
+each increment would rewrite the whole instance entry.
 
+Gap detection therefore works on the ordering key rather than on a contract
+counter:
+
+- Within a page, event ids must be strictly increasing. A non-increasing id
+  logs an error and increments `lafiya_indexer_event_gaps_total`.
+- Across pages, the first id of a page must be greater than the last id of
+  the previous page for the same contract. A jump that skips whole ledgers is
+  reported as a gap; the indexer does not attempt to infer how many events
+  were lost, only that the range is incomplete.
 - The tracker is in-memory: after a restart the first event per contract only
   seeds it, so a gap that falls exactly across a restart is not reported.
-- Events without `seq` (emitted before this schema, or by other contracts) are
-  ignored.
-- **Compatibility (stability policy):** a new trailing event data field is a
-  non-breaking change. Consumers decoding events by field name keep working;
-  consumers that decode the data map positionally or strictly by field count
-  must accept the extra `seq` field.
-- **Cost:** one instance-storage read and write per emitted event.
+- Events without a well-formed id (emitted before this schema, or by other
+  contracts) are ignored.
+- **Compatibility (stability policy):** event data no longer carries a
+  trailing `seq` field. Consumers that decoded it should switch to the event
+  id; consumers that decode the data map positionally or strictly by field
+  count must accept the removal of the trailing `seq` field.
+- **Cost:** no contract storage is read or written to order events.
+
+## Status list epochs
+
+`attestation-registry` publishes its bitstring status list as
+`(epoch, index, bits, segment_hash)` segments plus a root per epoch. The
+indexer stores `status_list_segments` and `status_list_roots` keyed by
+`epoch`, and only serves a root together with the segments of the same epoch,
+so a verifier never sees a segment set that is inconsistent with the root it
+trusts.
+
+- A root is only stored once the contract has activated it; segments for an
+  epoch that never got a root are retained but not served as current.
+- Revocation is monotonic across epochs: a bit, once set, stays set in later
+  epochs unless an explicit `unrevoke` event clears it. The indexer applies
+  `unrevoke` events in chain order and records them in `revocations`.
+- Old epochs stay readable until their retention TTL passes, so in-flight
+  verifications are not broken. Offline snapshots embed the epoch they were
+  taken at.

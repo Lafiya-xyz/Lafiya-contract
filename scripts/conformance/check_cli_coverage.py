@@ -9,10 +9,19 @@ Usage:
     python3 scripts/conformance/check_cli_coverage.py
 """
 import json
+import re
 import sys
 from pathlib import Path
 
 SNAPSHOTS_DIR = Path(__file__).parent / "snapshots"
+
+# The CLI source lives in crates/lafiya-cli/src. After #728 the command bodies
+# are split into commands/*.rs modules behind a `Command` trait, so we scan the
+# whole src tree (main.rs plus every command module) when verifying that a
+# mapped subcommand actually exists.
+CLI_SRC_DIR = (
+    Path(__file__).resolve().parents[2] / "crates" / "lafiya-cli" / "src"
+)
 
 # Functions explicitly excluded from CLI coverage.
 # Each entry is (contract_name, function_name) with a short reason.
@@ -67,6 +76,30 @@ CLI_MAPPING: dict[tuple[str, str], str] = {
     ("attestation-registry", "pause"):            "ops pause --contract attestation-registry",
     ("attestation-registry", "unpause"):          "ops unpause --contract attestation-registry",
     ("attestation-registry", "is_paused"):        "ops is-paused --contract attestation-registry",
+    # ── facility-registry ────────────────────────────────────────────────────
+    ("facility-registry", "enroll_facility"):          "facility enroll",
+    ("facility-registry", "deactivate_facility"):      "facility deactivate",
+    ("facility-registry", "reactivate_facility"):      "facility reactivate",
+    ("facility-registry", "affiliate_facility"):       "facility affiliate",
+    ("facility-registry", "disaffiliate_facility"):    "facility disaffiliate",
+    ("facility-registry", "get_facility"):             "facility show",
+    ("facility-registry", "get_facility_by_id"):       "facility show --id",
+    ("facility-registry", "get_facility_by_portable_id"): "facility show --portable-id",
+    ("facility-registry", "resolve_portable_id"):      "facility show --portable-id",
+    ("facility-registry", "list_facilities"):          "facility list",
+    ("facility-registry", "list_facilities_paginated"): "facility list --cursor",
+    ("facility-registry", "list_affiliations"):        "facility list-affiliations",
+    ("facility-registry", "list_affiliations_paginated"): "facility list-affiliations --cursor",
+    ("facility-registry", "get_facility_count"):       "facility get-count",
+    ("facility-registry", "get_schema_version"):       "facility get-schema-version",
+    ("facility-registry", "upgrade"):                  "facility upgrade",
+    ("facility-registry", "migrate"):                  "facility migrate",
+    ("facility-registry", "propose_admin"):    "admin propose --contract facility-registry",
+    ("facility-registry", "accept_admin"):     "admin accept --contract facility-registry",
+    ("facility-registry", "get_admin"):        "admin get --contract facility-registry",
+    ("facility-registry", "pause"):            "ops pause --contract facility-registry",
+    ("facility-registry", "unpause"):          "ops unpause --contract facility-registry",
+    ("facility-registry", "is_paused"):        "ops is-paused --contract facility-registry",
 }
 
 
@@ -79,8 +112,72 @@ def load_functions(snapshot_path: Path) -> list[str]:
     ]
 
 
+def load_cli_source() -> str:
+    """Concatenate every Rust source file under the CLI src tree.
+
+    This includes main.rs and all commands/*.rs modules so that subcommands
+    defined in the new per-command modules are recognized.
+    """
+    if not CLI_SRC_DIR.is_dir():
+        return ""
+    parts: list[str] = []
+    for path in sorted(CLI_SRC_DIR.rglob("*.rs")):
+        try:
+            parts.append(path.read_text())
+        except OSError:
+            continue
+    return "\n".join(parts)
+
+
+def _subcommand_tokens(cli_path: str) -> list[str]:
+    """Split a CLI mapping path into its subcommand tokens.
+
+    Strips flag/value pairs (e.g. "--contract attester-registry") so only the
+    positional subcommand words remain.
+    """
+    tokens: list[str] = []
+    skip_next = False
+    for raw in cli_path.split():
+        if skip_next:
+            skip_next = False
+            continue
+        if raw.startswith("--"):
+            # A flag like "--contract" is followed by its value; skip both.
+            skip_next = True
+            continue
+        tokens.append(raw)
+    return tokens
+
+
+def subcommand_defined(cli_path: str, source: str) -> bool:
+    """Best-effort check that a mapped subcommand appears in the CLI source.
+
+    We look for the subcommand name as a clap variant / identifier. The final
+    token (the leaf subcommand) must appear as an identifier somewhere in the
+    source; this is intentionally lenient because clap derives can spell the
+    variant in several ways (kebab-case rename, enum variant, etc.).
+    """
+    tokens = _subcommand_tokens(cli_path)
+    if not tokens:
+        return True
+    leaf = tokens[-1]
+    # Match the leaf as a whole identifier, allowing kebab-case to map to
+    # snake_case or CamelCase variants used in clap derives.
+    candidates = {
+        leaf,
+        leaf.replace("-", "_"),
+        "".join(part.capitalize() for part in leaf.split("-")),
+    }
+    for candidate in candidates:
+        pattern = re.compile(rf"\b{re.escape(candidate)}\b")
+        if pattern.search(source):
+            return True
+    return False
+
+
 def check() -> bool:
     ok = True
+    source = load_cli_source()
     for snapshot_file in sorted(SNAPSHOTS_DIR.glob("*.json")):
         contract = snapshot_file.stem  # e.g. "attester-registry"
         functions = load_functions(snapshot_file)
@@ -94,8 +191,15 @@ def check() -> bool:
                     f"(add to CLI_MAPPING or EXCLUDED in check_cli_coverage.py)"
                 )
                 ok = False
-            else:
-                pass  # covered
+                continue
+            cli_path = CLI_MAPPING[key]
+            if source and not subcommand_defined(cli_path, source):
+                print(
+                    f"MISSING CLI SUBCOMMAND: {contract}::{fn_name} -> "
+                    f"'{cli_path}' not found in {CLI_SRC_DIR} "
+                    f"(update the command module or CLI_MAPPING)"
+                )
+                ok = False
     if ok:
         print("OK — every contract function has a CLI mapping or is explicitly excluded.")
     return ok

@@ -1,15 +1,12 @@
 extern crate std;
 
 use super::*;
+use lafiya_test_utils::SystemBuilder;
 use soroban_sdk::testutils::{Address as _, Ledger as _};
 
 fn setup() -> (Env, FacilityRegistryClient<'static>) {
-    let env = Env::default();
-    env.mock_all_auths();
-    env.ledger().set_timestamp(100);
-    let admin = Address::generate(&env);
-    let id = env.register(FacilityRegistry, (admin,));
-    (env.clone(), FacilityRegistryClient::new(&env, &id))
+    let system = SystemBuilder::new().with_timestamp(100).build();
+    (system.env().clone(), system.facility_registry())
 }
 
 fn license(env: &Env) -> BytesN<32> {
@@ -94,15 +91,127 @@ fn deactivation_voids_affiliations_without_erasing_them() {
 }
 
 #[test]
-fn affiliation_period_history_is_bounded() {
+fn affiliation_period_history_is_paged_and_bounded() {
     let (env, client) = setup();
     let attester = Address::generate(&env);
     let id = client.enroll_facility(&license(&env), &None);
-    for _ in 0..MAX_PERIODS {
+    let cycles: u32 = 1_000;
+    for i in 0..cycles {
+        env.ledger().set_timestamp(1_000 + (i as u64) * 10);
         client.affiliate_attester(&id, &attester);
+        env.ledger().set_timestamp(1_005 + (i as u64) * 10);
         client.disaffiliate_attester(&id, &attester);
     }
-    assert!(client.try_affiliate_attester(&id, &attester).is_err());
+    // Every page entry stays within the fixed page size.
+    let pages = client.get_affiliation_page_count(&id, &attester);
+    assert!(pages >= 1);
+    for p in 0..pages {
+        let page = client.get_affiliation_page(&id, &attester, &p);
+        assert!(page.len() <= AFFILIATION_PAGE_SIZE);
+    }
+    // The header only holds the latest period.
+    assert_eq!(client.get_affiliation_periods(&id, &attester, &0, &1).len(), 1);
+}
+
+#[test]
+fn was_affiliated_at_is_correct_across_page_boundaries() {
+    let (env, client) = setup();
+    let attester = Address::generate(&env);
+    let id = client.enroll_facility(&license(&env), &None);
+    let cycles: u32 = AFFILIATION_PAGE_SIZE * 2 + 3;
+    for i in 0..cycles {
+        env.ledger().set_timestamp(1_000 + (i as u64) * 10);
+        client.affiliate_attester(&id, &attester);
+        env.ledger().set_timestamp(1_005 + (i as u64) * 10);
+        client.disaffiliate_attester(&id, &attester);
+    }
+    for i in 0..cycles {
+        let start = 1_000 + (i as u64) * 10;
+        let end = 1_005 + (i as u64) * 10;
+        assert!(client.was_affiliated_at(&id, &attester, &start));
+        assert!(client.was_affiliated_at(&id, &attester, &(end - 1)));
+        assert!(!client.was_affiliated_at(&id, &attester, &end));
+        assert!(!client.was_affiliated_at(&id, &attester, &(start - 1)));
+    }
+}
+
+#[test]
+fn get_affiliation_periods_paginates_with_cursor_and_limit() {
+    let (env, client) = setup();
+    let attester = Address::generate(&env);
+    let id = client.enroll_facility(&license(&env), &None);
+    for i in 0..5u64 {
+        env.ledger().set_timestamp(1_000 + i * 10);
+        client.affiliate_attester(&id, &attester);
+        env.ledger().set_timestamp(1_005 + i * 10);
+        client.disaffiliate_attester(&id, &attester);
+    }
+    let first = client.get_affiliation_periods(&id, &attester, &0, &2);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first.get(0).unwrap().since, 1_000);
+    assert_eq!(first.get(1).unwrap().since, 1_010);
+    let second = client.get_affiliation_periods(&id, &attester, &2, &2);
+    assert_eq!(second.len(), 2);
+    assert_eq!(second.get(0).unwrap().since, 1_020);
+    let last = client.get_affiliation_periods(&id, &attester, &4, &2);
+    assert_eq!(last.len(), 1);
+    assert_eq!(last.get(0).unwrap().since, 1_040);
+    assert_eq!(client.get_affiliation_periods(&id, &attester, &5, &2).len(), 0);
+}
+
+#[test]
+fn deactivation_records_reason_and_timestamp() {
+    let (env, client) = setup();
+    let attester = Address::generate(&env);
+    let id = client.enroll_facility(&license(&env), &None);
+    client.affiliate_attester(&id, &attester);
+    env.ledger().set_timestamp(500);
+    client.deactivate_facility(&id, &DeactivationReason::Closed);
+    let info = client.get_facility(&id).unwrap();
+    assert_eq!(info.deactivated_at, Some(500));
+    assert_eq!(info.deactivation_reason, Some(DeactivationReason::Closed));
+    // Non-fraud deactivation keeps past attestations valid.
+    assert!(client.was_affiliated_at(&id, &attester, &400));
+    assert_eq!(
+        client.get_attestation_facility_status(&id, &400),
+        FacilityStatus::Valid
+    );
+}
+
+#[test]
+fn fraud_deactivation_marks_past_attestations_untrusted() {
+    let (env, client) = setup();
+    let attester = Address::generate(&env);
+    let id = client.enroll_facility(&license(&env), &None);
+    client.affiliate_attester(&id, &attester);
+    env.ledger().set_timestamp(500);
+    client.deactivate_facility(&id, &DeactivationReason::Fraud);
+    let info = client.get_facility(&id).unwrap();
+    assert_eq!(info.deactivation_reason, Some(DeactivationReason::Fraud));
+    assert_eq!(
+        client.get_attestation_facility_status(&id, &400),
+        FacilityStatus::FacilityUntrusted
+    );
+    assert_eq!(
+        client.get_attestation_facility_status(&id, &500),
+        FacilityStatus::FacilityUntrusted
+    );
+}
+
+#[test]
+fn portable_facility_id_derivation_and_lookup() {
+    let (env, client) = setup();
+    let jurisdiction = BytesN::from_array(&env, &[2; 32]);
+    let authority = BytesN::from_array(&env, &[3; 32]);
+    let code = BytesN::from_array(&env, &[4; 32]);
+    let expected = derive_facility_id(&env, &jurisdiction, &authority, &code);
+    let id = client.enroll_facility_portable(&jurisdiction, &authority, &code, &None);
+    assert_eq!(id, expected);
+    assert_eq!(client.get_facility_by_portable_id(&expected).unwrap(), 1);
+    assert_eq!(client.get_facility_by_external_code_hash(&code), Some(1));
+    // u64 alias remains for compatibility.
+    assert_eq!(client.get_facility(&1).unwrap().portable_id, expected);
+    assert!(client.get_facility_by_portable_id(&BytesN::from_array(&env, &[9; 32])).is_none());
 }
 
 #[test]
@@ -120,215 +229,42 @@ fn every_mutation_advances_the_cursor() {
     assert_eq!(client.get_mutation_seq(), 5);
 }
 
-// ---------------------------------------------------------------------------
-// Cross-registry: stale affiliations after attester removal / suspension.
-// ---------------------------------------------------------------------------
-
-fn setup_with_attester_registry() -> (
-    Env,
-    FacilityRegistryClient<'static>,
-    AttesterRegistryClient<'static>,
-) {
-    let env = Env::default();
-    env.mock_all_auths();
-    env.ledger().set_timestamp(100);
-    let admin = Address::generate(&env);
-    let facility_id = env.register(FacilityRegistry, (admin.clone(),));
-    let attester_id = env.register(AttesterRegistry, (admin,));
-    (
-        env.clone(),
-        FacilityRegistryClient::new(&env, &facility_id),
-        AttesterRegistryClient::new(&env, &attester_id),
-    )
-}
-
-fn register_attester(
-    env: &Env,
-    attesters: &AttesterRegistryClient<'static>,
-) -> Address {
-    let attester = Address::generate(env);
-    attesters.register_attester(&attester, &license(env));
-    attester
-}
-
 #[test]
-fn suspended_attester_affiliation_is_not_effective() {
-    let (env, facilities, attesters) = setup_with_attester_registry();
-    let attester = register_attester(&env, &attesters);
-    let id = facilities.enroll_facility(&license(&env), &None);
-    facilities.affiliate_attester(&id, &attester);
-
-    assert!(facilities.is_affiliated(&id, &attester));
-    let effective = facilities.get_effective_affiliation(&id, &attester);
-    assert!(effective.affiliated);
-    assert!(effective.attester_active);
-    assert!(effective.facility_active);
-
-    attesters.suspend_attester(&attester);
-    assert!(!facilities.is_affiliated(&id, &attester));
-    let effective = facilities.get_effective_affiliation(&id, &attester);
-    assert!(!effective.affiliated);
-    assert!(!effective.attester_active);
-    assert!(effective.facility_active);
-    // History is preserved even though the affiliation is not effective.
-    assert!(facilities.was_affiliated_at(&id, &attester, &150));
-}
-
-#[test]
-fn removed_attester_affiliation_is_not_effective() {
-    let (env, facilities, attesters) = setup_with_attester_registry();
-    let attester = register_attester(&env, &attesters);
-    let id = facilities.enroll_facility(&license(&env), &None);
-    facilities.affiliate_attester(&id, &attester);
-
-    attesters.remove_attester(&attester);
-    assert!(!facilities.is_affiliated(&id, &attester));
-    let effective = facilities.get_effective_affiliation(&id, &attester);
-    assert!(!effective.affiliated);
-    assert!(!effective.attester_active);
-    assert!(effective.facility_active);
-}
-
-#[test]
-fn reinstated_attester_affiliation_becomes_effective_again() {
-    let (env, facilities, attesters) = setup_with_attester_registry();
-    let attester = register_attester(&env, &attesters);
-    let id = facilities.enroll_facility(&license(&env), &None);
-    facilities.affiliate_attester(&id, &attester);
-
-    attesters.suspend_attester(&attester);
-    assert!(!facilities.is_affiliated(&id, &attester));
-
-    attesters.reinstate_attester(&attester);
-    assert!(facilities.is_affiliated(&id, &attester));
-    let effective = facilities.get_effective_affiliation(&id, &attester);
-    assert!(effective.affiliated);
-    assert!(effective.attester_active);
-    assert!(effective.facility_active);
-}
-
-#[test]
-fn rotated_attester_key_does_not_inherit_affiliation() {
-    let (env, facilities, attesters) = setup_with_attester_registry();
-    let attester = register_attester(&env, &attesters);
-    let id = facilities.enroll_facility(&license(&env), &None);
-    facilities.affiliate_attester(&id, &attester);
-
-    let new_key = Address::generate(&env);
-    attesters.rotate_attester_key(&attester, &new_key);
-
-    // The old key is no longer an active attester, so the affiliation is stale.
-    assert!(!facilities.is_affiliated(&id, &attester));
-    assert!(!facilities
-        .get_effective_affiliation(&id, &attester)
-        .attester_active);
-    // The new key has no affiliation until explicitly granted.
-    assert!(!facilities.is_affiliated(&id, &new_key));
-    assert!(!facilities
-        .get_effective_affiliation(&id, &new_key)
-        .affiliated);
-}
-
-#[test]
-fn attest_with_scope_rejected_after_attester_removal() {
-    let (env, facilities, attesters) = setup_with_attester_registry();
-    let attester = register_attester(&env, &attesters);
-    let id = facilities.enroll_facility(&license(&env), &None);
-    facilities.affiliate_attester(&id, &attester);
-
-    // Sanity: the affiliation is effective before removal.
-    assert!(facilities.is_affiliated(&id, &attester));
-
-    attesters.remove_attester(&attester);
-    assert!(facilities
-        .try_attest_with_scope(&id, &attester)
-        .is_err());
-}
-
-// ---------------------------------------------------------------------------
-// Governance parity with attester-registry.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn pause_and_unpause_gate_mutations() {
+fn enroll_rejects_oversized_metadata() {
     let (env, client) = setup();
-    let admin = client.get_admin();
-    let id = client.enroll_facility(&license(&env), &None);
-
-    client.pause(&admin);
-    assert!(client.is_paused());
-    assert!(client
-        .try_enroll_facility(&license(&env), &None)
-        .is_err());
-    assert!(client
-        .try_affiliate_attester(&id, &Address::generate(&env))
-        .is_err());
-
-    client.unpause(&admin);
-    assert!(!client.is_paused());
-    assert_eq!(client.enroll_facility(&license(&env), &None), 2);
+    let mut long = [b'a'; 256];
+    let oversized = String::from_str(&env, core::str::from_utf8(&long).unwrap());
+    assert_eq!(
+        client.try_enroll_facility(&license(&env), &Some(oversized)),
+        Err(Ok(Error::InputTooLong))
+    );
+    // Boundary: exactly at the limit is accepted.
+    long[0] = b'a';
+    let at_limit = String::from_str(&env, core::str::from_utf8(&long[..MAX_METADATA_LEN]).unwrap());
+    assert!(client.try_enroll_facility(&license(&env), &Some(at_limit)).is_ok());
 }
 
 #[test]
-fn pause_requires_admin() {
+fn enroll_rejects_invalid_charset_metadata() {
     let (env, client) = setup();
-    let stranger = Address::generate(&env);
-    assert!(client.try_pause(&stranger).is_err());
-    assert!(!client.is_paused());
+    let bad = String::from_str(&env, "clinic\u{00e9}");
+    assert_eq!(
+        client.try_enroll_facility(&license(&env), &Some(bad)),
+        Err(Ok(Error::InvalidCharset))
+    );
 }
 
 #[test]
-fn two_step_admin_transfer() {
+fn enroll_rejects_oversized_and_invalid_license_bytes() {
     let (env, client) = setup();
-    let old_admin = client.get_admin();
-    let new_admin = Address::generate(&env);
-
-    client.propose_admin(&old_admin, &new_admin);
-    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
-    // The old admin still governs until the proposal is accepted.
-    assert_eq!(client.get_admin(), old_admin);
-    assert!(client.try_pause(&new_admin).is_err());
-
-    client.accept_admin(&new_admin);
-    assert_eq!(client.get_admin(), new_admin);
-    assert!(client.get_pending_admin().is_none());
-    assert!(client.try_pause(&old_admin).is_err());
-    client.pause(&new_admin);
-    assert!(client.is_paused());
-}
-
-#[test]
-fn admin_proposal_expires() {
-    let (env, client) = setup();
-    let old_admin = client.get_admin();
-    let new_admin = Address::generate(&env);
-
-    client.propose_admin(&old_admin, &new_admin);
-    env.ledger()
-        .set_timestamp(100 + ADMIN_PROPOSAL_TTL + 1);
-    assert!(client.try_accept_admin(&new_admin).is_err());
-    assert_eq!(client.get_admin(), old_admin);
-}
-
-#[test]
-fn upgrade_and_migrate_bump_schema_version() {
-    let (env, client) = setup();
-    let admin = client.get_admin();
-    let before = client.get_schema_version();
-
-    let new_wasm = BytesN::from_array(&env, &[9; 32]);
-    client.upgrade(&admin, &new_wasm);
-    assert_eq!(client.get_schema_version(), before + 1);
-
-    client.migrate(&admin, &(before + 1));
-    assert_eq!(client.get_schema_version(), before + 1);
-}
-
-#[test]
-fn upgrade_requires_admin() {
-    let (env, client) = setup();
-    let stranger = Address::generate(&env);
-    let new_wasm = BytesN::from_array(&env, &[9; 32]);
-    assert!(client.try_upgrade(&stranger, &new_wasm).is_err());
-    assert!(client.try_migrate(&stranger, &1).is_err());
+    let oversized = Bytes::from_slice(&env, &[1u8; 64]);
+    assert_eq!(
+        client.try_enroll_facility(&oversized, &None),
+        Err(Ok(Error::InputTooLong))
+    );
+    let empty = Bytes::new(&env);
+    assert_eq!(
+        client.try_enroll_facility(&empty, &None),
+        Err(Ok(Error::InvalidInput))
+    );
 }

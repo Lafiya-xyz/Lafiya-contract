@@ -1,12 +1,13 @@
 import type {
   AttesterState,
   ChainReader,
+  FacilityState,
   OnChainAttestation,
   QuorumStatus,
   StatusListCheck,
 } from "./chain.js";
 import { commitV1, type FieldValue } from "./commitment.js";
-import { classifyError, type TransportError } from "./errors.js";
+import { classifyError, isArchivedError, type TransportError } from "./errors.js";
 import { parseQrPayload, QrPayloadError, type QrPayload } from "./qr.js";
 import { BindingsChainReader } from "./rpc.js";
 import {
@@ -77,6 +78,26 @@ export interface VerificationResult {
   attestation?: OnChainAttestation & { attestedAt: Date };
   attester?: { address: string; status: "active" | "suspended" | "removed"; region?: string };
   /**
+   * Portable facility identifier (32-byte hash) the attestation was scoped to,
+   * carried through from the card / on-chain record. Absent for unscoped
+   * attestations.
+   */
+  facilityId?: string;
+  /**
+   * Facility status snapshot used for trust evaluation, when the attestation
+   * was scoped to a facility.
+   */
+  facility?: {
+    /** Portable facility identifier (hex). */
+    facilityId: string;
+    /** Whether the facility is currently active. */
+    active: boolean;
+    /** Deactivation reason code, when deactivated. */
+    deactivationReason?: "closed" | "licence_lapsed" | "fraud";
+    /** When the facility was deactivated (Unix seconds). */
+    deactivatedAt?: number;
+  };
+  /**
    * Quorum progress for records whose class requires N distinct attesters.
    * Only aggregate counts are exposed; co-attester identities are never leaked.
    */
@@ -93,8 +114,12 @@ export interface VerificationResult {
    * has flagged this record; verifiers must surface this to the user.
    */
   disputed?: boolean;
-  /** Status-list based revocation check, when the chain reader supports it. */
-  statusList?: { revoked: boolean; version: number };
+  /**
+   * Status-list based revocation check, when the chain reader supports it.
+   * `epoch` identifies the root/segment pair the verdict was derived from, so
+   * offline snapshots can be replayed against the same epoch.
+   */
+  statusList?: { revoked: boolean; version: number; epoch?: number };
   checkedAt: Date;
   source: "rpc" | "offline";
   /** When the snapshot behind an offline verdict was captured. */
@@ -115,6 +140,55 @@ function federationReason(failure: ForeignVerificationFailure): Reason {
     case "foreign_registry_unavailable":
       return { code: "unavailable", message: failure.message };
   }
+}
+
+/**
+ * Evaluate facility trust for an attestation made at `attestedAt` (Unix
+ * seconds). Mirrors the Rust model:
+ *
+ * - An active facility is trusted.
+ * - A deactivated facility with reason `closed` or `licence_lapsed` keeps
+ *   attestations made *before* deactivation valid; later ones are untrusted.
+ * - A deactivated facility with reason `fraud` marks *all* attestations
+ *   `facility_untrusted` from the deactivation timestamp onward, regardless of
+ *   when they were made (mirrors attester compromise windows).
+ *
+ * Returns `null` when the facility is trusted for this attestation, or a
+ * {@link Reason} describing why it is not.
+ */
+function facilityTrustReason(
+  facility: FacilityState,
+  attestedAt: bigint,
+): Reason | null {
+  if (facility.active) return null;
+  const reason = facility.deactivationReason;
+  const deactivatedAt = facility.deactivatedAt;
+  // A deactivation without a reason/timestamp is treated conservatively as
+  // untrusted for all attestations.
+  if (reason === undefined || deactivatedAt === undefined) {
+    return {
+      code: "facility_untrusted",
+      message: `facility ${facility.facilityId} is deactivated`,
+    };
+  }
+  if (reason === "fraud") {
+    // Fraud taints every attestation from the deactivation timestamp onward.
+    if (attestedAt >= deactivatedAt) {
+      return {
+        code: "facility_untrusted",
+        message: `facility ${facility.facilityId} was deactivated for fraud at ${deactivatedAt}`,
+      };
+    }
+    return null;
+  }
+  // closed / licence_lapsed: attestations made before deactivation stay valid.
+  if (attestedAt >= deactivatedAt) {
+    return {
+      code: "facility_untrusted",
+      message: `facility ${facility.facilityId} was deactivated (${reason}) at ${deactivatedAt}`,
+    };
+  }
+  return null;
 }
 
 export class LafiyaVerifier {
@@ -194,6 +268,7 @@ export class LafiyaVerifier {
         payload,
         attestation: foreign.attestation,
         attester: foreign.attester,
+        ...(payload.facilityId !== undefined ? { facilityId: payload.facilityId } : {}),
       });
     }
 
@@ -234,6 +309,7 @@ export class LafiyaVerifier {
     let quorum: QuorumStatus | null = null;
     let disputed = false;
     let statusList: StatusListCheck | null = null;
+    let statusListEpoch: number | undefined;
     try {
       [latest, history] = await Promise.all([
         this.chain.getAttestation(trust, payload.recordHash, call),
@@ -242,14 +318,46 @@ export class LafiyaVerifier {
       if (!latest) {
         revoked = (await this.chain.isRevoked?.(trust, payload.recordHash, call)) ?? false;
       } else {
+        // Read the active root first, then the segment for that same epoch, so
+        // the pair is consistent even if a publish lands in between.
+        const activeRoot = await (this.chain.getStatusListRoot?.(trust) ?? Promise.resolve(null));
+        const epoch = activeRoot?.epoch;
         [attesterState, quorum, disputed, statusList] = await Promise.all([
           this.chain.getAttesterStatus(trust, latest.attester),
           this.chain.getQuorumStatus?.(trust, payload.recordHash) ?? Promise.resolve(null),
           this.chain.isDisputed?.(trust, payload.recordHash) ?? Promise.resolve(false),
-          this.chain.checkStatusList?.(trust, payload.recordHash) ?? Promise.resolve(null),
+          this.chain.checkStatusList?.(trust, payload.recordHash, epoch) ?? Promise.resolve(null),
         ]);
+        if (statusList) {
+          // A segment that does not belong to the root we trust cannot be
+          // used to prove revocation; treat the mismatch as unavailable.
+          if (
+            statusList.epoch !== undefined &&
+            epoch !== undefined &&
+            statusList.epoch !== epoch
+          ) {
+            reasons.push({
+              code: "unavailable",
+              message: `status list segment is for epoch ${statusList.epoch}, active root is epoch ${epoch}`,
+            });
+            return done({ payload });
+          }
+          statusListEpoch = statusList.epoch ?? epoch;
+        }
       }
     } catch (err) {
+      // Archived entries are a distinct state: the record may well exist and be
+      // valid, it just needs its footprint restored before it can be read.
+      // Reporting this as `unavailable` (or worse, `not_found`) misleads the
+      // responder, so surface it explicitly.
+      if (isArchivedError(err)) {
+        reasons.push({
+          code: "archived",
+          message:
+            "the on-chain entry is archived (TTL lapsed) and must be restored before it can be verified",
+        });
+        return done({ payload });
+      }
       const transportError = classifyError(err);
       reasons.push({
         code: "unavailable",
@@ -259,7 +367,11 @@ export class LafiyaVerifier {
     }
 
     const statusListResult = statusList
-      ? { revoked: statusList.revoked, version: statusList.version }
+      ? {
+          revoked: statusList.revoked,
+          version: statusList.version,
+          ...(statusListEpoch !== undefined ? { epoch: statusListEpoch } : {}),
+        }
       : undefined;
 
     if (!latest) {
@@ -272,12 +384,32 @@ export class LafiyaVerifier {
     }
 
     // Status-list revocation is authoritative for bulk revocation; a revoked
-    // bit means the record must not be reported as verified.
+    // bit means the record must not be reported as verified. Revocation is
+    // monotonic across epochs: only an explicit, event-emitting unrevoke on
+    // chain clears a bit, so a cleared bit here is trusted as-is.
     if (statusList?.revoked) {
       reasons.push({
         code: "revoked",
         message: "the record is revoked per the status list",
       });
+    }
+
+    // 4b. Facility trust: if the attestation was scoped to a facility, read its
+    // current status and evaluate the deactivation semantics. The portable
+    // facility ID is carried through from the card or the on-chain record.
+    const facilityId = payload.facilityId ?? latest.facilityId;
+    let facilityState: FacilityState | null = null;
+    if (facilityId !== undefined) {
+      try {
+        facilityState = (await this.chain.getFacilityStatus?.(trust, facilityId)) ?? null;
+      } catch (err) {
+        const transportError = classifyError(err);
+        reasons.push({
+          code: "unavailable",
+          message: `facility read failed (${transportError.kind}): ${transportError.message}`,
+        });
+        return done({ payload, transportError });
+      }
     }
 
     // 5. Supersession, attester status, and age.
@@ -301,6 +433,12 @@ export class LafiyaVerifier {
           message: `attestation is older than ${opts.maxAgeDays} days`,
         });
       }
+    }
+
+    // 5a. Facility deactivation semantics (mirrors the Rust model).
+    if (facilityState) {
+      const facilityReason = facilityTrustReason(facilityState, latest.timestamp);
+      if (facilityReason) reasons.push(facilityReason);
     }
 
     // 5b. Quorum: a record class may require N distinct attesters. Only the
@@ -329,6 +467,21 @@ export class LafiyaVerifier {
         status: !attesterState ? "removed" : attesterState.suspended ? "suspended" : "active",
         ...(attesterState?.region ? { region: attesterState.region } : {}),
       },
+      ...(facilityId !== undefined ? { facilityId } : {}),
+      ...(facilityState
+        ? {
+            facility: {
+              facilityId: facilityState.facilityId,
+              active: facilityState.active,
+              ...(facilityState.deactivationReason !== undefined
+                ? { deactivationReason: facilityState.deactivationReason }
+                : {}),
+              ...(facilityState.deactivatedAt !== undefined
+                ? { deactivatedAt: Number(facilityState.deactivatedAt) }
+                : {}),
+            },
+          }
+        : {}),
       ...(quorum
         ? {
             quorum: {

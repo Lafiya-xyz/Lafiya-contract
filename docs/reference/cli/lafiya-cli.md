@@ -66,10 +66,144 @@ Man pages are generated at build time and can be installed with:
 lafiya-cli man --out-dir /usr/local/share/man/man1
 ```
 
+## Command modules
+
+Each command group lives in its own module under
+`crates/lafiya-cli/src/commands/` and implements the shared `Command` trait:
+
+```rust
+pub trait Command {
+    fn run(&self, ctx: &Context) -> Result<Output>;
+}
+```
+
+`Context` bundles the resolved configuration, RPC client, signer, output
+format, and logger, so a command can be unit-tested in isolation with a mock
+RPC. `main.rs` only parses arguments and dispatches to the matching module.
+
+The command groups are:
+
+| Module | Subcommands |
+| --- | --- |
+| `attester` | Attester registry operations. |
+| `attestation` | Attestation submission and lookup. |
+| `pool` | Incentive-pool operations (see below). |
+| `multisig` | Multisig proposal and approval flows. |
+| `facility` | Facility registry operations. |
+| `config` | Configuration and network profile management. |
+| `audit` | Audit and verification helpers. |
+
+Run `lafiya-cli <group> --help` for the full list of subcommands in a group.
+
+### Help snapshots
+
+The `--help` output of every command is covered by committed `insta` snapshot
+tests under `crates/lafiya-cli/tests/snapshots/`. The CLI coverage check
+(`cargo xtask cli-coverage`) fails when a command is added or removed without
+updating its snapshot and this reference page.
+
 ## Registry subcommands
 
 Registry subcommands operate on the attester registry. Run
 `lafiya-cli registry --help` for the full list.
+
+## `audit` subcommands
+
+The `audit` subcommands produce and verify self-contained, reproducible evidence
+bundles for a record hash. See the
+[evidence bundle format spec](../../specs/audit-evidence-bundle.md) for the
+canonical JSON layout, manifest, and verification rules.
+
+| Subcommand | Description |
+| --- | --- |
+| `audit export <RECORD_HASH>` | Collect contract reads at a pinned ledger plus relevant events with tx hashes and write a deterministic bundle. |
+| `audit verify <BUNDLE>` | Re-check a bundle against RPC, detecting tampering and on-chain mismatches. |
+
+```sh
+# Export a bundle pinned at a ledger, optionally signed with an operator key
+lafiya-cli audit export 0xabc... --ledger 123456 --out bundle.json --sign-key operator.key
+
+# Verify a bundle against the current chain state
+lafiya-cli audit verify bundle.json
+```
+
+Bundles are deterministic: the same ledger produces byte-identical output. The
+bundle contains no PII.
+
+## `rehearsal` subcommands
+
+The `rehearsal` subcommands execute scripted admin operations against a local
+fork of live-network state. See the
+[fork-and-execute rehearsal spec](../../specs/rehearsal-fork-execute.md) for the
+script format, state diffs, and invariant reports.
+
+| Subcommand | Description |
+| --- | --- |
+| `rehearsal fork` | Fetch contract instance, code, and ledger entries and load them into a local snapshot. |
+| `rehearsal run <SCRIPT>` | Execute a scripted sequence of operations and print events, errors, invariant results, and the storage diff. |
+
+```sh
+# Fork current testnet state and run a scripted sequence, gating on invariants
+lafiya-cli rehearsal fork --network testnet
+lafiya-cli rehearsal run ops.yaml --assert
+```
+
+## Golden XDR fixtures
+
+Mutating subcommands have committed golden fixtures pinning the exact unsigned
+transaction envelope XDR for fixed inputs. Regenerate them explicitly with
+`UPDATE_GOLDEN=1`; mismatches print a decoded, semantic diff. See the
+[golden XDR fixtures spec](../../specs/golden-xdr-fixtures.md) for details.
+
+## `facility` subcommands
+
+The `facility` subcommands drive every entry point of the facility registry.
+Run `lafiya-cli facility --help` for the full list.
+
+| Subcommand | Description |
+| --- | --- |
+| `facility enroll <FACILITY_ID>` | Enroll a new facility in the registry. |
+| `facility deactivate <FACILITY_ID>` | Deactivate an enrolled facility. |
+| `facility reactivate <FACILITY_ID>` | Reactivate a previously deactivated facility. |
+| `facility affiliate <FACILITY_ID> <ATTESTER>` | Affiliate an attester with a facility. |
+| `facility disaffiliate <FACILITY_ID> <ATTESTER>` | Remove an attester's affiliation with a facility. |
+| `facility show <FACILITY_ID>` | Read a facility's record. |
+| `facility list-affiliations <FACILITY_ID>` | List the attesters affiliated with a facility. |
+
+### Preview flags
+
+Mutating `facility` subcommands support `--preview` to simulate the call and
+print the resolved arguments and expected state changes without submitting a
+transaction:
+
+```sh
+lafiya-cli facility enroll 0x1234... --preview
+lafiya-cli facility affiliate 0x1234... 0xabc... --preview
+```
+
+Pre-checks mirror contract errors (for example unknown facility, already
+enrolled, or inactive facility) and report a clear message before submission.
+
+### Read commands
+
+Read commands render facility records and affiliation lists:
+
+```sh
+lafiya-cli facility show 0x1234...
+lafiya-cli facility list-affiliations 0x1234...
+```
+
+### JSON output
+
+All `facility` subcommands support `--json`. Output conforms to the versioned
+schemas in `crates/lafiya-cli/schemas/` (for example
+`facility-show.v1.schema.json` and `facility-list-affiliations.v1.schema.json`):
+
+```sh
+lafiya-cli facility show 0x1234... --json
+lafiya-cli facility list-affiliations 0x1234... --json
+lafiya-cli facility enroll 0x1234... --preview --json
+```
 
 ## `pool` subcommands
 

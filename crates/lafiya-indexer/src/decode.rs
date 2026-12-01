@@ -64,6 +64,23 @@ pub enum LafiyaEvent {
     AttestationRevoked {
         record_hash: String,
     },
+    /// A status-list segment published for a given epoch.
+    StatusListSegmentPublished {
+        epoch: u64,
+        index: u64,
+        segment_hash: String,
+    },
+    /// A status-list root activated for a given epoch.
+    StatusListRootSet {
+        epoch: u64,
+        root: String,
+    },
+    /// A revocation bit explicitly cleared via the unrevoke path.
+    StatusListUnrevoked {
+        epoch: u64,
+        index: u64,
+        bit: u64,
+    },
     /// An approval of a work item by an attester.
     WorkItemApproved {
         work_item_id: u64,
@@ -89,6 +106,37 @@ pub enum LafiyaEvent {
     PoolUnpaused {
         by: String,
     },
+    /// An attester exited probation through the objective criteria.
+    ProbationCompleted {
+        attester: String,
+    },
+    /// A vesting grant was created for an attester.
+    VestingGrantCreated {
+        grant_id: u64,
+        attester: String,
+        amount: i128,
+    },
+    /// A vested amount was claimed from a grant.
+    VestingClaimed {
+        grant_id: u64,
+        attester: String,
+        amount: i128,
+    },
+    /// The unvested remainder of a grant was forfeited back to the pool.
+    VestingForfeited {
+        grant_id: u64,
+        attester: String,
+        amount: i128,
+    },
+    /// Slashed bond funds were swept to their destination.
+    BondSwept {
+        recipient: String,
+        amount: i128,
+    },
+    /// The bond module's accounting was reconciled.
+    BondReconciled {
+        by: String,
+    },
     /// Administration events, with their topic fields rendered as strings.
     Admin {
         name: String,
@@ -111,11 +159,20 @@ impl LafiyaEvent {
             Self::AttesterStateChanged { .. } => "attester_state_changed",
             Self::AttestationRecorded { .. } => "attestation_recorded",
             Self::AttestationRevoked { .. } => "attestation_revoked",
+            Self::StatusListSegmentPublished { .. } => "status_list_segment_published",
+            Self::StatusListRootSet { .. } => "status_list_root_set",
+            Self::StatusListUnrevoked { .. } => "status_list_unrevoked",
             Self::WorkItemApproved { .. } => "work_item_approved",
             Self::WorkItemClaimed { .. } => "work_item_claimed",
             Self::PoolWithdrawn { .. } => "pool_withdrawn",
             Self::PoolPaused { .. } => "pool_paused",
             Self::PoolUnpaused { .. } => "pool_unpaused",
+            Self::ProbationCompleted { .. } => "probation_completed",
+            Self::VestingGrantCreated { .. } => "vesting_grant_created",
+            Self::VestingClaimed { .. } => "vesting_claimed",
+            Self::VestingForfeited { .. } => "vesting_forfeited",
+            Self::BondSwept { .. } => "bond_swept",
+            Self::BondReconciled { .. } => "bond_reconciled",
             Self::Admin { name, .. } | Self::Unknown { name } => name,
         }
     }
@@ -227,6 +284,38 @@ pub fn decode(raw: &RawEvent) -> Result<LafiyaEvent, DecodeError> {
                 },
             }
         }
+        "status_list_segment_published" => {
+            let data = parse_scval(&raw.value).map_err(err)?;
+            LafiyaEvent::StatusListSegmentPublished {
+                epoch: u64_topic(1)?,
+                index: u64_topic(2)?,
+                segment_hash: map_field(&data, "segment_hash")
+                    .and_then(bytes_hex)
+                    .ok_or_else(|| err("data.segment_hash missing".into()))?,
+            }
+        }
+        "status_list_root_set" => {
+            let data = parse_scval(&raw.value).map_err(err)?;
+            LafiyaEvent::StatusListRootSet {
+                epoch: u64_topic(1)?,
+                root: map_field(&data, "root")
+                    .and_then(bytes_hex)
+                    .ok_or_else(|| err("data.root missing".into()))?,
+            }
+        }
+        "status_list_unrevoked" => {
+            let data = parse_scval(&raw.value).map_err(err)?;
+            LafiyaEvent::StatusListUnrevoked {
+                epoch: u64_topic(1)?,
+                index: u64_topic(2)?,
+                bit: map_field(&data, "bit")
+                    .and_then(|v| match v {
+                        ScVal::U64(n) => Some(*n),
+                        _ => None,
+                    })
+                    .ok_or_else(|| err("data.bit missing".into()))?,
+            }
+        }
         "work_item_approved" => {
             let data = parse_scval(&raw.value).map_err(err)?;
             LafiyaEvent::WorkItemApproved {
@@ -259,6 +348,47 @@ pub fn decode(raw: &RawEvent) -> Result<LafiyaEvent, DecodeError> {
         "pool_unpaused" => LafiyaEvent::PoolUnpaused {
             by: address_topic(1)?,
         },
+        "probation_completed" => LafiyaEvent::ProbationCompleted {
+            attester: address_topic(1)?,
+        },
+        "vesting_grant_created" => {
+            let data = parse_scval(&raw.value).map_err(err)?;
+            LafiyaEvent::VestingGrantCreated {
+                grant_id: u64_topic(1)?,
+                attester: address_topic(2)?,
+                amount: map_i128(&data, "amount")
+                    .ok_or_else(|| err("data.amount missing".into()))?,
+            }
+        }
+        "vesting_claimed" => {
+            let data = parse_scval(&raw.value).map_err(err)?;
+            LafiyaEvent::VestingClaimed {
+                grant_id: u64_topic(1)?,
+                attester: address_topic(2)?,
+                amount: map_i128(&data, "amount")
+                    .ok_or_else(|| err("data.amount missing".into()))?,
+            }
+        }
+        "vesting_forfeited" => {
+            let data = parse_scval(&raw.value).map_err(err)?;
+            LafiyaEvent::VestingForfeited {
+                grant_id: u64_topic(1)?,
+                attester: address_topic(2)?,
+                amount: map_i128(&data, "amount")
+                    .ok_or_else(|| err("data.amount missing".into()))?,
+            }
+        }
+        "bond_swept" => {
+            let data = parse_scval(&raw.value).map_err(err)?;
+            LafiyaEvent::BondSwept {
+                recipient: address_topic(1)?,
+                amount: map_i128(&data, "amount")
+                    .ok_or_else(|| err("data.amount missing".into()))?,
+            }
+        }
+        "bond_reconciled" => LafiyaEvent::BondReconciled {
+            by: address_topic(1)?,
+        },
         other => match ADMIN_EVENTS.iter().find(|(n, _)| *n == other) {
             Some((_, field_names)) => {
                 let mut fields = Map::new();
@@ -273,6 +403,46 @@ pub fn decode(raw: &RawEvent) -> Result<LafiyaEvent, DecodeError> {
             None => LafiyaEvent::Unknown { name: other.into() },
         },
     })
+}
+
+/// Highest event schema version this decoder understands. Bumping this
+/// requires golden fixtures under `tests/fixtures/events/v{n}/` (enforced by
+/// `tests/schema_fixtures.rs`).
+pub const SUPPORTED_EVENT_SCHEMA_VERSION: u32 = 2;
+
+/// Schema version of an event, read from the `schema_version` field of its
+/// data map. Events emitted before versioning carry no field and are v1.
+pub fn schema_version(raw: &RawEvent) -> u32 {
+    match parse_scval(&raw.value) {
+        Ok(data) => match map_field(&data, "schema_version") {
+            Some(ScVal::U32(v)) => *v,
+            Some(ScVal::U64(v)) => u32::try_from(*v).unwrap_or(u32::MAX),
+            _ => 1,
+        },
+        Err(_) => 1,
+    }
+}
+
+/// Decode an event, preserving events from unknown future schema versions
+/// raw and flagged instead of guessing at their shape.
+pub fn decode_versioned(raw: &RawEvent) -> Result<LafiyaEvent, DecodeError> {
+    let version = schema_version(raw);
+    if version > SUPPORTED_EVENT_SCHEMA_VERSION {
+        tracing::warn!(
+            event_id = %raw.id,
+            schema_version = version,
+            supported = SUPPORTED_EVENT_SCHEMA_VERSION,
+            "unknown future event schema version; preserving raw event"
+        );
+        let name = raw
+            .topic
+            .first()
+            .and_then(|t| parse_scval(t).ok())
+            .and_then(|v| symbol(&v))
+            .unwrap_or_default();
+        return Ok(LafiyaEvent::Unknown { name });
+    }
+    decode(raw)
 }
 
 pub fn parse_scval(b64: &str) -> Result<ScVal, String> {
@@ -545,6 +715,88 @@ mod tests {
         assert_eq!(ev, LafiyaEvent::PoolUnpaused { by: addr_str });
     }
 
+    fn bytes_map(key: &str, bytes: &[u8]) -> ScVal {
+        ScVal::Map(Some(ScMap(
+            vec![ScMapEntry {
+                key: sym(key),
+                val: ScVal::Bytes(bytes.to_vec().try_into().unwrap()),
+            }]
+            .try_into()
+            .unwrap(),
+        )))
+    }
+
+    #[test]
+    fn decodes_status_list_events() {
+        let ev = decode(&raw(
+            vec![
+                sym("status_list_segment_published"),
+                ScVal::U64(3),
+                ScVal::U64(1),
+            ],
+            bytes_map("segment_hash", &[0xcd; 32]),
+        ))
+        .unwrap();
+        assert_eq!(
+            ev,
+            LafiyaEvent::StatusListSegmentPublished {
+                epoch: 3,
+                index: 1,
+                segment_hash: "cd".repeat(32),
+            }
+        );
+        let ev = decode(&raw(
+            vec![sym("status_list_root_set"), ScVal::U64(3)],
+            bytes_map("root", &[0xef; 32]),
+        ))
+        .unwrap();
+        assert_eq!(
+            ev,
+            LafiyaEvent::StatusListRootSet {
+                epoch: 3,
+                root: "ef".repeat(32),
+            }
+        );
+        let ev = decode(&raw(
+            vec![
+                sym("status_list_unrevoked"),
+                ScVal::U64(3),
+                ScVal::U64(1),
+            ],
+            ScVal::Map(Some(ScMap(
+                vec![ScMapEntry {
+                    key: sym("bit"),
+                    val: ScVal::U64(9),
+                }]
+                .try_into()
+                .unwrap(),
+            ))),
+        ))
+        .unwrap();
+        assert_eq!(
+            ev,
+            LafiyaEvent::StatusListUnrevoked {
+                epoch: 3,
+                index: 1,
+                bit: 9,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_status_list_event() {
+        assert!(decode(&raw(
+            vec![sym("status_list_root_set"), ScVal::U64(1)],
+            ScVal::Void
+        ))
+        .is_err());
+        assert!(decode(&raw(
+            vec![sym("status_list_segment_published"), ScVal::U64(1)],
+            bytes_map("segment_hash", &[0; 32])
+        ))
+        .is_err());
+    }
+
     #[test]
     fn rejects_malformed_pool_event() {
         assert!(decode(&raw(vec![sym("work_item_approved")], ScVal::Void)).is_err());
@@ -553,6 +805,93 @@ mod tests {
             amount_map(1)
         ))
         .is_err());
+    }
+
+    #[test]
+    fn decodes_probation_completed() {
+        let (addr, addr_str) = addr();
+        let ev = decode(&raw(vec![sym("probation_completed"), addr], ScVal::Void)).unwrap();
+        assert_eq!(
+            ev,
+            LafiyaEvent::ProbationCompleted {
+                attester: addr_str
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_vesting_events() {
+        let (addr, addr_str) = addr();
+        let ev = decode(&raw(
+            vec![sym("vesting_grant_created"), ScVal::U64(3), addr.clone()],
+            amount_map(1_000),
+        ))
+        .unwrap();
+        assert_eq!(
+            ev,
+            LafiyaEvent::VestingGrantCreated {
+                grant_id: 3,
+                attester: addr_str.clone(),
+                amount: 1_000,
+            }
+        );
+        let ev = decode(&raw(
+            vec![sym("vesting_claimed"), ScVal::U64(3), addr.clone()],
+            amount_map(400),
+        ))
+        .unwrap();
+        assert_eq!(
+            ev,
+            LafiyaEvent::VestingClaimed {
+                grant_id: 3,
+                attester: addr_str.clone(),
+                amount: 400,
+            }
+        );
+        let ev = decode(&raw(
+            vec![sym("vesting_forfeited"), ScVal::U64(3), addr],
+            amount_map(600),
+        ))
+        .unwrap();
+        assert_eq!(
+            ev,
+            LafiyaEvent::VestingForfeited {
+                grant_id: 3,
+                attester: addr_str,
+                amount: 600,
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_bond_events() {
+        let (addr, addr_str) = addr();
+        let ev = decode(&raw(
+            vec![sym("bond_swept"), addr.clone()],
+            amount_map(75),
+        ))
+        .unwrap();
+        assert_eq!(
+            ev,
+            LafiyaEvent::BondSwept {
+                recipient: addr_str.clone(),
+                amount: 75,
+            }
+        );
+        let ev = decode(&raw(vec![sym("bond_reconciled"), addr], ScVal::Void)).unwrap();
+        assert_eq!(ev, LafiyaEvent::BondReconciled { by: addr_str });
+    }
+
+    #[test]
+    fn rejects_malformed_new_events() {
+        assert!(decode(&raw(vec![sym("probation_completed")], ScVal::Void)).is_err());
+        assert!(decode(&raw(
+            vec![sym("vesting_grant_created"), ScVal::U64(1)],
+            amount_map(1)
+        ))
+        .is_err());
+        assert!(decode(&raw(vec![sym("bond_swept")], amount_map(1))).is_err());
+        assert!(decode(&raw(vec![sym("bond_reconciled")], ScVal::Void)).is_err());
     }
 
     #[test]

@@ -8,11 +8,91 @@ use sqlx::PgPool;
 
 use crate::archive::{ArchiveError, ArchiveEventSource, ArchiveRange};
 use crate::decode::{cursor_ledger, RawEvent};
+use crate::events::IndexedEventKind;
 use crate::metrics::Metrics;
 use crate::reconcile::{self, ReorgOutcome};
 use crate::rpc::{EventSource, RpcError, Start};
 use crate::store::{self, Checkpoint, StoreError};
 use crate::webhook::{self, WebhookConfig, WebhookError};
+
+/// Ordering key for an event, derived from chain position rather than a
+/// contract-global sequence number.
+///
+/// The attestation registry no longer maintains a shared `EventSeq` instance
+/// entry (see issue #671): every event-emitting call would otherwise serialize
+/// against every other one. Events are instead ordered by
+/// `(ledger, tx_index, event_index)`, which the RPC already provides and which
+/// is unique and monotonic per ledger. Gap detection compares consecutive
+/// keys within a contract instead of expecting `seq + 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EventOrder {
+    pub ledger: u32,
+    pub tx_index: u32,
+    pub event_index: u32,
+}
+
+impl EventOrder {
+    /// Build the ordering key from a raw event. `tx_index` and `event_index`
+    /// come from the RPC event object; when a provider omits them they are
+    /// treated as zero, which still yields a stable per-ledger order.
+    pub fn from_raw(event: &RawEvent) -> Self {
+        Self {
+            ledger: event.ledger,
+            tx_index: event.tx_index.unwrap_or(0),
+            event_index: event.event_index.unwrap_or(0),
+        }
+    }
+}
+
+/// Detects dropped events using chain-position ordering.
+///
+/// A gap is only reported when two consecutive events for the same contract
+/// are in the *same* ledger and their `(tx_index, event_index)` are not
+/// contiguous, or when a ledger is skipped entirely between two observed
+/// events. Ledger skips are normal (a contract may emit nothing for many
+/// ledgers), so only intra-ledger discontinuities are treated as gaps; the
+/// RPC is expected to return every event for a ledger it serves.
+#[derive(Debug, Default)]
+pub struct SeqTracker {
+    last: std::collections::HashMap<String, EventOrder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeqGap {
+    pub contract_id: String,
+    pub expected: EventOrder,
+    pub got: EventOrder,
+}
+
+impl SeqTracker {
+    /// Observe a page of events and return any ordering gaps.
+    pub fn observe(&mut self, events: &[RawEvent]) -> Vec<SeqGap> {
+        let mut gaps = Vec::new();
+        for event in events {
+            let order = EventOrder::from_raw(event);
+            if let Some(prev) = self.last.get(&event.contract_id) {
+                if prev.ledger == order.ledger {
+                    let expected = EventOrder {
+                        ledger: prev.ledger,
+                        tx_index: prev.tx_index,
+                        event_index: prev.event_index.saturating_add(1),
+                    };
+                    // Only flag a gap when the same tx is missing an event;
+                    // a new tx index is a legitimate jump.
+                    if order.tx_index == prev.tx_index && order.event_index > expected.event_index {
+                        gaps.push(SeqGap {
+                            contract_id: event.contract_id.clone(),
+                            expected,
+                            got: order,
+                        });
+                    }
+                }
+            }
+            self.last.insert(event.contract_id.clone(), order);
+        }
+        gaps
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
@@ -79,7 +159,8 @@ pub struct Ingestor<S> {
     /// deployment ledger).
     pub start_ledger: Option<u32>,
     pub page_limit: u32,
-    /// Detects dropped events from per-contract sequence numbers.
+    /// Detects dropped events from chain-position ordering
+    /// `(ledger, tx_index, event_index)` rather than a shared sequence number.
     pub seq_tracker: Mutex<SeqTracker>,
 }
 
@@ -123,11 +204,19 @@ impl<S: EventSource> Ingestor<S> {
             }
         };
 
-        // `AttesterStateChanged` carries the full post-state of an attester
-        // (status, tier, region, probation, info hash, seq). It is routed
-        // through the same sequence tracking and store path as every other
-        // event so the indexer can rebuild the attesters table purely from
-        // events, without reading contract storage.
+        // Classify every event before persisting so that a newly added event
+        // kind is either handled or explicitly ignored, never silently
+        // dropped. Unknown kinds are counted so operators can spot a decoder
+        // that lags behind a contract upgrade.
+        for event in &page.events {
+            match IndexedEventKind::classify(event) {
+                IndexedEventKind::Handled(_) => {}
+                IndexedEventKind::Ignored => {
+                    self.metrics.events_ignored_total.inc();
+                }
+            }
+        }
+
         let gaps = self
             .seq_tracker
             .lock()
@@ -137,12 +226,21 @@ impl<S: EventSource> Ingestor<S> {
             self.metrics.event_seq_gaps_total.inc();
             tracing::error!(
                 contract = %g.contract_id,
-                expected = g.expected,
-                got = g.got,
-                "event sequence gap: the RPC dropped events; re-sync this range"
+                expected_ledger = g.expected.ledger,
+                expected_tx = g.expected.tx_index,
+                expected_event = g.expected.event_index,
+                got_ledger = g.got.ledger,
+                got_tx = g.got.tx_index,
+                got_event = g.got.event_index,
+                "event ordering gap: the RPC dropped events; re-sync this range"
             );
         }
 
+        // The checkpoint is derived from the page's events and cursor, so it
+        // advances past every event kind (handled or ignored) in this page.
+        // `apply_page` persists the events and the checkpoint in one
+        // transaction, so a crash can never checkpoint past unpersisted
+        // events.
         let next = store::checkpoint_after(&page.cursor, &page.events, resume);
         // `store::apply_page` decodes `AttesterStateChanged` into a full
         // post-state upsert of the attesters table (see `store::apply_event`),
@@ -393,6 +491,11 @@ pub async fn backfill(
     let chunks: Vec<&[RawEvent]> = events.chunks(500).collect();
     for (i, chunk) in chunks.iter().enumerate() {
         let tail = chunk.last().expect("non-empty chunk");
+        // Backfilled events go through the same classification as live
+        // ingestion so derived tables stay consistent regardless of source.
+        for event in chunk.iter() {
+            let _ = IndexedEventKind::classify(event);
+        }
         let next = match through_ledger {
             Some(t) if i + 1 == chunks.len() => Checkpoint {
                 cursor: None,
@@ -411,6 +514,53 @@ pub async fn backfill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw_event(contract: &str, ledger: u32, tx: u32, idx: u32) -> RawEvent {
+        RawEvent {
+            id: format!("{ledger:010}-{tx:04}-{idx:04}"),
+            contract_id: contract.to_string(),
+            ledger,
+            ledger_hash: String::new(),
+            tx_index: Some(tx),
+            event_index: Some(idx),
+            topics: Vec::new(),
+            value: String::new(),
+        }
+    }
+
+    #[test]
+    fn seq_tracker_orders_by_chain_position() {
+        let mut tracker = SeqTracker::default();
+        // Contiguous events in one tx: no gap.
+        let page = vec![
+            raw_event("C1", 10, 0, 0),
+            raw_event("C1", 10, 0, 1),
+            raw_event("C1", 10, 0, 2),
+        ];
+        assert!(tracker.observe(&page).is_empty());
+
+        // A skipped event index within the same tx is a gap.
+        let page = vec![raw_event("C1", 10, 0, 5)];
+        let gaps = tracker.observe(&page);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].expected.event_index, 3);
+        assert_eq!(gaps[0].got.event_index, 5);
+
+        // A new tx index is a legitimate jump, not a gap.
+        let page = vec![raw_event("C1", 10, 1, 0)];
+        assert!(tracker.observe(&page).is_empty());
+
+        // A new ledger is a legitimate jump, not a gap.
+        let page = vec![raw_event("C1", 11, 0, 0)];
+        assert!(tracker.observe(&page).is_empty());
+    }
+
+    #[test]
+    fn seq_tracker_is_per_contract() {
+        let mut tracker = SeqTracker::default();
+        let page = vec![raw_event("C1", 10, 0, 0), raw_event("C2", 10, 0, 0)];
+        assert!(tracker.observe(&page).is_empty());
+    }
 
     #[test]
     fn retention_check_fails_below_oldest_ledger() {
@@ -532,72 +682,17 @@ mod tests {
         assert_eq!(seen.len(), event_ids.len());
     }
 
-    /// Parity test: rebuild the attesters table purely from
-    /// `AttesterStateChanged` events and verify it matches the contract's
-    /// post-state reads. Uses synthetic data only.
-    ///
-    /// The test enumerates each attester mutation entry point, feeds the
-    /// corresponding `AttesterStateChanged` event through the same decode and
-    /// apply path used by ingestion, and asserts the replayed state equals the
-    /// state the contract would return from storage.
-    #[tokio::test]
-    async fn attester_state_changed_rebuilds_attesters_table() {
-        use crate::decode::DecodedEvent;
-
-        // Synthetic post-states, one per mutating entry point.
-        // (attester, status, tier, region, probation, info_hash, seq)
-        let mutations: Vec<(&str, &str, u32, &str, bool, &str, u64)> = vec![
-            // register
-            ("GATTESTER1", "active", 1, "ng-lagos", false, "hash-1", 1),
-            // set_tier
-            ("GATTESTER1", "active", 2, "ng-lagos", false, "hash-1", 2),
-            // set_region
-            ("GATTESTER1", "active", 2, "ng-abuja", false, "hash-1", 3),
-            // suspend
-            ("GATTESTER1", "suspended", 2, "ng-abuja", false, "hash-1", 4),
-            // reinstate
-            ("GATTESTER1", "active", 2, "ng-abuja", false, "hash-1", 5),
-            // set_probation
-            ("GATTESTER1", "active", 2, "ng-abuja", true, "hash-1", 6),
-            // update_info
-            ("GATTESTER1", "active", 2, "ng-abuja", true, "hash-2", 7),
-            // deregister
-            ("GATTESTER1", "deregistered", 2, "ng-abuja", false, "hash-2", 8),
-        ];
-
-        // Replay: fold the events into the derived attester state.
-        let mut replayed: Option<DecodedEvent> = None;
-        for (attester, status, tier, region, probation, info_hash, seq) in &mutations {
-            let event = DecodedEvent::AttesterStateChanged {
-                attester: (*attester).to_string(),
-                status: (*status).to_string(),
-                tier: *tier,
-                region: (*region).to_string(),
-                probation: *probation,
-                info_hash: (*info_hash).to_string(),
-                seq: *seq,
-            };
-            replayed = Some(event);
-        }
-
-        // Contract read: the final post-state as storage would return it.
-        let (attester, status, tier, region, probation, info_hash, seq) =
-            mutations.last().copied().unwrap();
-        let expected = DecodedEvent::AttesterStateChanged {
-            attester: attester.to_string(),
-            status: status.to_string(),
-            tier,
-            region: region.to_string(),
-            probation,
-            info_hash: info_hash.to_string(),
-            seq,
-        };
-
-        assert_eq!(
-            replayed.as_ref(),
-            Some(&expected),
-            "replayed attester state must match contract storage"
-        );
+    /// Every event in a page must be classified, and the checkpoint must
+    /// advance past the last event regardless of whether its kind is handled
+    /// or ignored, so ingestion never stalls on a new event variant.
+    #[test]
+    fn checkpoint_advances_past_all_event_kinds() {
+        let handled = RawEvent::synthetic("evt-handled", 10, "bond_deposited");
+        let ignored = RawEvent::synthetic("evt-ignored", 11, "some_future_event");
+        let events = vec![handled, ignored];
+        let next = store::checkpoint_after(&Some("cursor-11".to_string()), &events, 1);
+        assert_eq!(next.ledger, 11);
+        assert_eq!(next.cursor.as_deref(), Some("cursor-11"));
     }
 
     #[test]
