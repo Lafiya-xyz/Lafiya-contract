@@ -300,6 +300,21 @@ pub enum AttesterStatusKind {
     Expired,
 }
 
+/// Effective capabilities held by an account, as returned by
+/// `get_capabilities`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapabilitySnapshot {
+    /// Whether the account is the current admin.
+    pub is_admin: bool,
+    /// Whether the account holds the global `Registrar` role.
+    pub registrar: bool,
+    /// Whether the account holds the `Guardian` role.
+    pub guardian: bool,
+    /// The account's regional registrar assignment, if any.
+    pub regional_registrar: Option<RegionalRegistrarInfo>,
+}
+
 /// An allowlisted attester's metadata, suspension state, and computed validity
 /// state, as returned by `get_attester_status`.
 #[contracttype]
@@ -824,6 +839,8 @@ impl AttesterRegistry {
         Self::clear_attester_sessions(&env, &previous_attester);
         Self::record_status_change(&env, &previous_attester, false);
         Self::record_status_change(&env, &new_attester, !suspended);
+        Self::emit_state_changed(&env, &previous_attester);
+        Self::emit_state_changed(&env, &new_attester);
         AttesterRotated {
             previous_attester,
             new_attester,
@@ -861,6 +878,7 @@ impl AttesterRegistry {
             }
             Self::record_status_change(&env, &attester, false);
         }
+        Self::emit_state_changed(&env, &attester);
         AttesterRevoked {
             attester,
             seq: storage::next_event_seq(&env),
@@ -965,6 +983,21 @@ impl AttesterRegistry {
     /// Return whether `account` holds `role`.
     pub fn has_role(env: Env, role: Role, account: Address) -> bool {
         storage::has(&env, &DataKey::Role(role, account))
+    }
+
+    /// Return the effective capability snapshot for `account`: whether it is
+    /// the admin, which roles it holds, and its regional registrar assignment
+    /// (if any). Read-only; used by clients and the cross-contract property
+    /// harness to compute the effective-capability graph.
+    pub fn get_capabilities(env: Env, account: Address) -> CapabilitySnapshot {
+        let admin = Self::admin(&env).ok();
+        let is_admin = admin.as_ref() == Some(&account);
+        CapabilitySnapshot {
+            is_admin,
+            registrar: storage::has(&env, &DataKey::Role(Role::Registrar, account.clone())),
+            guardian: storage::has(&env, &DataKey::Role(Role::Guardian, account.clone())),
+            regional_registrar: storage::get(&env, &DataKey::RegionalRegistrar(account)),
+        }
     }
 
     /// Assign a delegated registrar to one region with a concurrent enrollment quota.
@@ -1195,6 +1228,7 @@ impl AttesterRegistry {
             Self::record_regional_attester(&env, &registrar, &attester);
         }
         storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Self::emit_state_changed(&env, &attester);
         AttesterAdded {
             attester,
             contract_kind: Symbol::new(&env, "attester_registry"),
@@ -1278,6 +1312,7 @@ impl AttesterRegistry {
             Self::record_regional_attester(&env, &registrar, &attester);
         }
         storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Self::emit_state_changed(&env, &attester);
         AttesterAdded {
             attester,
             contract_kind: Symbol::new(&env, "attester_registry"),
@@ -1333,6 +1368,7 @@ impl AttesterRegistry {
         storage::set(&env, &DataKey::Attester(attester.clone()), &info);
         Self::set_validity(&env, &attester, valid_from, valid_until);
         storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Self::emit_state_changed(&env, &attester);
         AttesterInfoUpdated {
             attester,
             contract_kind: Symbol::new(&env, "attester_registry"),
@@ -1403,6 +1439,7 @@ impl AttesterRegistry {
                     Self::record_regional_attester(&env, &registrar, &attester);
                 }
                 count += 1;
+                Self::emit_state_changed(&env, &attester);
                 AttesterAdded {
                     attester: attester.clone(),
                     contract_kind: Symbol::new(&env, "attester_registry"),
@@ -1473,6 +1510,7 @@ impl AttesterRegistry {
                 Self::clear_attester_sessions(&env, &attester);
                 count = count.saturating_sub(1);
                 Self::record_status_change(&env, &attester, false);
+                Self::emit_state_changed(&env, &attester);
                 AttesterRemoved {
                     attester: attester.clone(),
                     contract_kind: Symbol::new(&env, "attester_registry"),
@@ -1517,6 +1555,7 @@ impl AttesterRegistry {
                 storage::set(&env, &DataKey::AttesterCount, &(count - 1));
             }
             Self::record_status_change(&env, &attester, false);
+            Self::emit_state_changed(&env, &attester);
             AttesterRemoved {
                 attester: attester.clone(),
                 contract_kind: Symbol::new(&env, "attester_registry"),
@@ -1711,6 +1750,7 @@ impl AttesterRegistry {
         Self::clear_attester_sessions(&env, &attester);
         Self::record_status_change(&env, &attester, false);
         probation::flag_if_active(&env, &attester, &reason);
+        Self::emit_state_changed(&env, &attester);
         AttesterSuspended {
             attester,
             reason,
@@ -1740,6 +1780,7 @@ impl AttesterRegistry {
         info.suspended_since = None;
         storage::set(&env, &DataKey::Attester(attester.clone()), &info);
         Self::record_status_change(&env, &attester, true);
+        Self::emit_state_changed(&env, &attester);
         AttesterReinstated {
             attester,
             contract_kind: Symbol::new(&env, "attester_registry"),

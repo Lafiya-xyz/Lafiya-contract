@@ -6,13 +6,31 @@
 //! facility; verifiers use `was_affiliated_at` and `get_facility` to judge an
 //! existing attestation later. Enumeration follows ADR-0017: no on-chain
 //! directory, only a monotonic mutation cursor plus events.
+//!
+//! # Cross-contract call graph (acyclic)
+//!
+//! An affiliation is only *effective* while the attester is still active in
+//! `attester-registry` (issue #684). Rather than have `attester-registry` call
+//! back into this contract on removal or suspension (which would create a
+//! cycle), the check is performed lazily here:
+//!
+//! ```text
+//! attestation-registry ──▶ facility-registry ──▶ attester-registry
+//! ```
+//!
+//! `facility-registry` never calls `attestation-registry`, and
+//! `attester-registry` never calls `facility-registry`, so the graph is a DAG.
+//! The lazy cross-check costs one extra cross-contract call per
+//! `is_affiliated` / `get_effective_affiliation` invocation; callers that only
+//! need the stored periods can use `was_affiliated_at`, which does not
+//! cross-check.
 #![no_std]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use lafiya_contract_common::validate;
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, Address, BytesN, Env,
-    String, Vec,
+    contract, contractclient, contracterror, contractevent, contractimpl, contracttype, Address,
+    BytesN, Env, String, Vec,
 };
 
 const SCHEMA_VERSION: u32 = 2;
@@ -438,13 +456,31 @@ impl FacilityRegistry {
         Self::affiliate_count(&env, facility_id)
     }
 
-    /// Whether `attester` is affiliated with `facility_id` right now and the
-    /// facility is active.
+    /// Whether `attester` is affiliated with `facility_id` right now, the
+    /// facility is active, and the attester is still active in
+    /// `attester-registry`.
+    ///
+    /// The attester check is a lazy cross-contract call (see the module docs);
+    /// it costs one extra invocation. If no `attester-registry` is configured
+    /// the attester is treated as inactive, so stale affiliations can never be
+    /// effective by omission.
     pub fn is_affiliated(env: Env, facility_id: u64, attester: Address) -> bool {
-        Self::is_facility_active(env.clone(), facility_id)
-            && Self::periods(&env, facility_id, &attester)
-                .last()
-                .is_some_and(|last| last.until.is_none())
+        let effective = Self::effective_affiliation(&env, facility_id, &attester);
+        effective.affiliated && effective.attester_active && effective.facility_active
+    }
+
+    /// Explain whether an affiliation is effective and why (issue #684).
+    ///
+    /// `affiliated` reflects the stored open period; `attester_active` is the
+    /// lazy `attester-registry::is_attester` cross-check; `facility_active` is
+    /// this contract's own facility state. The affiliation is effective only
+    /// when all three are true.
+    pub fn get_effective_affiliation(
+        env: Env,
+        facility_id: u64,
+        attester: Address,
+    ) -> EffectiveAffiliation {
+        Self::effective_affiliation(&env, facility_id, &attester)
     }
 
     /// Whether `attester` was affiliated with `facility_id` at `timestamp`,

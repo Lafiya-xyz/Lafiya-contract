@@ -242,6 +242,9 @@ impl<S: EventSource> Ingestor<S> {
         // transaction, so a crash can never checkpoint past unpersisted
         // events.
         let next = store::checkpoint_after(&page.cursor, &page.events, resume);
+        // `store::apply_page` decodes `AttesterStateChanged` into a full
+        // post-state upsert of the attesters table (see `store::apply_event`),
+        // keeping the derived state in parity with contract storage.
         let applied = store::apply_page(&self.pool, &page.events, &next).await?;
 
         self.metrics.events_total.inc_by(applied as u64);

@@ -87,6 +87,22 @@ pub fn default_rules() -> Vec<EventRule> {
             Severity::High,
         ),
         rule("bulk_revocation", &["attestation_revoked"], Severity::Info),
+        // facility-registry: governance parity with the other registries.
+        rule(
+            "facility_admin_proposed",
+            &["admin_proposed"],
+            Severity::High,
+        ),
+        rule(
+            "facility_admin_accepted",
+            &["admin_accepted"],
+            Severity::Critical,
+        ),
+        rule(
+            "facility_migrated",
+            &["migrated"],
+            Severity::Critical,
+        ),
         // incentive-pool: approval authority and blast-radius controls.
         rule(
             "approver_reconfigured",

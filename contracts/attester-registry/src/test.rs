@@ -19,6 +19,35 @@ fn last_seq(env: &Env, contract: &Address) -> u64 {
     })
 }
 
+/// The `AttesterStateChanged` event emitted by the most recent mutation.
+///
+/// Every mutating entry point emits exactly one such event as its last event,
+/// so this is the event indexers use to rebuild attester state.
+fn last_state_changed(env: &Env, contract: &Address) -> AttesterStateChanged {
+    let events = env.events().all();
+    let (_, _, data) = events.last().expect("expected at least one event");
+    AttesterStateChanged::from_xdr(env, contract, &data)
+}
+
+/// The full post-state of `attester` as reported by contract reads.
+fn read_state(
+    env: &Env,
+    client: &AttesterRegistryClient,
+    attester: &Address,
+) -> Option<AttesterStateChanged> {
+    let status = client.get_attester_status(attester)?;
+    let info = status.info;
+    Some(AttesterStateChanged {
+        attester: attester.clone(),
+        status: status.status,
+        tier: info.tier,
+        region: info.region,
+        probation: info.probation,
+        info_hash: info.license_hash,
+        seq: last_seq(env, &client.address),
+    })
+}
+
 fn initialize_for_tests(client: &AttesterRegistryClient, admin: &Address) {
     client.grant_role(&Role::Registrar, admin);
     client.grant_role(&Role::Guardian, admin);
