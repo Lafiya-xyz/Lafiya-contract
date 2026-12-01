@@ -4,6 +4,7 @@ The rustdoc for this version is published alongside the site:
 
 - [`attester_registry`](api/attester_registry/index.html)
 - [`attestation_registry`](api/attestation_registry/index.html)
+- [`incentive_pool`](api/incentive_pool/index.html)
 - [`facility_registry`](api/facility_registry/index.html)
 - [`multisig_account`](api/multisig_account/index.html)
 - [`lafiya_commitment`](api/lafiya_commitment/index.html)
@@ -42,3 +43,12 @@ stored expiry is `min(patient_expiry, attested_at + max_age)`, using the max age
 in force then; it is reported as `expires_at` in `AttestationRecorded`. Later
 `set_max_attestation_age` calls are prospective and emit
 `MaxAttestationAgeChanged { old, new }`.
+
+## `attester_registry` additions
+
+- `get_identity_key(attester: Address) -> BytesN<32>` — returns a stable
+  identity key derived from the canonical licence hash. Follows rotations so
+  rotated keys keep the same identity. The pool uses this to enforce
+  `max_per_identity` across multiple attester addresses.
+- `get_interface()` — advertises the `identity_key` feature so older registries
+  without it still work with the pool's per-address fallback.

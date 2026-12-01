@@ -44,7 +44,10 @@ impl StorageKey for DataKey {
             | DataKey::AttesterValidity(..)
             | DataKey::RegionalRegistrarCount(..)
             | DataKey::RegionalAttester(..)
-            | DataKey::AttesterCounters(..) => Durability::Persistent,
+            | DataKey::AttesterCounters(..)
+            | DataKey::AttesterIdentity(..)
+            | DataKey::IdentityCanonical(..)
+            | DataKey::RotatedFrom(..) => Durability::Persistent,
         }
     }
 }
@@ -102,7 +105,7 @@ mod tests {
     use super::*;
     use crate::{AttesterRegistry, Role};
     use soroban_sdk::testutils::Address as _;
-    use soroban_sdk::{Address, Env};
+    use soroban_sdk::{Address, BytesN, Env};
 
     /// One sample of every `DataKey` variant. Keep in sync with the enum.
     fn all_keys(env: &Env) -> std::vec::Vec<DataKey> {
@@ -129,6 +132,9 @@ mod tests {
             DataKey::AttesterCounters(Address::generate(env)),
             DataKey::SlashedUnswept,
             DataKey::BondReconcile,
+            DataKey::AttesterIdentity(Address::generate(env)),
+            DataKey::IdentityCanonical(BytesN::from_array(env, &[0; 32])),
+            DataKey::RotatedFrom(Address::generate(env)),
         ]
     }
 

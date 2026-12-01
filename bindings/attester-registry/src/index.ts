@@ -144,6 +144,19 @@ suspended: boolean;
 
 
 /**
+ * Feature descriptor returned by `get_interface`, used by downstream
+ * contracts to negotiate optional capabilities.
+ */
+export interface InterfaceDescriptor {
+  /**
+ * Whether `get_identity_key` is supported and returns stable identity
+ * keys that follow licence rotations.
+ */
+identity_keys: boolean;
+}
+
+
+/**
  * Snapshot of the bond module's accounting, as returned by `bond_reconcile`.
  */
 export interface BondReconciliation {
@@ -164,7 +177,6 @@ token_balance: i128;
  */
 balanced: boolean;
 }
-=======
 
 
 
@@ -490,6 +502,25 @@ export interface Client {
   get_attester_trust_revoked_after: ({attester}: {attester: string}, options?: MethodOptions) => Promise<AssembledTransaction<Option<bigint>>>
 
   /**
+   * Construct and simulate a get_identity_key transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Return the stable identity key for `attester`, derived from the
+   * canonical licence hash. The key follows licence rotations, so every
+   * address that shares the same underlying licence resolves to the same
+   * 32-byte identity key. Returns `None` if `attester` is not currently
+   * allowlisted or has no licence hash on record.
+   */
+  get_identity_key: ({attester}: {attester: string}, options?: MethodOptions) => Promise<AssembledTransaction<Option<Buffer>>>
+
+  /**
+   * Construct and simulate a get_interface transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Return the interface descriptor for this contract, including the
+   * `identity_keys` feature flag. Consumers (e.g. `incentive-pool`) use
+   * this to negotiate whether per-identity caps are supported, falling
+   * back to per-address behaviour when `identity_keys` is `false`.
+   */
+  get_interface: (options?: MethodOptions) => Promise<AssembledTransaction<InterfaceDescriptor>>
+
+  /**
    * Construct and simulate a bond_reconcile transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Reconcile the bond module's accounting against the token balance held by
    * the contract. Returns the sum of all outstanding bonds, the amount of
@@ -617,6 +648,8 @@ export class Client extends ContractClient {
         get_attester_status: this.txFromJSON<Option<AttesterStatus>>,
         update_attester_info: this.txFromJSON<Result<void>>,
         add_attester_with_info: this.txFromJSON<Result<void>>,
+        get_identity_key: this.txFromJSON<Option<Buffer>>,
+        get_interface: this.txFromJSON<InterfaceDescriptor>,
         bond_reconcile: this.txFromJSON<BondReconciliation>,
         try_promote: this.txFromJSON<Result<void>>,
         extend_probation: this.txFromJSON<Result<void>>
