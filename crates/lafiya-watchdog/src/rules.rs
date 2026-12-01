@@ -17,14 +17,8 @@ pub const WATCHDOG_FAILING: &str = "watchdog_failing";
 pub const ATTESTATION_EXPIRING: &str = "attestation_expiring";
 /// A patient-initiated dispute overlay was recorded on an attestation.
 pub const ATTESTATION_DISPUTED: &str = "attestation_disputed";
-/// An attester's session generation was bumped, invalidating every session
-/// issued under the previous generation (suspend, remove, rotate, or an
-/// explicit `revoke_all_sessions`).
-pub const SESSIONS_INVALIDATED: &str = "sessions_invalidated";
-/// A status-list root was activated for an epoch.
-pub const STATUS_LIST_EPOCH_ACTIVATED: &str = "status_list_epoch_activated";
-/// A previously revoked status-list bit was explicitly cleared.
-pub const STATUS_LIST_UNREVOKED: &str = "status_list_unrevoked";
+/// The incentive pool's on-chain `check_invariants()` reported violations.
+pub const POOL_INVARIANT_VIOLATION: &str = "pool_invariant_violation";
 
 pub struct Engine {
     rules: Vec<EventRule>,
@@ -39,6 +33,23 @@ pub struct Engine {
     expiry_threshold_ledgers: Option<u32>,
     /// Whether disputes should be surfaced as alerts.
     alert_on_dispute: bool,
+    /// Incentive-pool rule thresholds and severities.
+    pool: PoolRules,
+}
+
+/// Rules for the incentive pool's on-chain `check_invariants()` report.
+#[derive(Debug, Clone)]
+pub struct PoolRules {
+    /// Severity raised when the pool reports invariant violations.
+    pub invariant_severity: Severity,
+}
+
+impl Default for PoolRules {
+    fn default() -> PoolRules {
+        PoolRules {
+            invariant_severity: Severity::Critical,
+        }
+    }
 }
 
 /// Default rules from the issue: privileged changes are critical, pause
@@ -48,6 +59,8 @@ pub fn default_rules() -> Vec<EventRule> {
         kind: kind.into(),
         events: events.iter().map(|e| e.to_string()).collect(),
         severity,
+        runbook: Some(format!("docs/runbooks/watchdog.md#{kind}")),
+        dedup_key: None,
     };
     vec![
         rule(
@@ -67,6 +80,12 @@ pub fn default_rules() -> Vec<EventRule> {
             Severity::Critical,
         ),
         rule("pause_toggled", &["paused", "unpaused"], Severity::High),
+        // Staleness policy change; prospective only, but worth a human look.
+        rule(
+            "max_attestation_age_changed",
+            &["max_attestation_age_changed"],
+            Severity::High,
+        ),
         rule("bulk_revocation", &["attestation_revoked"], Severity::Info),
         // incentive-pool: approval authority and blast-radius controls.
         rule(
@@ -84,26 +103,12 @@ pub fn default_rules() -> Vec<EventRule> {
             &["work_item_proposed", "work_item_endorsed"],
             Severity::Info,
         ),
-        // attester-registry: O(1) mass invalidation of session keys.
+        // attester-registry: registrar quota consumption is informational;
+        // the 80% threshold is enforced in `evaluate_raw`.
         rule(
-            "sessions_invalidated",
-            &[
-                "sessions_invalidated",
-                "session_generation_bumped",
-                "revoke_all_sessions",
-            ],
-            Severity::High,
-        ),
-        // attestation-registry: epoch-versioned status list.
-        rule(
-            "status_list_epoch_activated",
-            &["status_list_epoch_activated", "status_list_root_set"],
+            "registrar_quota_consumed",
+            &["RegistrarQuotaConsumed"],
             Severity::Info,
-        ),
-        rule(
-            "status_list_unrevoked",
-            &["status_list_unrevoked", "unrevoke"],
-            Severity::High,
         ),
     ]
 }
@@ -142,6 +147,7 @@ impl Engine {
             expected_wasm: BTreeMap::new(),
             expiry_threshold_ledgers: cfg.attestation_expiry_threshold_ledgers,
             alert_on_dispute: cfg.alert_on_dispute,
+            pool: PoolRules::default(),
         }
         fresh
     }
@@ -218,6 +224,28 @@ impl Engine {
             self.expected_wasm.insert(e.contract.clone(), hash);
         }
 
+        if e.name == "upgrade_announced" {
+            // Announcement opens the mandatory delay window; guardians must
+            // review before `upgrade` can execute. The new wasm hash is the
+            // first topic, the executable-at ledger the second (if present).
+            let hash = e
+                .topics
+                .first()
+                .cloned()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let executable_at = e.topics.get(1).cloned().unwrap_or_default();
+            let mut summary = format!(
+                "multisig-account upgrade to wasm {hash} announced on {}",
+                e.contract
+            );
+            if !executable_at.is_empty() {
+                summary.push_str(&format!("; executable at ledger {executable_at}"));
+            }
+            summary.push_str(" — guardians may cancel before execution");
+            alerts.push(self.alert(ACCOUNT_UPGRADE_PENDING, Severity::High, summary, e));
+        }
+
         if self.alert_on_dispute && e.name == "attestation_disputed" {
             alerts.push(self.alert(
                 ATTESTATION_DISPUTED,
@@ -227,49 +255,18 @@ impl Engine {
             ));
         }
 
-        if matches("session_generation_bumped", &e.name)
-            || matches("revoke_all_sessions", &e.name)
-            || matches("sessions_invalidated", &e.name)
-        {
-            // The attester is the first topic; the new generation, when
-            // present, is the second.
-            let attester = e.topics.first().cloned().unwrap_or_default();
-            let generation = e
-                .topics
-                .get(1)
-                .map(|g| format!(" (generation {g})"))
-                .unwrap_or_default();
-            alerts.push(self.alert(
-                SESSIONS_INVALIDATED,
-                Severity::High,
-                format!(
-                    "all sessions for attester {attester} invalidated{generation} on {}",
-                    e.contract
-                ),
-                e,
-            ));
+        if e.name == "RegistrarQuotaConsumed" {
+            if let Some(alert) = self.quota_threshold_alert(e) {
+                alerts.push(alert);
+            }
         }
 
-        if matches("status_list_epoch_activated", &e.name)
-            || matches("status_list_root_set", &e.name)
-        {
-            let epoch = e.topics.first().cloned().unwrap_or_default();
+        if e.name == "ScheduledRemovalOverdue" {
             alerts.push(self.alert(
-                STATUS_LIST_EPOCH_ACTIVATED,
-                Severity::Info,
-                format!("status list root activated for epoch {epoch} on {}", e.contract),
-                e,
-            ));
-        }
-
-        if matches("status_list_unrevoked", &e.name) || matches("unrevoke", &e.name) {
-            let epoch = e.topics.first().cloned().unwrap_or_default();
-            let index = e.topics.get(1).cloned().unwrap_or_default();
-            alerts.push(self.alert(
-                STATUS_LIST_UNREVOKED,
+                SCHEDULED_REMOVAL_OVERDUE,
                 Severity::High,
                 format!(
-                    "status list bit {index} unrevoked in epoch {epoch} on {}",
+                    "scheduled removal time passed but attester is still active on {}",
                     e.contract
                 ),
                 e,
@@ -299,6 +296,46 @@ impl Engine {
         }
 
         alerts
+    }
+
+    /// Build a `REGISTRAR_QUOTA_NEAR_LIMIT` alert when a
+    /// `RegistrarQuotaConsumed` event reports usage at or above
+    /// [`QUOTA_ALERT_PERCENT`] of either the active or the windowed
+    /// lifetime enrollment cap.
+    ///
+    /// Event data is expected to carry `active_count`, `active_cap`,
+    /// `lifetime_enrollments` and `lifetime_cap` (bare integers or a JSON
+    /// object). Missing or zero caps are ignored.
+    fn quota_threshold_alert(&self, e: &Event) -> Option<Alert> {
+        let active = parse_amount(&e.data).and_then(|_| field(&e.data, "active_count"));
+        let active_cap = field(&e.data, "active_cap");
+        let lifetime = field(&e.data, "lifetime_enrollments");
+        let lifetime_cap = field(&e.data, "lifetime_cap");
+
+        let mut breached = Vec::new();
+        if let (Some(count), Some(cap)) = (active, active_cap) {
+            if cap > 0 && count * 100 >= cap * QUOTA_ALERT_PERCENT as i128 {
+                breached.push(format!("active {count}/{cap}"));
+            }
+        }
+        if let (Some(count), Some(cap)) = (lifetime, lifetime_cap) {
+            if cap > 0 && count * 100 >= cap * QUOTA_ALERT_PERCENT as i128 {
+                breached.push(format!("lifetime {count}/{cap}"));
+            }
+        }
+        if breached.is_empty() {
+            return None;
+        }
+        Some(self.alert(
+            REGISTRAR_QUOTA_NEAR_LIMIT,
+            Severity::High,
+            format!(
+                "registrar quota at >= {QUOTA_ALERT_PERCENT}% on {}: {}",
+                e.contract,
+                breached.join(", ")
+            ),
+            e,
+        ))
     }
 
     /// Check an attestation entry's remaining TTL (in ledgers) against the
@@ -361,6 +398,34 @@ impl Engine {
 }
 
 impl Engine {
+    /// Alert when the incentive pool's on-chain `check_invariants()` reports
+    /// violations. Healthy reports (no violations) are silent.
+    pub fn observe_pool_invariants(
+        &self,
+        contract: &str,
+        violations: &[String],
+        ledger: u32,
+    ) -> Option<Alert> {
+        if violations.is_empty() {
+            return None;
+        }
+        Some(Alert {
+            kind: POOL_INVARIANT_VIOLATION.into(),
+            severity: self.pool.invariant_severity,
+            summary: format!(
+                "incentive pool invariants violated: {}",
+                violations.join(", ")
+            ),
+            ledger,
+            contract: contract.into(),
+            details: violations
+                .iter()
+                .map(|v| format!("violation: {v}"))
+                .collect(),
+            explorer_link: None,
+        })
+    }
+
     /// Alert when a contract's on-chain `check_invariants()` reports violations.
     pub fn observe_invariants(
         &self,
@@ -451,6 +516,23 @@ fn parse_amount(data: &str) -> Option<i128> {
     rest[..end].parse::<i128>().ok()
 }
 
+/// Extract a named integer field from event data, which may be a bare
+/// integer or a JSON object with that field.
+fn field(data: &str, name: &str) -> Option<i128> {
+    let data = data.trim();
+    if let Ok(n) = data.parse::<i128>() {
+        return Some(n);
+    }
+    let key = format!("\"{name}\"");
+    let idx = data.find(&key)?;
+    let rest = &data[idx + key.len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .unwrap_or(rest.len());
+    rest[..end].parse::<i128>().ok()
+}
+
 fn self_alert(kind: &str, summary: String, ledger: u32) -> Alert {
     Alert {
         kind: kind.into(),
@@ -526,6 +608,15 @@ mod tests {
         assert_eq!(kinds(&a), vec![("probation_breach", Severity::High)]);
         let a = Engine::new(&cfg()).evaluate(&ev("slash_executed", 1, &["1", "GATT"]));
         assert_eq!(kinds(&a), vec![("attester_slashed", Severity::High)]);
+    }
+
+    #[test]
+    fn max_attestation_age_change_is_high() {
+        let a = Engine::new(&cfg()).evaluate(&ev("max_attestation_age_changed", 1, &[]));
+        assert_eq!(
+            kinds(&a),
+            vec![("max_attestation_age_changed", Severity::High)]
+        );
     }
 
     #[test]
@@ -611,6 +702,31 @@ mod tests {
     }
 
     #[test]
+    fn pool_invariant_violations_are_reported() {
+        let e = Engine::new(&cfg());
+        assert!(e.observe_pool_invariants("POOL", &[], 1).is_none());
+        let a = e
+            .observe_pool_invariants("POOL", &["balance_below_reserved".into()], 2)
+            .unwrap();
+        assert_eq!(
+            (a.kind.as_str(), a.severity),
+            (POOL_INVARIANT_VIOLATION, Severity::Critical)
+        );
+        assert!(a.summary.contains("balance_below_reserved"));
+    }
+
+    #[test]
+    fn pool_invariant_severity_is_configurable() {
+        let e = Engine::new(&cfg()).with_pool_rules(PoolRules {
+            invariant_severity: Severity::High,
+        });
+        let a = e
+            .observe_pool_invariants("POOL", &["total_paid_exceeds_deposited".into()], 3)
+            .unwrap();
+        assert_eq!(a.severity, Severity::High);
+    }
+
+    #[test]
     fn invariant_violations_are_critical_and_healthy_is_silent() {
         let e = Engine::new(&cfg());
         assert!(e.observe_invariants("CREG", &[], 1).is_none());
@@ -686,6 +802,31 @@ mod tests {
     }
 
     #[test]
+    fn pending_account_upgrade_is_flagged() {
+        let a = Engine::new(&cfg()).evaluate(&ev(
+            "upgrade_announced",
+            1,
+            &[&"ee".repeat(32), "1234"],
+        ));
+        assert!(kinds(&a).contains(&(ACCOUNT_UPGRADE_PENDING, Severity::High)));
+        let pending = a
+            .iter()
+            .find(|a| a.kind == ACCOUNT_UPGRADE_PENDING)
+            .unwrap();
+        assert!(pending.summary.contains(&"ee".repeat(32)));
+        assert!(pending.summary.contains("1234"));
+    }
+
+    #[test]
+    fn account_upgrade_cancellation_is_high() {
+        let a = Engine::new(&cfg()).evaluate(&ev("upgrade_cancelled", 1, &[]));
+        assert_eq!(
+            kinds(&a),
+            vec![("account_upgrade_cancelled", Severity::High)]
+        );
+    }
+
+    #[test]
     fn dispute_alert_can_be_disabled() {
         let mut c = cfg();
         c.alert_on_dispute = false;
@@ -694,38 +835,47 @@ mod tests {
             .is_empty());
     }
 
+    fn quota_ev(data: &str) -> Event {
+        let mut e = ev("RegistrarQuotaConsumed", 1, &[]);
+        e.data = data.into();
+        e
+    }
+
     #[test]
-    fn session_generation_bump_is_high() {
-        let a = Engine::new(&cfg()).evaluate(&ev(
-            "session_generation_bumped",
-            1,
-            &["GATT", "3"],
+    fn registrar_quota_below_threshold_is_silent() {
+        let a = Engine::new(&cfg()).evaluate(&quota_ev(
+            r#"{"active_count":5,"active_cap":10,"lifetime_enrollments":5,"lifetime_cap":10}"#,
         ));
-        assert_eq!(kinds(&a), vec![(SESSIONS_INVALIDATED, Severity::High)]);
-        assert!(a[0].summary.contains("GATT"));
-        assert!(a[0].summary.contains("generation 3"));
+        assert!(a.iter().all(|a| a.kind != REGISTRAR_QUOTA_NEAR_LIMIT));
     }
 
     #[test]
-    fn revoke_all_sessions_is_high() {
-        let a = Engine::new(&cfg()).evaluate(&ev("revoke_all_sessions", 1, &["GATT"]));
-        assert_eq!(kinds(&a), vec![(SESSIONS_INVALIDATED, Severity::High)]);
+    fn registrar_quota_at_threshold_alerts() {
+        let a = Engine::new(&cfg()).evaluate(&quota_ev(
+            r#"{"active_count":8,"active_cap":10,"lifetime_enrollments":1,"lifetime_cap":10}"#,
+        ));
+        let q: Vec<_> = a
+            .iter()
+            .filter(|a| a.kind == REGISTRAR_QUOTA_NEAR_LIMIT)
+            .collect();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].severity, Severity::High);
+        assert!(q[0].summary.contains("active 8/10"));
     }
 
     #[test]
-    fn status_list_epoch_activation_is_info() {
-        let a = Engine::new(&cfg()).evaluate(&ev("status_list_epoch_activated", 1, &["7"]));
-        assert_eq!(
-            kinds(&a),
-            vec![(STATUS_LIST_EPOCH_ACTIVATED, Severity::Info)]
-        );
-        assert!(a[0].summary.contains("epoch 7"));
+    fn registrar_lifetime_quota_threshold_alerts() {
+        let a = Engine::new(&cfg()).evaluate(&quota_ev(
+            r#"{"active_count":1,"active_cap":10,"lifetime_enrollments":9,"lifetime_cap":10}"#,
+        ));
+        assert!(a
+            .iter()
+            .any(|a| a.kind == REGISTRAR_QUOTA_NEAR_LIMIT && a.summary.contains("lifetime 9/10")));
     }
 
     #[test]
-    fn status_list_unrevoke_is_high() {
-        let a = Engine::new(&cfg()).evaluate(&ev("status_list_unrevoked", 1, &["7", "42"]));
-        assert_eq!(kinds(&a), vec![(STATUS_LIST_UNREVOKED, Severity::High)]);
-        assert!(a[0].summary.contains("42"));
+    fn scheduled_removal_overdue_alerts() {
+        let a = Engine::new(&cfg()).evaluate(&ev("ScheduledRemovalOverdue", 1, &["GATT"]));
+        assert!(kinds(&a).contains(&(SCHEDULED_REMOVAL_OVERDUE, Severity::High)));
     }
 }

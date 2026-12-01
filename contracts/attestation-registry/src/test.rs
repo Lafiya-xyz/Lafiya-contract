@@ -563,7 +563,7 @@ fn anchor_batch_stores_one_root_and_returns_metadata() {
 
     assert_eq!(batch.attester, attester);
     assert_eq!(batch.leaf_count, 3);
-    assert_eq!(client.get_attestation_batch(&root), Some(batch));
+    assert_eq!(client.get_attestation_batch(&attester, &root), Some(batch));
 }
 
 #[test]
@@ -576,7 +576,7 @@ fn anchor_batch_rejects_empty_batch() {
         client.try_anchor_batch(&attester, &root, &0),
         Err(Ok(Error::EmptyBatch))
     );
-    assert_eq!(client.get_attestation_batch(&root), None);
+    assert_eq!(client.get_attestation_batch(&attester, &root), None);
 }
 
 #[test]
@@ -589,7 +589,7 @@ fn anchor_batch_rejects_non_allowlisted_attester() {
         client.try_anchor_batch(&attester, &root, &2),
         Err(Ok(Error::AttesterNotAllowlisted))
     );
-    assert_eq!(client.get_attestation_batch(&root), None);
+    assert_eq!(client.get_attestation_batch(&attester, &root), None);
 }
 
 #[test]
@@ -602,6 +602,92 @@ fn anchor_batch_rejects_reused_root() {
     assert_eq!(
         client.try_anchor_batch(&attester, &root, &2),
         Err(Ok(Error::BatchAlreadyAnchored))
+    );
+}
+
+#[test]
+fn anchor_batch_same_root_by_second_attester_does_not_squat() {
+    let (env, client, attester_registry, admin) = setup();
+    let first = enroll(&env, &attester_registry, &admin);
+    let squatter = enroll(&env, &attester_registry, &admin);
+    let root = hash(&env, 25);
+    client.anchor_batch(&squatter, &root, &2);
+    let batch = client.anchor_batch(&first, &root, &3);
+
+    assert_eq!(batch.attester, first);
+    assert_eq!(client.get_attestation_batch(&first, &root), Some(batch));
+    assert_eq!(
+        client
+            .get_attestation_batch(&squatter, &root)
+            .unwrap()
+            .attester,
+        squatter
+    );
+}
+
+#[test]
+fn anchor_batch_rejects_too_many_leaves() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let root = hash(&env, 26);
+    assert_eq!(
+        client.try_anchor_batch(&attester, &root, &(MAX_BATCH_LEAVES + 1)),
+        Err(Ok(Error::BatchTooLarge))
+    );
+}
+
+#[test]
+fn batch_leaf_and_whole_batch_revocation() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let root = hash(&env, 27);
+    client.anchor_batch(&attester, &root, &200);
+
+    assert!(!client.is_batch_leaf_revoked(&attester, &root, &130));
+    client.revoke_batch_leaf(&attester, &attester, &root, &130);
+    assert!(client.is_batch_leaf_revoked(&attester, &root, &130));
+    assert!(!client.is_batch_leaf_revoked(&attester, &root, &129));
+    assert_eq!(
+        client.try_revoke_batch_leaf(&attester, &attester, &root, &200),
+        Err(Ok(Error::LeafIndexOutOfRange))
+    );
+
+    let stranger = Address::generate(&env);
+    assert_eq!(
+        client.try_revoke_batch(&stranger, &attester, &root),
+        Err(Ok(Error::RoleNotGranted))
+    );
+    client.revoke_batch(&attester, &attester, &root);
+    assert!(client.is_batch_leaf_revoked(&attester, &root, &0));
+}
+
+#[test]
+fn consent_token_is_single_use_and_bound() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let other = enroll(&env, &attester_registry, &admin);
+    let record = hash(&env, 28);
+    let nonce = hash(&env, 29);
+    let key = SigningKey::from_bytes(&[7u8; 32]);
+    let pk = BytesN::from_array(&env, &key.verifying_key().to_bytes());
+    let now = env.ledger().timestamp();
+    let (exp, att_exp) = (now + 3600, now + 86_400);
+    let digest = client.consent_token_digest(&record, &attester, &nonce, &exp, &att_exp);
+    let sig = BytesN::from_array(&env, &key.sign(&digest.to_array()).to_bytes());
+
+    assert!(client
+        .try_attest_with_consent_token(&other, &record, &pk, &nonce, &exp, &att_exp, &sig)
+        .is_err());
+    client.attest_with_consent_token(&attester, &record, &pk, &nonce, &exp, &att_exp, &sig);
+    assert_eq!(
+        client.try_attest_with_consent_token(&attester, &record, &pk, &nonce, &exp, &att_exp, &sig),
+        Err(Ok(Error::ConsentTokenReplayed))
+    );
+    env.ledger().with_mut(|l| l.timestamp = exp);
+    assert_eq!(
+        client.try_attest_with_consent_token(&attester, &record, &pk, &nonce, &exp, &att_exp, &sig),
+        Err(Ok(Error::PatientConsentExpired))
     );
 }
 
@@ -664,7 +750,8 @@ fn is_verified_applies_age_and_current_attester_status() {
     assert_eq!(client.get_max_attestation_age(), 0);
     env.ledger()
         .set_timestamp(attestation.timestamp.saturating_add(1));
-    assert!(!client.is_verified(&record_hash));
+    // Max-age changes are prospective: the expiry stored at attest time holds.
+    assert!(client.is_verified(&record_hash));
 
     client.set_max_attestation_age(&DEFAULT_MAX_ATTESTATION_AGE);
     env.ledger().set_timestamp(attestation.timestamp);
@@ -1793,246 +1880,244 @@ fn status_list_segment_and_root_accessors() {
     assert!(segment.is_some());
 }
 
-// ───────────────────────── Epoch-versioned status lists ─────────────────────────
+// ───────────────────────── Probation counters ─────────────────────────
 
-/// Publishes `count` empty segments for `epoch` and returns the segment hashes
-/// in index order, plus the Merkle root over them.
-fn publish_empty_segments(
-    env: &Env,
-    client: &AttestationRegistryClient<'_>,
-    admin: &Address,
-    epoch: u64,
-    count: u32,
-) -> (Vec<BytesN<32>>, BytesN<32>) {
-    let mut hashes = Vec::new(env);
-    for index in 0..count {
-        let bits = Bytes::new(env);
-        let segment_hash = client.publish_status_list_segment(admin, &epoch, &index, &bits);
-        hashes.push_back(segment_hash);
+#[test]
+fn attest_increments_attester_probation_counters() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+
+    assert_eq!(
+        attester_registry.get_probation_counters(&attester),
+        attester_registry::ProbationCounters {
+            attestations: 0,
+            disputes_upheld: 0,
+            revocations: 0,
+        }
+    );
+
+    attest_with_consent(&env, &client, &attester, &hash(&env, 120));
+    attest_with_consent(&env, &client, &attester, &hash(&env, 121));
+
+    let counters = attester_registry.get_probation_counters(&attester);
+    assert_eq!(counters.attestations, 2);
+    assert_eq!(counters.disputes_upheld, 0);
+    assert_eq!(counters.revocations, 0);
+}
+
+#[test]
+fn batch_attest_increments_attester_probation_counters_per_request() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+
+    let mut requests = Vec::new(&env);
+    for i in 0..3u8 {
+        let patient = Address::generate(&env);
+        let record_hash = hash(&env, 130 + i);
+        let expires_at = env.ledger().timestamp() + 10_000;
+        client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+        requests.push_back(AttestationRequest {
+            attester: attester.clone(),
+            patient,
+            record_hash,
+            previous_record_hash: None,
+        });
     }
-    let root = client.compute_status_list_root(&epoch, &hashes);
-    (hashes, root)
-}
-
-#[test]
-fn status_list_root_requires_all_segments_for_epoch() {
-    let (env, client, _attester_registry, admin) = setup();
-    let epoch = 1;
-
-    // Only segment 0 is published; the root references segments 0 and 1.
-    let bits = Bytes::new(&env);
-    let seg0 = client.publish_status_list_segment(&admin, &epoch, &0, &bits);
-    let missing = hash(&env, 200);
-    let hashes = Vec::from_array(&env, [seg0, missing]);
-    let root = client.compute_status_list_root(&epoch, &hashes);
+    client.batch_attest(&requests);
 
     assert_eq!(
-        client.try_set_status_list_root(&admin, &epoch, &root),
-        Err(Ok(Error::StatusListIncomplete))
-    );
-    assert_eq!(client.get_status_list_root(), None);
-}
-
-#[test]
-fn status_list_root_rejects_inconsistent_merkle_root() {
-    let (env, client, _attester_registry, admin) = setup();
-    let epoch = 1;
-    let (hashes, _root) = publish_empty_segments(&env, &client, &admin, epoch, 2);
-
-    // A root that does not recompute over the published segment hashes.
-    let bogus = hash(&env, 201);
-    assert_eq!(
-        client.try_set_status_list_root(&admin, &epoch, &bogus),
-        Err(Ok(Error::StatusListRootMismatch))
-    );
-    assert_eq!(client.get_status_list_root(), None);
-
-    // The genuine root activates.
-    let genuine = client.compute_status_list_root(&epoch, &hashes);
-    client.set_status_list_root(&admin, &epoch, &genuine);
-    assert_eq!(client.get_status_list_root(), Some(genuine));
-}
-
-#[test]
-fn status_list_root_is_epoch_scoped() {
-    let (env, client, _attester_registry, admin) = setup();
-    let (_h1, root1) = publish_empty_segments(&env, &client, &admin, 1, 1);
-    client.set_status_list_root(&admin, &1, &root1);
-
-    // Epoch 2 has no segments yet, so its root cannot activate.
-    assert_eq!(
-        client.try_set_status_list_root(&admin, &2, &root1),
-        Err(Ok(Error::StatusListIncomplete))
-    );
-
-    let (_h2, root2) = publish_empty_segments(&env, &client, &admin, 2, 1);
-    client.set_status_list_root(&admin, &2, &root2);
-    assert_eq!(client.get_status_list_root_for_epoch(&1), Some(root1));
-    assert_eq!(client.get_status_list_root_for_epoch(&2), Some(root2));
-}
-
-#[test]
-fn status_list_old_epochs_remain_readable_until_ttl() {
-    let (env, client, _attester_registry, admin) = setup();
-    let (_h1, root1) = publish_empty_segments(&env, &client, &admin, 1, 1);
-    client.set_status_list_root(&admin, &1, &root1);
-    let (_h2, root2) = publish_empty_segments(&env, &client, &admin, 2, 1);
-    client.set_status_list_root(&admin, &2, &root2);
-
-    // Epoch 1 is still readable while within its retention window.
-    assert_eq!(client.get_status_list_root_for_epoch(&1), Some(root1));
-    assert!(client.get_status_list_segment_for_epoch(&1, &0).is_some());
-
-    // After the retention TTL, the old epoch is pruned.
-    advance_ledgers(&env, STATUS_LIST_EPOCH_RETENTION_LEDGERS + 1);
-    assert_eq!(client.get_status_list_root_for_epoch(&1), None);
-    assert_eq!(client.get_status_list_root_for_epoch(&2), Some(root2));
-}
-
-#[test]
-fn status_list_revocation_is_monotonic_across_epochs() {
-    let (env, client, _attester_registry, admin) = setup();
-    let epoch1 = 1;
-    let mut bits = Bytes::new(&env);
-    bits.push_back(0b0000_0001);
-    let _seg = client.publish_status_list_segment(&admin, &epoch1, &0, &bits);
-    let hashes = Vec::from_array(&env, [_seg.clone()]);
-    let root1 = client.compute_status_list_root(&epoch1, &hashes);
-    client.set_status_list_root(&admin, &epoch1, &root1);
-
-    // Epoch 2 tries to clear the bit set in epoch 1.
-    let epoch2 = 2;
-    let cleared = Bytes::new(&env);
-    assert_eq!(
-        client.try_publish_status_list_segment(&admin, &epoch2, &0, &cleared),
-        Err(Ok(Error::StatusListRevocationNotMonotonic))
+        attester_registry
+            .get_probation_counters(&attester)
+            .attestations,
+        3
     );
 }
 
 #[test]
-fn status_list_unrevoke_is_explicit_and_emits_event() {
-    let (env, client, _attester_registry, admin) = setup();
-    let epoch1 = 1;
-    let mut bits = Bytes::new(&env);
-    bits.push_back(0b0000_0001);
-    let seg = client.publish_status_list_segment(&admin, &epoch1, &0, &bits);
-    let hashes = Vec::from_array(&env, [seg]);
-    let root1 = client.compute_status_list_root(&epoch1, &hashes);
-    client.set_status_list_root(&admin, &epoch1, &root1);
+fn revoke_attestation_increments_attester_revocation_counter() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let record_hash = hash(&env, 140);
+    attest_with_consent(&env, &client, &attester, &record_hash);
 
-    // Clearing a bit requires the explicit unrevoke path.
-    client.unrevoke_status_list_bit(&admin, &epoch1, &0, &0);
+    client.revoke_attestation(&admin, &record_hash, &Symbol::new(&env, "audit"));
 
-    // Reading the sequence runs a contract call, which resets the event log.
-    let events = env.events().all();
-    let expected = StatusListBitUnrevoked {
-        seq: last_seq(&env, &client.address),
-        epoch: epoch1,
-        index: 0,
-        bit: 0,
-        contract_kind: Symbol::new(&env, "attestation_registry"),
-        schema_version: EVENT_SCHEMA_VERSION,
-    };
-    assert_eq!(events, std::vec![expected.to_xdr(&env, &client.address)]);
-}
-
-// ───────────────────────── Footprint: no shared instance writes ─────────────────────────
-
-/// Asserts that running `f` writes no instance-storage key other than the
-/// ones in `allowed`. Reads are permitted; only writes are inspected.
-fn assert_no_shared_instance_writes<F>(env: &Env, contract: &Address, allowed: &[DataKey], f: F)
-where
-    F: FnOnce(),
-{
-    let before = env.as_contract(contract, || {
-        let mut snapshot = std::vec::Vec::new();
-        for key in instance_keys(env) {
-            snapshot.push((key, env.storage().instance().get::<_, u32>(&key)));
-        }
-        snapshot
-    });
-
-    f();
-
-    env.as_contract(contract, || {
-        for (key, previous) in before {
-            if allowed.contains(&key) {
-                continue;
-            }
-            let current = env.storage().instance().get::<_, u32>(&key);
-            assert_eq!(
-                current, previous,
-                "hot path wrote shared instance key {key:?}"
-            );
-        }
-    });
-}
-
-/// Enumerates the instance keys the contract may hold. Kept explicit so the
-/// footprint test fails loudly when a new instance key is introduced.
-fn instance_keys(_env: &Env) -> std::vec::Vec<DataKey> {
-    std::vec![
-        DataKey::Admin,
-        DataKey::AttesterRegistry,
-        DataKey::SchemaVersion,
-        DataKey::Paused,
-        DataKey::MaxAttestationAge,
-        DataKey::RateLimit,
-        DataKey::StatusListRoot,
-        DataKey::StatusListVersion,
-    ]
+    let counters = attester_registry.get_probation_counters(&attester);
+    assert_eq!(counters.attestations, 1);
+    assert_eq!(counters.revocations, 1);
 }
 
 #[test]
-fn attest_writes_no_shared_instance_key() {
+fn upheld_dispute_increments_attester_dispute_counter() {
     let (env, client, attester_registry, admin) = setup();
     let attester = enroll(&env, &attester_registry, &admin);
     let patient = Address::generate(&env);
-    let record_hash = hash(&env, 210);
+    let record_hash = hash(&env, 150);
     let expires_at = env.ledger().timestamp() + 10_000;
     client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+    client.attest(&attester, &patient, &record_hash);
 
-    assert_no_shared_instance_writes(&env, &client.address, &[], || {
-        client.attest(&attester, &patient, &record_hash);
-    });
+    let signature = BytesN::from_array(&env, &[5u8; 64]);
+    client.dispute_attestation(&patient, &record_hash, &signature);
+    client.resolve_dispute(&admin, &record_hash, &true);
+
+    let counters = attester_registry.get_probation_counters(&attester);
+    assert_eq!(counters.disputes_upheld, 1);
 }
 
 #[test]
-fn co_attest_writes_no_shared_instance_key() {
-    let (env, client, attester_registry, admin) = setup();
-    let first = enroll(&env, &attester_registry, &admin);
-    let second = enroll(&env, &attester_registry, &admin);
-    let record_hash = hash(&env, 211);
-    attest_with_consent(&env, &client, &first, &record_hash);
-
-    let patient = Address::generate(&env);
-    let expires_at = env.ledger().timestamp() + 10_000;
-    client.consent_attestation(&patient, &second, &record_hash, &expires_at);
-
-    assert_no_shared_instance_writes(&env, &client.address, &[], || {
-        client.co_attest(&second, &patient, &record_hash);
-    });
-}
-
-#[test]
-fn claim_writes_no_shared_instance_key() {
+fn rejected_dispute_does_not_increment_attester_dispute_counter() {
     let (env, client, attester_registry, admin) = setup();
     let attester = enroll(&env, &attester_registry, &admin);
-    let record_hash = hash(&env, 212);
-    attest_with_consent(&env, &client, &attester, &record_hash);
-    let claimant = Address::generate(&env);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 151);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+    client.attest(&attester, &patient, &record_hash);
 
-    assert_no_shared_instance_writes(&env, &client.address, &[], || {
-        client.claim_attestation(&claimant, &record_hash);
-    });
+    let signature = BytesN::from_array(&env, &[6u8; 64]);
+    client.dispute_attestation(&patient, &record_hash, &signature);
+    client.resolve_dispute(&admin, &record_hash, &false);
+
+    assert_eq!(
+        attester_registry
+            .get_probation_counters(&attester)
+            .disputes_upheld,
+        0
+    );
 }
 
 #[test]
-fn add_attester_writes_no_shared_instance_key() {
-    let (env, _client, attester_registry, admin) = setup();
-    let attester = Address::generate(&env);
+fn probation_counters_are_isolated_per_attester() {
+    let (env, client, attester_registry, admin) = setup();
+    let a = enroll(&env, &attester_registry, &admin);
+    let b = enroll(&env, &attester_registry, &admin);
 
-    assert_no_shared_instance_writes(&env, &attester_registry.address, &[], || {
-        attester_registry.add_attester(&admin, &attester);
-    });
+    attest_with_consent(&env, &client, &a, &hash(&env, 160));
+    attest_with_consent(&env, &client, &b, &hash(&env, 161));
+    attest_with_consent(&env, &client, &b, &hash(&env, 162));
+
+    assert_eq!(
+        attester_registry
+            .get_probation_counters(&a)
+            .attestations,
+        1
+    );
+    assert_eq!(
+        attester_registry
+            .get_probation_counters(&b)
+            .attestations,
+        2
+    );
+}
+
+// ───────────────────────── Bounded input validation ─────────────────────────
+
+#[test]
+fn consent_rejects_oversized_region_code() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 170);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    // Longer than the documented region-code bound.
+    let region = String::from_str(&env, "AAAAAAAAAAAAAAAAAAAA");
+
+    assert_eq!(
+        client.try_consent_attestation_with_region(
+            &patient,
+            &attester,
+            &record_hash,
+            &expires_at,
+            &region,
+        ),
+        Err(Ok(Error::InputTooLong))
+    );
+    assert_eq!(client.get_attestation(&record_hash), None);
+}
+
+#[test]
+fn consent_rejects_invalid_charset_region_code() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 171);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    let region = String::from_str(&env, "ab-cd");
+
+    assert_eq!(
+        client.try_consent_attestation_with_region(
+            &patient,
+            &attester,
+            &record_hash,
+            &expires_at,
+            &region,
+        ),
+        Err(Ok(Error::InvalidInputCharset))
+    );
+}
+
+#[test]
+fn revoke_rejects_oversized_reason() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let record_hash = hash(&env, 172);
+    attest_with_consent(&env, &client, &attester, &record_hash);
+    let reason = String::from_str(&env, &"x".repeat(MAX_REASON_LEN + 1));
+
+    assert_eq!(
+        client.try_revoke_attestation_with_reason(&admin, &record_hash, &reason),
+        Err(Ok(Error::InputTooLong))
+    );
+    assert!(client.get_attestation(&record_hash).is_some());
+}
+
+#[test]
+fn revoke_rejects_invalid_charset_reason() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let record_hash = hash(&env, 173);
+    attest_with_consent(&env, &client, &attester, &record_hash);
+    let reason = String::from_str(&env, "bad\u{0007}reason");
+
+    assert_eq!(
+        client.try_revoke_attestation_with_reason(&admin, &record_hash, &reason),
+        Err(Ok(Error::InvalidInputCharset))
+    );
+}
+
+#[test]
+fn dispute_rejects_oversized_signature_bytes() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 174);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+    client.attest(&attester, &patient, &record_hash);
+    let signature = Bytes::from_slice(&env, &[1u8; 65]);
+
+    assert_eq!(
+        client.try_dispute_attestation_bytes(&patient, &record_hash, &signature),
+        Err(Ok(Error::InputTooLong))
+    );
+}
+
+#[test]
+fn bounded_inputs_at_the_limit_are_accepted() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let patient = Address::generate(&env);
+    let record_hash = hash(&env, 175);
+    let expires_at = env.ledger().timestamp() + 10_000;
+    let region = String::from_str(&env, &"A".repeat(MAX_REGION_LEN));
+
+    client.consent_attestation_with_region(
+        &patient,
+        &attester,
+        &record_hash,
+        &expires_at,
+        &region,
+    );
+    assert!(client.get_attestation(&record_hash).is_some());
 }

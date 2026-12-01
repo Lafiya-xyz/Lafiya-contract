@@ -209,6 +209,13 @@ address), `amount`.
 Topics: `attester`. Data: `recipient`, `effective_at`. The new recipient is
 used for claims from `effective_at` (now + 48h).
 
+### `PayoutAddressMigrated`
+Topics: `previous`, `new`. Data: `recipient`, `effective_at`. Emitted when an
+attester rotates keys: the payout binding of `previous` is migrated to `new`
+so that work items approved for the old key remain claimable by the new
+identity. Claims for old-key work items are paid to the migrated recipient;
+the old key can no longer claim after rotation.
+
 ### `AttestationRegistryRepointed`
 Topics: `previous` (optional), `new`.
 
@@ -217,6 +224,19 @@ Data: `epoch_length`, `epoch_budget`, `rollover`, `effective_at`.
 
 ### `EpochConfigApplied`
 Data: `epoch_length`, `epoch_budget`, `rollover`.
+
+### `VestingGrantCreated`
+Topics: `grant_id`, `attester`. Data: `total`, `start`, `cliff`, `duration`.
+The grant vests linearly after `cliff`; unvested amounts are reserved
+liabilities of the pool.
+
+### `VestingClaimed`
+Topics: `grant_id`, `attester`. Data: `recipient` (bound payout address),
+`amount`, `claimed_total`.
+
+### `VestingForfeited`
+Topics: `grant_id`, `attester`. Data: `forfeited_by`, `amount` (unvested
+remainder returned to the pool), `forfeited_at`.
 
 Epoch budget views: `get_epoch_config`, `get_pending_epoch_config`,
 `get_epoch_approved(epoch_start)`, `get_epoch_remaining`. Epochs start at
@@ -301,6 +321,80 @@ where `attester.to_xdr()` is the `ScVal::Address` XDR. Test vectors (attester
 |---|---|---|
 | `attester` | `Address` | topic_list |
 
+### `AttesterRotated`
+
+- **Prefix topics:** `attester_rotated`
+- **Data format:** `map`
+
+| Field | Type | Location |
+|---|---|---|
+| `previous` | `Address` | topic_list |
+| `new` | `Address` | topic_list |
+| `rotated_at` | `u64` | data |
+| `migrated_scheduled_removal` | `bool` | data |
+| `contract_kind` | `Symbol` | data |
+| `schema_version` | `u32` | data |
+| `seq` | `u64` | data |
+
+### `AttesterRemovalScheduled`
+
+- **Prefix topics:** `attester_removal_scheduled`
+- **Data format:** `map`
+
+| Field | Type | Location |
+|---|---|---|
+| `attester` | `Address` | topic_list |
+| `scheduled_at` | `u64` | data |
+| `contract_kind` | `Symbol` | data |
+| `schema_version` | `u32` | data |
+| `seq` | `u64` | data |
+
+### `AttesterRemovalRescheduled`
+
+- **Prefix topics:** `attester_removal_rescheduled`
+- **Data format:** `map`
+
+| Field | Type | Location |
+|---|---|---|
+| `previous` | `Address` | topic_list |
+| `new` | `Address` | topic_list |
+| `scheduled_at` | `u64` | data |
+| `contract_kind` | `Symbol` | data |
+| `schema_version` | `u32` | data |
+| `seq` | `u64` | data |
+
+### `AttesterRemovalCancelled`
+
+- **Prefix topics:** `attester_removal_cancelled`
+- **Data format:** `map`
+
+| Field | Type | Location |
+|---|---|---|
+| `attester` | `Address` | topic_list |
+| `reason` | `Symbol` | data |
+| `contract_kind` | `Symbol` | data |
+| `schema_version` | `u32` | data |
+| `seq` | `u64` | data |
+
+### `RegistrarQuotaConsumed`
+
+- **Prefix topics:** `registrar_quota_consumed`
+- **Data format:** `map`
+
+| Field | Type | Location |
+|---|---|---|
+| `registrar` | `Address` | topic_list |
+| `active_count` | `u32` | data |
+| `active_cap` | `u32` | data |
+| `lifetime_enrollments` | `u64` | data |
+| `window_enrollments` | `u32` | data |
+| `window_cap` | `u32` | data |
+| `window_ledgers` | `u32` | data |
+| `threshold_bps` | `u32` | data |
+| `contract_kind` | `Symbol` | data |
+| `schema_version` | `u32` | data |
+| `seq` | `u64` | data |
+
 ### `AttesterSuspended`
 
 - **Prefix topics:** `attester_suspended`
@@ -311,6 +405,78 @@ where `attester.to_xdr()` is the `ScVal::Address` XDR. Test vectors (attester
 | `attester` | `Address` | topic_list |
 | `reason` | `Symbol` | data |
 | `since` | `u64` | data |
+
+### `ProbationCompleted`
+
+- **Prefix topics:** `probation_completed`
+- **Data format:** `map`
+
+Emitted by the permissionless `try_promote(attester)` once every criterion of
+the active (versioned) probation policy is satisfied. `policy_version`
+identifies the criteria set that was evaluated.
+
+| Field | Type | Location |
+|---|---|---|
+| `attester` | `Address` | topic_list |
+| `policy_version` | `u32` | data |
+| `attestation_count` | `u32` | data |
+| `tenure_ledgers` | `u32` | data |
+| `upheld_disputes` | `u32` | data |
+| `revocations` | `u32` | data |
+| `contract_kind` | `Symbol` | data |
+| `schema_version` | `u32` | data |
+| `seq` | `u64` | data |
+
+### `ProbationExtended`
+
+- **Prefix topics:** `probation_extended`
+- **Data format:** `map`
+
+Admin-only; extends probation past the objective criteria.
+
+| Field | Type | Location |
+|---|---|---|
+| `attester` | `Address` | topic_list |
+| `extended_until` | `u64` | data |
+| `contract_kind` | `Symbol` | data |
+| `schema_version` | `u32` | data |
+| `seq` | `u64` | data |
+
+### `BondReconciled`
+
+- **Prefix topics:** `bond_reconciled`
+- **Data format:** `map`
+
+Emitted when `bond_reconcile()` observes a token balance delta that matches
+the expected change for a deposit, withdraw, or slash.
+
+| Field | Type | Location |
+|---|---|---|
+| `attester` | `Address` | topic_list |
+| `operation` | `Symbol` | data |
+| `expected_delta` | `i128` | data |
+| `observed_delta` | `i128` | data |
+| `contract_kind` | `Symbol` | data |
+| `schema_version` | `u32` | data |
+| `seq` | `u64` | data |
+
+### `BondSlashed`
+
+- **Prefix topics:** `bond_slashed`
+- **Data format:** `map`
+
+`destination` records where the slashed amount was sent (treasury, burn, or
+incentive pool) and `swept_by` the authority that performed the sweep.
+
+| Field | Type | Location |
+|---|---|---|
+| `attester` | `Address` | topic_list |
+| `amount` | `i128` | data |
+| `destination` | `Symbol` | data |
+| `swept_by` | `Address` | data |
+| `contract_kind` | `Symbol` | data |
+| `schema_version` | `u32` | data |
+| `seq` | `u64` | data |
 
 ### `Initialized`
 
@@ -398,33 +564,25 @@ where `attester.to_xdr()` is the `ScVal::Address` XDR. Test vectors (attester
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
 
-### `Unrevoked`
+## `multisig-account`
 
-- **Prefix topics:** `unrevoked`
+### `SignerReplaced`
+
+- **Prefix topics:** `signer_replaced`
 - **Data format:** `map`
 
 | Field | Type | Location |
 |---|---|---|
-| `epoch` | `u64` | topic_list |
-| `segment_index` | `u32` | topic_list |
-| `bit_index` | `u32` | data |
-| `by` | `Address` | data |
+| `old_fingerprint` | `BytesN<32>` | topic_list |
+| `new_fingerprint` | `BytesN<32>` | topic_list |
+| `config_version` | `u32` | data |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
+| `seq` | `u64` | data |
 
-### Epoch-versioned status list
-
-Segments are published as `(epoch, index, bits, segment_hash)` and the root
-for an epoch is activated with `set_status_list_root(epoch, root)`. Activation
-succeeds only when every segment referenced by the root is present for that
-epoch and the Merkle root over the stored segment hashes recomputes on-chain
-(bounded segment count). Verifiers read `root(epoch)` first, then fetch the
-segments for that epoch, so a segment set can never be observed inconsistent
-with the root it is checked against. Previous epochs remain readable until
-their retention TTL passes, and offline snapshots embed the `epoch` they were
-taken at.
-
-Revocation is monotonic across epochs: a bit set in epoch `N` stays set in
-epoch `N+1` unless an explicit, event-emitting `unrevoke` path clears it,
-which emits `Unrevoked`. Publishing a segment compares against the previous
-epoch and rejects any attempt to clear a bit without that path.
+Emitted by `replace_signer(old, new)`, which atomically swaps a single
+signer while preserving its weight and roles unless explicitly overridden.
+The operation rejects duplicate keys (including a `new` key that is already
+present) and runs the policy satisfiability check before committing, so the
+signer set never drops below threshold. See
+[`admin-key-rotation.md`](admin-key-rotation.md) for the ceremony runbook.

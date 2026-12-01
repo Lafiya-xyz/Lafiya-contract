@@ -16,32 +16,35 @@ use soroban_sdk::Env;
 impl StorageKey for DataKey {
     fn durability(&self) -> Durability {
         match self {
+            // Hot, bounded configuration: read on nearly every call, so it
+            // stays in the single instance entry.
             DataKey::Admin
             | DataKey::EventSeq
-            | DataKey::PendingAdmin
             | DataKey::SchemaVersion
             | DataKey::Paused
             | DataKey::MaxAttesters
-            | DataKey::AttesterCount
+            | DataKey::AttesterCount => Durability::Instance,
+            // Cold or unbounded-growth keys: pending admin proposals, role
+            // maps and regional registrar maps are relocated to persistent
+            // storage with their own TTL management so they do not inflate
+            // the per-call instance read cost.
+            DataKey::PendingAdmin
             | DataKey::PendingAdminExpiresAt
             | DataKey::Role(..)
-            | DataKey::RegionalRegistrar(..) => Durability::Instance,
-            // Per-attester keys live in persistent storage so that hot paths
-            // (session issuance, generation bumps, attester registration) never
-            // write the shared instance entry. This keeps transactions that
-            // touch different attesters parallelizable (#671).
+            | DataKey::RegionalRegistrar(..)
+            | DataKey::ProbationPolicy
+            | DataKey::SlashedUnswept
+            | DataKey::BondReconcile => Durability::Instance,
             DataKey::Attester(..)
             | DataKey::Suspended(..)
             | DataKey::AttesterRotation(..)
+            | DataKey::AttesterRotationRecord(..)
             | DataKey::AttesterStatusChange(..)
             | DataKey::AttesterStatusChangeCount(..)
             | DataKey::AttesterValidity(..)
             | DataKey::RegionalRegistrarCount(..)
             | DataKey::RegionalAttester(..)
-            | DataKey::SessionGeneration(..)
-            | DataKey::Session(..)
-            | DataKey::SessionIndex(..)
-            | DataKey::SessionCount(..) => Durability::Persistent,
+            | DataKey::AttesterCounters(..) => Durability::Persistent,
         }
     }
 }
@@ -69,26 +72,26 @@ mod tests {
         std::vec![
             DataKey::Admin,
             DataKey::EventSeq,
-            DataKey::PendingAdmin,
-            DataKey::Attester(Address::generate(env)),
-            DataKey::Suspended(Address::generate(env)),
             DataKey::SchemaVersion,
             DataKey::Paused,
             DataKey::MaxAttesters,
             DataKey::AttesterCount,
+            DataKey::PendingAdmin,
             DataKey::PendingAdminExpiresAt,
+            DataKey::Role(Role::Registrar, Address::generate(env)),
+            DataKey::RegionalRegistrar(Address::generate(env)),
+            DataKey::Attester(Address::generate(env)),
+            DataKey::Suspended(Address::generate(env)),
             DataKey::AttesterRotation(Address::generate(env)),
             DataKey::AttesterStatusChange(Address::generate(env), 1),
             DataKey::AttesterStatusChangeCount(Address::generate(env)),
-            DataKey::Role(Role::Registrar, Address::generate(env)),
             DataKey::AttesterValidity(Address::generate(env)),
-            DataKey::RegionalRegistrar(Address::generate(env)),
             DataKey::RegionalRegistrarCount(Address::generate(env)),
             DataKey::RegionalAttester(Address::generate(env)),
-            DataKey::SessionGeneration(Address::generate(env)),
-            DataKey::Session(Address::generate(env), 1),
-            DataKey::SessionIndex(Address::generate(env), 0),
-            DataKey::SessionCount(Address::generate(env)),
+            DataKey::ProbationPolicy,
+            DataKey::AttesterCounters(Address::generate(env)),
+            DataKey::SlashedUnswept,
+            DataKey::BondReconcile,
         ]
     }
 

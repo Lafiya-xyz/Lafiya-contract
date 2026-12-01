@@ -6,47 +6,55 @@
 
 use soroban_sdk::Env;
 
+use crate::time::{Ledgers, Seconds};
+
+/// Declared ledger close-time assumption used when converting between
+/// [`Seconds`] and [`Ledgers`] for TTL policy. See
+/// `docs/architecture/storage-versioning.md` for the rationale.
+pub const TTL_CLOSE_TIME: Seconds = Seconds::new(5);
+
+/// Safety factor applied to the close-time assumption when converting a
+/// validity window into a ledger count. A value of `2` means we assume the
+/// ledger can close up to 50% faster than declared, so a validity window
+/// always maps to *more* ledgers than the nominal conversion.
+pub const TTL_SAFETY_FACTOR: u32 = 2;
+
 /// Instance storage must be extended when it has less than this many ledger
 /// seconds left. Typical value is ~6 days (518,400 seconds).
-pub const INSTANCE_LIFETIME_THRESHOLD: u32 = 518_400;
+pub const INSTANCE_LIFETIME_THRESHOLD_SECONDS: Seconds = Seconds::new(518_400);
 
 /// When extending instance storage TTL, bump it by this many ledger seconds.
 /// Typical value is ~18 days (1,555,200 seconds).
-pub const INSTANCE_BUMP_AMOUNT: u32 = 1_555_200;
+pub const INSTANCE_BUMP_AMOUNT_SECONDS: Seconds = Seconds::new(1_555_200);
 
 /// Maximum horizon (in ledger seconds) that any single TTL extension may
 /// reach. Extensions are clamped to this bound so that permissionless callers
 /// cannot pin entries indefinitely. Typical value is ~1 year (31,536,000
 /// seconds).
-pub const MAX_TTL_HORIZON: u32 = 31_536_000;
+pub const MAX_TTL_HORIZON_SECONDS: Seconds = Seconds::new(31_536_000);
+
+/// Instance storage must be extended when it has less than this many ledger
+/// seconds left, as a raw `u32` for Soroban storage APIs.
+pub const INSTANCE_LIFETIME_THRESHOLD: u32 = INSTANCE_LIFETIME_THRESHOLD_SECONDS.as_u32();
+
+/// When extending instance storage TTL, bump it by this many ledger seconds,
+/// as a raw `u32` for Soroban storage APIs.
+pub const INSTANCE_BUMP_AMOUNT: u32 = INSTANCE_BUMP_AMOUNT_SECONDS.as_u32();
+
+/// Maximum horizon (in ledger seconds) that any single TTL extension may
+/// reach, as a raw `u32` for Soroban storage APIs.
+pub const MAX_TTL_HORIZON: u32 = MAX_TTL_HORIZON_SECONDS.as_u32();
 
 /// Minimum horizon (in ledger seconds) an extension request must reach.
 /// Requests below this are rejected rather than silently shortened.
 pub const MIN_TTL_HORIZON: u32 = INSTANCE_BUMP_AMOUNT;
 
-/// Retention horizon (in ledger seconds) for config entries that have been
-/// moved out of the hot instance entry (admin, roles, rate-limit config, ...).
-///
-/// These change rarely, so they are kept alive for the full allowed horizon to
-/// avoid paying to rewrite them on hot paths. Typical value is ~1 year
-/// (31,536,000 seconds).
-pub const CONFIG_LIFETIME_THRESHOLD: u32 = MAX_TTL_HORIZON;
-
-/// Bump amount used when extending a moved config entry. Matches the maximum
-/// horizon so a single extension keeps the entry alive as long as allowed.
-pub const CONFIG_BUMP_AMOUNT: u32 = MAX_TTL_HORIZON;
-
-/// Retention horizon (in ledger seconds) for superseded status-list epochs.
-///
-/// Old epochs stay readable for this long after a new epoch is activated so
-/// in-flight verifications that already read `root(epoch)` can still fetch the
-/// matching segments. Typical value is ~30 days (2,592,000 seconds).
-pub const STATUS_LIST_EPOCH_RETENTION: u32 = 2_592_000;
-
-/// Minimum retention horizon for a superseded status-list epoch. Requests to
-/// retain an old epoch for less than this are rejected so verifiers always have
-/// a bounded window to finish.
-pub const MIN_STATUS_LIST_EPOCH_RETENTION: u32 = 604_800;
+/// Convert a validity window in [`Seconds`] into the number of [`Ledgers`]
+/// that must be retained so the entry outlives its validity even if the
+/// ledger closes up to 50% faster than the declared assumption.
+pub fn ledgers_covering(validity: Seconds) -> Ledgers {
+    validity.to_ledgers_with_safety(TTL_CLOSE_TIME, TTL_SAFETY_FACTOR)
+}
 
 /// Extend the instance storage TTL if it falls below the threshold.
 /// Call this at the end of any state-changing operation.
@@ -161,6 +169,50 @@ where
     target
 }
 
+/// Extend a persistent entry's TTL using the canonical cold-key horizon.
+///
+/// Cold keys relocated out of instance storage (roles, pending admin
+/// proposals, per-class policies) are not touched on every call, so they are
+/// bumped to [`MAX_TTL_HORIZON`] rather than the shorter instance bump. The
+/// extension is still clamped by [`bounded_extend_to`], so it can never
+/// shorten an entry. Returns the horizon applied.
+pub fn extend_cold_persistent_ttl<K>(env: &Env, key: &K) -> u32
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    extend_persistent_ttl(env, key, MAX_TTL_HORIZON)
+}
+
+/// Extend a persistent entry's TTL on read, only when it is close to expiry.
+///
+/// Reads of cold keys should not pay for a TTL bump on every access. This
+/// helper inspects the entry's remaining TTL and only extends it when it has
+/// fallen below [`INSTANCE_LIFETIME_THRESHOLD`], bumping it to
+/// [`MAX_TTL_HORIZON`]. Returns the horizon applied, or `0` when no extension
+/// was needed.
+pub fn extend_cold_persistent_ttl_on_read<K>(env: &Env, key: &K) -> u32
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    let current = env.storage().persistent().get_ttl(key);
+    if current >= INSTANCE_LIFETIME_THRESHOLD {
+        return 0;
+    }
+    extend_cold_persistent_ttl(env, key)
+}
+
+/// Extend a persistent entry's TTL on write, unconditionally.
+///
+/// Writes of cold keys should always refresh the TTL so a freshly written
+/// entry is never immediately at risk of archival. This is a thin alias over
+/// [`extend_cold_persistent_ttl`] that documents intent at call sites.
+pub fn extend_cold_persistent_ttl_on_write<K>(env: &Env, key: &K) -> u32
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    extend_cold_persistent_ttl(env, key)
+}
+
 /// Estimate the rent (in stroops) required to keep a single persistent entry
 /// alive for `horizon` ledger seconds.
 ///
@@ -168,12 +220,10 @@ where
 /// `restore` helper. It is intentionally conservative: it assumes a fixed
 /// per-entry footprint and the network base rent rate.
 pub fn rent_per_entry_stroops(horizon: u32) -> u64 {
-    // Approximate ledger close time in seconds.
-    const SECONDS_PER_LEDGER: u64 = 5;
     // Approximate rent per ledger for a small persistent entry, in stroops.
     const RENT_PER_LEDGER_STROOPS: u64 = 1;
-    let ledgers = (horizon as u64) / SECONDS_PER_LEDGER;
-    ledgers.saturating_mul(RENT_PER_LEDGER_STROOPS)
+    let ledgers = Seconds::new(horizon).to_ledgers(TTL_CLOSE_TIME);
+    (ledgers.as_u64()).saturating_mul(RENT_PER_LEDGER_STROOPS)
 }
 
 /// Estimate the total rent (in stroops) for `count` persistent entries kept
@@ -262,33 +312,17 @@ mod tests {
     }
 
     #[test]
-    fn config_policy_uses_full_horizon() {
-        assert_eq!(CONFIG_LIFETIME_THRESHOLD, MAX_TTL_HORIZON);
-        assert_eq!(CONFIG_BUMP_AMOUNT, MAX_TTL_HORIZON);
-        assert!(CONFIG_BUMP_AMOUNT >= INSTANCE_BUMP_AMOUNT);
+    fn cold_ttl_horizon_is_max() {
+        // Cold keys are bumped to the maximum horizon, which must be at least
+        // the instance bump so relocated keys outlive hot instance data.
+        assert!(MAX_TTL_HORIZON >= INSTANCE_BUMP_AMOUNT);
+        assert!(MAX_TTL_HORIZON >= INSTANCE_LIFETIME_THRESHOLD);
     }
 
     #[test]
-    fn epoch_retention_is_bounded() {
-        assert!(
-            MIN_STATUS_LIST_EPOCH_RETENTION < STATUS_LIST_EPOCH_RETENTION,
-            "min epoch retention ({}) must be less than default ({})",
-            MIN_STATUS_LIST_EPOCH_RETENTION,
-            STATUS_LIST_EPOCH_RETENTION
-        );
-        assert!(STATUS_LIST_EPOCH_RETENTION <= MAX_TTL_HORIZON);
-        assert_eq!(clamp_epoch_retention(0), None);
-        assert_eq!(
-            clamp_epoch_retention(MIN_STATUS_LIST_EPOCH_RETENTION - 1),
-            None
-        );
-        assert_eq!(
-            clamp_epoch_retention(MIN_STATUS_LIST_EPOCH_RETENTION),
-            Some(MIN_STATUS_LIST_EPOCH_RETENTION)
-        );
-        assert_eq!(
-            clamp_epoch_retention(MAX_TTL_HORIZON + 1),
-            Some(MAX_TTL_HORIZON)
-        );
+    fn cold_read_extension_threshold_is_instance_threshold() {
+        // The read-path helper only bumps once remaining TTL drops below the
+        // instance lifetime threshold; verify the comparison boundary.
+        assert!(INSTANCE_LIFETIME_THRESHOLD < MAX_TTL_HORIZON);
     }
 }

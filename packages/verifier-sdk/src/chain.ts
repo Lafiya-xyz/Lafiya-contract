@@ -13,12 +13,47 @@ export interface OnChainAttestation {
   attester: string;
   /** Ledger timestamp (unix seconds) the attestation was recorded at. */
   timestamp: bigint;
+  /**
+   * Portable facility identifier (`FacilityId = BytesN<32>`, hex-encoded)
+   * the attestation was scoped to via `attest_with_scope`, if any.
+   */
+  facilityId?: string;
+}
+
+/**
+ * Why a facility was deactivated. Mirrors the facility-registry contract's
+ * `deactivation_reason` codes.
+ */
+export type FacilityDeactivationReason = "closed" | "licence_lapsed" | "fraud";
+
+/** facility-registry's view of a facility (`get_facility`). */
+export interface FacilityState {
+  /**
+   * Portable identifier, hex-encoded `BytesN<32>`:
+   * `H(domain || jurisdiction || issuing_authority || facility_code)`.
+   */
+  facilityId: string;
+  /** Local sequential alias assigned at enrollment (legacy compatibility). */
+  localId?: bigint;
+  /** External facility code hash (hex-encoded), if one was registered. */
+  externalCodeHash?: string;
+  active: boolean;
+  /** Set when `active` is false; `null`/absent otherwise. */
+  deactivationReason?: FacilityDeactivationReason | null;
+  /** Unix seconds the facility was deactivated at, if it was. */
+  deactivatedAt?: bigint | null;
 }
 
 /** attester-registry's view of an attester (`get_attester_status`). */
 export interface AttesterState {
   suspended: boolean;
   region?: string;
+  /**
+   * Set when the attester entry is archived (its TTL lapsed) and could not
+   * be read without a restore. Callers must report `archived` rather than
+   * treating the attester as absent.
+   */
+  archived?: boolean;
 }
 
 /**
@@ -34,6 +69,11 @@ export interface ChainReader {
   readonly source: "rpc" | "offline";
   /** Unix seconds the data was captured at; set by snapshot-backed readers. */
   readonly snapshotAt?: number;
+  /**
+   * The latest attestation for `recordHash`, or `null` if none exists.
+   * Implementations should return `{ archived: true, ... }` (rather than
+   * `null`) when the entry exists but is archived and cannot be restored.
+   */
   getAttestation(trust: NetworkTrust, recordHash: string): Promise<OnChainAttestation | null>;
   /** Oldest first, as `get_attestation_history` returns it. */
   getAttestationHistory(
@@ -41,12 +81,30 @@ export interface ChainReader {
     recordHash: string,
     opts?: CallOptions,
   ): Promise<OnChainAttestation[]>;
-  /** `null` when the attester is not (or no longer) on the allowlist. */
+  /**
+   * `null` when the attester is not (or no longer) on the allowlist.
+   * Implementations should return `{ suspended: false, archived: true }`
+   * (rather than `null`) when the entry exists but is archived.
+   */
   getAttesterStatus(
     trust: NetworkTrust,
     attester: string,
     opts?: CallOptions,
   ): Promise<AttesterState | null>;
+  /**
+   * Look up a facility by its portable {@link FacilityState.facilityId}
+   * (hex-encoded `BytesN<32>`). `null` when unknown.
+   */
+  getFacility?(trust: NetworkTrust, facilityId: string, opts?: CallOptions): Promise<FacilityState | null>;
+  /**
+   * Look up a facility by the hash of its external code (national registry
+   * code, licence number, ...). `null` when unknown.
+   */
+  getFacilityByExternalCodeHash?(
+    trust: NetworkTrust,
+    externalCodeHash: string,
+    opts?: CallOptions,
+  ): Promise<FacilityState | null>;
   /**
    * Whether `recordHash` was explicitly revoked. `revoke_attestation`
    * deletes storage, so on-chain reads alone cannot tell "revoked" from
@@ -207,9 +265,13 @@ export interface OfflineBundle {
   /** Unix seconds the snapshot was taken at. */
   snapshotAt: number;
   /** Record hash -> attestation history, oldest first. */
-  attestations: Record<string, { attester: string; timestamp: string }[]>;
+  attestations: Record<string, { attester: string; timestamp: string; facilityId?: string }[]>;
   /** Allowlisted attesters and their status. */
   attesters: Record<string, AttesterState>;
+  /** Facilities keyed by portable facility ID (hex-encoded). */
+  facilities?: Record<string, OfflineFacilityState>;
+  /** Facilities keyed by external code hash (hex-encoded). */
+  facilitiesByExternalCodeHash?: Record<string, string>;
   /** Record hashes revoked by the admin. */
   revoked: string[];
   /**
@@ -223,6 +285,18 @@ export interface OfflineBundle {
   statusListRoot?: StatusListRoot;
   /** Roots for older epochs still within the retention window, keyed by epoch. */
   statusListEpochRoots?: Record<string, StatusListEpochRoot>;
+}
+
+/** A facility as captured in an {@link OfflineBundle}. */
+export interface OfflineFacilityState {
+  /** Local sequential alias assigned at enrollment (legacy compatibility). */
+  localId?: string;
+  /** External facility code hash (hex-encoded), if one was registered. */
+  externalCodeHash?: string;
+  active: boolean;
+  deactivationReason?: FacilityDeactivationReason | null;
+  /** Unix seconds the facility was deactivated at. */
+  deactivatedAt?: string | null;
 }
 
 /** Verify from an {@link OfflineBundle} (no network access). */
@@ -239,6 +313,7 @@ export class OfflineChainReader implements ChainReader {
     return (this.bundle.attestations[recordHash] ?? []).map((a) => ({
       attester: a.attester,
       timestamp: BigInt(a.timestamp),
+      ...(a.facilityId !== undefined ? { facilityId: a.facilityId } : {}),
     }));
   }
 
@@ -248,6 +323,18 @@ export class OfflineChainReader implements ChainReader {
 
   async getAttesterStatus(_t: NetworkTrust, attester: string) {
     return this.bundle.attesters[attester] ?? null;
+  }
+
+  async getFacility(_t: NetworkTrust, facilityId: string) {
+    const facility = this.bundle.facilities?.[facilityId];
+    return facility ? toFacilityState(facilityId, facility) : null;
+  }
+
+  async getFacilityByExternalCodeHash(_t: NetworkTrust, externalCodeHash: string) {
+    const facilityId = this.bundle.facilitiesByExternalCodeHash?.[externalCodeHash];
+    if (facilityId === undefined) return null;
+    const facility = this.bundle.facilities?.[facilityId];
+    return facility ? toFacilityState(facilityId, facility) : null;
   }
 
   async isRevoked(_t: NetworkTrust, recordHash: string) {
@@ -277,4 +364,15 @@ export class OfflineChainReader implements ChainReader {
   async getStatusListEpoch(_t: NetworkTrust) {
     return this.bundle.statusListEpoch === undefined ? null : BigInt(this.bundle.statusListEpoch);
   }
+}
+
+function toFacilityState(facilityId: string, facility: OfflineFacilityState): FacilityState {
+  return {
+    facilityId,
+    ...(facility.localId !== undefined ? { localId: BigInt(facility.localId) } : {}),
+    ...(facility.externalCodeHash !== undefined ? { externalCodeHash: facility.externalCodeHash } : {}),
+    active: facility.active,
+    deactivationReason: facility.deactivationReason ?? null,
+    deactivatedAt: facility.deactivatedAt != null ? BigInt(facility.deactivatedAt) : null,
+  };
 }

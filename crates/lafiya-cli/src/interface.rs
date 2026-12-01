@@ -142,7 +142,7 @@ pub struct Requirement {
 
 pub const ATTESTER_REGISTRY: Requirement = Requirement {
     contract_kind: "lafiya_attester_registry",
-    min_interface_version: 1,
+    min_interface_version: 2,
 };
 
 pub const ATTESTATION_REGISTRY: Requirement = Requirement {
@@ -152,8 +152,29 @@ pub const ATTESTATION_REGISTRY: Requirement = Requirement {
 
 pub const INCENTIVE_POOL: Requirement = Requirement {
     contract_kind: "lafiya_incentive_pool",
-    min_interface_version: 1,
+    min_interface_version: 2,
 };
+
+/// Feature flag: attester-registry exposes `bond_reconcile()` and includes the
+/// bond accounting invariant in `check_invariants()`.
+pub const FEATURE_BOND_RECONCILE: &str = "bond_reconcile";
+
+/// Feature flag: attester-registry exposes permissionless `try_promote()` with
+/// a versioned probation policy.
+pub const FEATURE_PROBATION_PROMOTION: &str = "probation_promotion";
+
+/// Feature flag: incentive-pool supports vesting grants (`claim_vested`,
+/// `forfeit`) with reserved vesting liabilities in its solvency accounting.
+pub const FEATURE_VESTING: &str = "vesting";
+
+/// Features this CLI build knows how to drive, per contract kind.
+pub fn required_features(req: Requirement) -> &'static [&'static str] {
+    match req.contract_kind {
+        "lafiya_attester_registry" => &[FEATURE_BOND_RECONCILE, FEATURE_PROBATION_PROMOTION],
+        "lafiya_incentive_pool" => &[FEATURE_VESTING],
+        _ => &[],
+    }
+}
 
 /// Check the raw `get_interface` output against `req`.
 ///
@@ -186,6 +207,19 @@ pub fn negotiate(
             info.interface_version, req.min_interface_version
         ));
     }
+    let missing: Vec<&str> = required_features(req)
+        .iter()
+        .copied()
+        .filter(|f| !info.supports(f))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "contract {contract_id} ({}) is missing required feature(s): {}; \
+             upgrade the contract or use an older CLI",
+            info.contract_kind,
+            missing.join(", ")
+        ));
+    }
     Ok(info)
 }
 
@@ -193,15 +227,43 @@ pub fn negotiate(
 mod tests {
     use super::*;
 
-    const NEW: &str = r#"{"contract_kind":"lafiya_attester_registry","interface_version":1,
-        "features":["pause","roles"],"schema_version":2,"event_version":1}"#;
+    const NEW: &str = r#"{"contract_kind":"lafiya_attester_registry","interface_version":2,
+        "features":["pause","roles","bond_reconcile","probation_promotion"],
+        "schema_version":2,"event_version":1}"#;
+
+    const POOL: &str = r#"{"contract_kind":"lafiya_incentive_pool","interface_version":2,
+        "features":["pause","vesting"],"schema_version":2,"event_version":1}"#;
 
     #[test]
     fn accepts_current_contract_and_reports_features() {
         let info = negotiate("CDX", Some(NEW), ATTESTER_REGISTRY).unwrap();
-        assert_eq!(info.interface_version, 1);
+        assert_eq!(info.interface_version, 2);
         assert!(info.supports("pause"));
+        assert!(info.supports(FEATURE_BOND_RECONCILE));
         assert!(!info.supports("attest_many"));
+    }
+
+    #[test]
+    fn accepts_pool_with_vesting() {
+        let info = negotiate("CDX", Some(POOL), INCENTIVE_POOL).unwrap();
+        assert!(info.supports(FEATURE_VESTING));
+    }
+
+    #[test]
+    fn rejects_contract_missing_required_features() {
+        let old = r#"{"contract_kind":"lafiya_attester_registry","interface_version":2,
+            "features":["pause","roles"],"schema_version":2,"event_version":1}"#;
+        let err = negotiate("CDX", Some(old), ATTESTER_REGISTRY).unwrap_err();
+        assert!(err.contains(FEATURE_BOND_RECONCILE), "{err}");
+        assert!(err.contains(FEATURE_PROBATION_PROMOTION), "{err}");
+    }
+
+    #[test]
+    fn rejects_pool_without_vesting() {
+        let old = r#"{"contract_kind":"lafiya_incentive_pool","interface_version":2,
+            "features":["pause"],"schema_version":2,"event_version":1}"#;
+        let err = negotiate("CDX", Some(old), INCENTIVE_POOL).unwrap_err();
+        assert!(err.contains(FEATURE_VESTING), "{err}");
     }
 
     #[test]
@@ -217,7 +279,7 @@ mod tests {
             ..ATTESTER_REGISTRY
         };
         let err = negotiate("CDX", Some(NEW), req).unwrap_err();
-        assert_eq!(err, "contract CDX is interface v1; this CLI requires >= v3");
+        assert_eq!(err, "contract CDX is interface v2; this CLI requires >= v3");
     }
 
     #[test]
@@ -284,5 +346,177 @@ mod tests {
         assert!(DisputeArgs::parse(&argv(&["abcd", "--signer", "key"]))
             .unwrap_err()
             .contains("--signature"));
+    }
+
+    #[test]
+    fn accepts_facility_registry_contract() {
+        let raw = r#"{"contract_kind":"lafiya_facility_registry","interface_version":1,
+            "features":["portable_ids"],"schema_version":1,"event_version":1}"#;
+        let info = negotiate("CDX", Some(raw), FACILITY_REGISTRY).unwrap();
+        assert!(info.supports("portable_ids"));
+    }
+
+    #[test]
+    fn deactivation_reason_round_trips() {
+        for reason in [
+            DeactivationReason::Closed,
+            DeactivationReason::LicenceLapsed,
+            DeactivationReason::Fraud,
+        ] {
+            assert_eq!(DeactivationReason::parse(reason.code()).unwrap(), reason);
+        }
+        assert_eq!(
+            DeactivationReason::parse("licence-lapsed").unwrap(),
+            DeactivationReason::LicenceLapsed
+        );
+        assert!(DeactivationReason::parse("bogus")
+            .unwrap_err()
+            .contains("invalid --reason"));
+    }
+
+    #[test]
+    fn parses_facility_enroll() {
+        let args = FacilityEnrollArgs::parse(&argv(&[
+            "ab",
+            "--jurisdiction",
+            "NG",
+            "--issuing-authority",
+            "FMOH",
+            "--facility-code",
+            "F-001",
+            "--operator",
+            "key",
+        ]))
+        .unwrap();
+        assert_eq!(args.facility_id, "ab");
+        assert_eq!(args.jurisdiction, "NG");
+        assert_eq!(args.issuing_authority, "FMOH");
+        assert_eq!(args.facility_code, "F-001");
+        assert_eq!(args.operator, "key");
+    }
+
+    #[test]
+    fn facility_enroll_requires_all_fields() {
+        assert!(FacilityEnrollArgs::parse(&argv(&["ab"]))
+            .unwrap_err()
+            .contains("--jurisdiction"));
+        assert!(FacilityEnrollArgs::parse(&argv(&["ab", "--jurisdiction", "NG"]))
+            .unwrap_err()
+            .contains("--issuing-authority"));
+    }
+
+    #[test]
+    fn parses_facility_deactivate() {
+        let args = FacilityDeactivateArgs::parse(&argv(&[
+            "ab",
+            "--reason",
+            "fraud",
+            "--effective-at",
+            "1700",
+            "--operator",
+            "key",
+        ]))
+        .unwrap();
+        assert_eq!(args.facility_id, "ab");
+        assert_eq!(args.reason, DeactivationReason::Fraud);
+        assert_eq!(args.effective_at, 1700);
+        assert_eq!(args.operator, "key");
+    }
+
+    #[test]
+    fn facility_deactivate_rejects_bad_reason_and_timestamp() {
+        assert!(FacilityDeactivateArgs::parse(&argv(&[
+            "ab",
+            "--reason",
+            "bogus",
+            "--effective-at",
+            "1",
+            "--operator",
+            "k",
+        ]))
+        .unwrap_err()
+        .contains("invalid --reason"));
+        assert!(FacilityDeactivateArgs::parse(&argv(&[
+            "ab",
+            "--reason",
+            "closed",
+            "--effective-at",
+            "x",
+            "--operator",
+            "k",
+        ]))
+        .unwrap_err()
+        .contains("invalid --effective-at"));
+    }
+
+    #[test]
+    fn parses_facility_reactivate() {
+        let args =
+            FacilityReactivateArgs::parse(&argv(&["ab", "--operator", "key"])).unwrap();
+        assert_eq!(args.facility_id, "ab");
+        assert_eq!(args.operator, "key");
+        assert!(FacilityReactivateArgs::parse(&argv(&["ab"]))
+            .unwrap_err()
+            .contains("--operator"));
+    }
+
+    #[test]
+    fn parses_facility_affiliation() {
+        let args = FacilityAffiliationArgs::parse(
+            &argv(&["ab", "--attester", "att", "--operator", "key"]),
+            "affiliate",
+        )
+        .unwrap();
+        assert_eq!(args.facility_id, "ab");
+        assert_eq!(args.attester, "att");
+        assert_eq!(args.operator, "key");
+        assert!(FacilityAffiliationArgs::parse(&argv(&["ab"]), "disaffiliate")
+            .unwrap_err()
+            .contains("--attester"));
+    }
+
+    #[test]
+    fn parses_facility_show_and_list_affiliations() {
+        let show = FacilityShowArgs::parse(&argv(&["ab"])).unwrap();
+        assert_eq!(show.facility_id, "ab");
+        assert!(FacilityShowArgs::parse(&argv(&[])).unwrap_err().contains("facility_id"));
+
+        let list = FacilityListAffiliationsArgs::parse(&argv(&[
+            "ab", "--cursor", "c1", "--limit", "10",
+        ]))
+        .unwrap();
+        assert_eq!(list.facility_id, "ab");
+        assert_eq!(list.cursor.as_deref(), Some("c1"));
+        assert_eq!(list.limit, Some(10));
+        assert!(FacilityListAffiliationsArgs::parse(&argv(&["ab", "--limit", "x"]))
+            .unwrap_err()
+            .contains("invalid --limit"));
+    }
+
+    #[test]
+    fn decodes_facility_record_and_affiliations() {
+        let record: FacilityRecord = serde_json::from_str(
+            r#"{"facility_id":"ab","legacy_id":7,"jurisdiction":"NG",
+                "issuing_authority":"FMOH","facility_code":"F-001","operator":"key",
+                "active":false,"deactivation_reason":"fraud","deactivated_at":1700}"#,
+        )
+        .unwrap();
+        assert_eq!(record.legacy_id, Some(7));
+        assert_eq!(record.deactivation_reason.as_deref(), Some("fraud"));
+        assert_eq!(record.deactivated_at, Some(1700));
+
+        let affiliations: FacilityAffiliations =
+            serde_json::from_str(r#"{"attesters":["a","b"],"next_cursor":"c2"}"#).unwrap();
+        assert_eq!(affiliations.attesters.len(), 2);
+        assert_eq!(affiliations.next_cursor.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn decodes_simulation_preview() {
+        let preview: FacilitySimulationPreview =
+            serde_json::from_str(r#"{"success":true,"fee_stroops":100}"#).unwrap();
+        assert!(preview.success);
+        assert_eq!(preview.fee_stroops, Some(100));
+        assert_eq!(preview.result, None);
     }
 }
