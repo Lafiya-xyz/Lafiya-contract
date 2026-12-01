@@ -65,6 +65,11 @@ pub const EPOCH_CONFIG_DELAY: Seconds = Seconds::from_hours(48);
 const INSTANCE_BUMP_AMOUNT: Ledgers = Ledgers::covering(Seconds::from_days(90));
 const INSTANCE_LIFETIME_THRESHOLD: Ledgers = Ledgers::covering(Seconds::from_days(30));
 
+/// Persistent storage TTL policy for hot-path counters (totals, caps,
+/// reservations): threshold 30 days, extend to 90 days.
+const PERSISTENT_BUMP_AMOUNT: u32 = 1_555_200;
+const PERSISTENT_LIFETIME_THRESHOLD: u32 = 518_400;
+
 /// Default approval lifetime: 90 days, in seconds of ledger time.
 /// Also applied to work items approved before expiry existed (see ADR 0018).
 pub const DEFAULT_APPROVAL_TTL_SECS: Seconds = Seconds::from_days(90);
@@ -670,12 +675,12 @@ impl IncentivePool {
             .instance()
             .set(&DataKey::MaxPerClaim, &max_per_claim);
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey::MaxPerAttester, &max_per_attester);
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey::TotalDeposited, &0_i128);
-        env.storage().instance().set(&DataKey::TotalPaid, &0_i128);
+        env.storage().persistent().set(&DataKey::TotalPaid, &0_i128);
         env.storage()
             .instance()
             .set(&DataKey::SchemaVersion, &SCHEMA_VERSION);
@@ -726,29 +731,17 @@ impl IncentivePool {
 
     /// Return the per-attester cumulative claim cap.
     pub fn get_max_per_attester(env: Env) -> Result<i128, Error> {
-        Ok(env
-            .storage()
-            .instance()
-            .get(&DataKey::MaxPerAttester)
-            .unwrap_or(i128::MAX))
+        Ok(Self::max_per_attester(&env))
     }
 
     /// Return the cumulative amount deposited into the pool.
     pub fn get_total_deposited(env: Env) -> Result<i128, Error> {
-        Ok(env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalDeposited)
-            .unwrap_or(0))
+        Ok(Self::total_deposited(&env))
     }
 
     /// Return the cumulative amount paid out from the pool.
     pub fn get_total_paid(env: Env) -> Result<i128, Error> {
-        Ok(env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalPaid)
-            .unwrap_or(0))
+        Ok(Self::total_paid(&env))
     }
 
     /// Whether a work item has been approved.
@@ -856,9 +849,13 @@ impl IncentivePool {
     }
 
     /// Set the per-attester cumulative claim cap. Requires admin auth.
+    /// Stored persistently so `claim` never reads the shared instance entry.
     pub fn set_max_per_attester(env: Env, max: i128) -> Result<(), Error> {
         Self::admin(&env)?.require_auth();
-        env.storage().instance().set(&DataKey::MaxPerAttester, &max);
+        env.storage()
+            .persistent()
+            .set(&DataKey::MaxPerAttester, &max);
+        Self::bump_persistent(&env, &DataKey::MaxPerAttester);
         Ok(())
     }
 
@@ -906,8 +903,9 @@ impl IncentivePool {
             .checked_add(received)
             .ok_or(Error::ArithmeticOverflow)?;
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey::TotalDeposited, &deposited);
+        Self::bump_persistent(&env, &DataKey::TotalDeposited);
 
         env.storage()
             .instance()
@@ -956,7 +954,10 @@ impl IncentivePool {
         let new_paid = total_paid
             .checked_add(amount)
             .ok_or(Error::ArithmeticOverflow)?;
-        env.storage().instance().set(&DataKey::TotalPaid, &new_paid);
+        env.storage()
+            .persistent()
+            .set(&DataKey::TotalPaid, &new_paid);
+        Self::bump_persistent(&env, &DataKey::TotalPaid);
 
         env.storage()
             .instance()
@@ -1095,8 +1096,9 @@ impl IncentivePool {
             return Err(Error::InsufficientPoolBalance);
         }
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey::TotalDeposited, &deposited);
+        Self::bump_persistent(&env, &DataKey::TotalDeposited);
         env.storage()
             .instance()
             .set(&DataKey::DriftDetected, &false);
@@ -1660,12 +1662,9 @@ impl IncentivePool {
             return Err(Error::PayoutNotEligible);
         }
 
-        // Enforce per-attester cumulative cap.
-        let max_per_attester: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MaxPerAttester)
-            .unwrap_or(i128::MAX);
+        // Enforce per-attester cumulative cap. The cap is read from the
+        // persistent config entry (not the shared instance entry).
+        let max_per_attester = Self::max_per_attester(&env);
         let attester_claimed: i128 = env
             .storage()
             .persistent()
@@ -1711,11 +1710,14 @@ impl IncentivePool {
             return Err(Error::TransferFailed);
         }
 
-        // Persist state updates after successful transfer.
+        // Persist state updates after successful transfer. Every write
+        // below is a persistent entry keyed by the work item or attester.
         env.storage()
             .persistent()
             .set(&DataKey::WorkItemClaimed(work_item_id.clone()), &true);
-        env.storage().instance().set(&DataKey::TotalPaid, &new_paid);
+        env.storage()
+            .persistent()
+            .set(&DataKey::TotalPaid, &new_paid);
         env.storage().persistent().set(
             &DataKey::AttesterTotalClaimed(attester.clone()),
             &new_attester_claimed,
@@ -1732,7 +1734,7 @@ impl IncentivePool {
         Self::bump_persistent(&env, &DataKey::WorkItem(work_item_id.clone()));
         Self::bump_persistent(&env, &DataKey::WorkItemClaimed(work_item_id.clone()));
         Self::bump_persistent(&env, &DataKey::AttesterTotalClaimed(attester.clone()));
-        Self::bump_instance(&env);
+        Self::bump_persistent(&env, &DataKey::TotalPaid);
 
         PayoutClaimed {
             work_item_id,
@@ -2112,8 +2114,9 @@ impl IncentivePool {
         let reserved = accounting::reserve(Self::total_reserved(env), payout_amount)
             .map_err(|_| Error::ArithmeticOverflow)?;
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey::TotalReserved, &reserved);
+        Self::bump_persistent(env, &DataKey::TotalReserved);
 
         env.storage()
             .instance()
@@ -2190,13 +2193,15 @@ impl IncentivePool {
     }
 
     /// Decrease `TotalReserved`, flooring at zero: legacy items were never
-    /// added to the reservation counter.
+    /// added to the reservation counter. Written as a persistent entry so
+    /// claims do not contend on the shared instance entry.
     fn release_reservation(env: &Env, amount: i128) -> Result<(), Error> {
         let reserved = accounting::release(Self::total_reserved(env), amount)
             .map_err(|_| Error::ArithmeticOverflow)?;
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey::TotalReserved, &reserved);
+        Self::bump_persistent(env, &DataKey::TotalReserved);
         Ok(())
     }
 
@@ -2216,21 +2221,40 @@ impl IncentivePool {
         })
     }
 
+    /// Cumulative deposits. Read from persistent storage, falling back to
+    /// the legacy instance entry written by earlier versions.
     fn total_deposited(env: &Env) -> i128 {
+        if let Some(v) = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TotalDeposited)
+        {
+            return v;
+        }
         env.storage()
             .instance()
             .get(&DataKey::TotalDeposited)
             .unwrap_or(0)
     }
 
+    /// Cumulative payouts. Read from persistent storage, falling back to
+    /// the legacy instance entry written by earlier versions.
     fn total_paid(env: &Env) -> i128 {
+        if let Some(v) = env.storage().persistent().get(&DataKey::TotalPaid) {
+            return v;
+        }
         env.storage()
             .instance()
             .get(&DataKey::TotalPaid)
             .unwrap_or(0)
     }
 
+    /// Total reserved for unclaimed work items. Read from persistent
+    /// storage, falling back to the legacy instance entry.
     fn total_reserved(env: &Env) -> i128 {
+        if let Some(v) = env.storage().persistent().get(&DataKey::TotalReserved) {
+            return v;
+        }
         env.storage()
             .instance()
             .get(&DataKey::TotalReserved)
@@ -2319,6 +2343,13 @@ impl IncentivePool {
             return Err(Error::ContractPaused);
         }
         Ok(())
+    }
+
+    /// Extend the TTL of a persistent entry touched by a hot path.
+    fn bump_persistent(env: &Env, key: &DataKey) {
+        env.storage()
+            .persistent()
+            .extend_ttl(key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
     }
 }
 
