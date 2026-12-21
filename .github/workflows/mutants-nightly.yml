@@ -1,7 +1,7 @@
 name: Mutation testing (nightly ratchet)
 
 # cargo-mutants per contract, one job per contract. Each job fails when its
-# kill score drops below `.cargo/mutants-baseline.json` (the ratchet). Surviving
+# kill score drops below `.github/mutants-baseline.json` (the ratchet). Surviving
 # mutants go to the job summary and to a per-contract artifact. Baselines only
 # move up, via a reviewed commit to .github/mutants-baseline.json.
 

@@ -4,7 +4,7 @@
 Reads the outcome lists cargo-mutants writes to `mutants.out/` (`caught.txt`,
 `missed.txt`, `timeout.txt`, `unviable.txt`; one mutant per line), computes the
 kill score for one contract, and compares it with the baseline recorded in
-`.cargo/mutants-baseline.json`:
+`.github/mutants-baseline.json`:
 
 * score < baseline           -> exit 1 (the ratchet only moves up)
 * score > baseline           -> notice that the baseline can be raised
@@ -110,7 +110,7 @@ def main(argv: list[str]) -> int:
         verdict = "FAIL: no viable mutants were measured"
         errors.append(f"{args.contract}: {verdict}")
     elif baseline is None:
-        verdict = "WARN: no baseline recorded; seed it in .cargo/mutants-baseline.json"
+        verdict = "WARN: no baseline recorded; seed it in .github/mutants-baseline.json"
         print(f"::warning::{args.contract}: {verdict} (score {score}%)")
     elif score + EPSILON < baseline:
         verdict = f"FAIL: score {score}% dropped below baseline {baseline}%"
