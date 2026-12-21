@@ -1,4 +1,4 @@
-# ADR-0018: Optional attester bonds with quorum-gated, appealable slashing
+# ADR-0028: Optional attester bonds with quorum-gated, appealable slashing
 
 - **Status:** Proposed
 - **Date:** 2026-10-17

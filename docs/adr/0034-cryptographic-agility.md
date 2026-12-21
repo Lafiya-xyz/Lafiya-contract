@@ -1,4 +1,4 @@
-# ADR-0019: Cryptographic agility, algorithm identifiers and post-quantum readiness
+# ADR-0034: Cryptographic agility, algorithm identifiers and post-quantum readiness
 
 - **Status:** Proposed
 - **Date:** 2026-10-17

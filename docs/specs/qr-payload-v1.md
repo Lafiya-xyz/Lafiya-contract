@@ -539,14 +539,14 @@ more than the configured `clock_skew_tolerance` (default 300 s), the verifier MU
 payload as suspect and apply the same policy as staleness, with the reason
 `FUTURE_DATED`. This catches clock-skewed or maliciously post-dated cards.
 
-**Offline verifiers with unreliable clocks.** Per ADR-0014, an offline verifier may not have a
+**Offline verifiers with unreliable clocks.** Per ADR-0025, an offline verifier may not have a
 trustworthy clock. The rule is:
 
 1. If the verifier has a trusted time source (network time, secure element), apply the policy
    above normally.
 2. If the verifier has **no** trusted time source, it MUST NOT hard-fail on staleness. It
    downgrades to `warn` and displays "Freshness could not be checked (no trusted clock)".
-3. The offline receipt's `attested_at` and `ledger_seq` (ADR-0014) provide a *relative* bound:
+3. The offline receipt's `attested_at` and `ledger_seq` (ADR-0025) provide a *relative* bound:
    a verifier that knows the current ledger sequence can compare `ledger_seq` against the
    network's current sequence even without a wall clock, and SHOULD prefer this signal when
    available.

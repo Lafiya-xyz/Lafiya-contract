@@ -1,4 +1,4 @@
-# ADR-0018: Event topic and data layout for indexer filter efficiency
+# ADR-0030: Event topic and data layout for indexer filter efficiency
 
 - Status: Accepted
 - Related: [stability policy](../stability-policy.md), `catalog/events.json`,

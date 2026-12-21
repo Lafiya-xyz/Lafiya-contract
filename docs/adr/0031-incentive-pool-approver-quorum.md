@@ -1,4 +1,4 @@
-# ADR-0018: In-pool M-of-N approver quorum for the incentive pool
+# ADR-0031: In-pool M-of-N approver quorum for the incentive pool
 
 - **Status:** Accepted
 - **Date:** 2026-10-21

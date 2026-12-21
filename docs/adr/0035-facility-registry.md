@@ -1,4 +1,4 @@
-# ADR-0019: Facility registry linking attesters and attestations to licensed facilities
+# ADR-0035: Facility registry linking attesters and attestations to licensed facilities
 
 - **Status:** Proposed
 - **Date:** 2026-10-17

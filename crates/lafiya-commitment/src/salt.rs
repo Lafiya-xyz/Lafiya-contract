@@ -1,5 +1,5 @@
 //! Deterministic salt derivation for [`commit_v1_salted`](crate::commit_v1_salted)
-//! (ADR-0018).
+//! (ADR-0029).
 //!
 //! A record's salt is derived from a patient-held master secret with
 //! HKDF-SHA256 (RFC 5869), so it can be recomputed from the master secret

@@ -1,4 +1,4 @@
-# ADR-0018: Stable-Address Registry Router
+# ADR-0033: Stable-Address Registry Router
 
 - **Status:** Proposed
 - **Date:** 2026-10-21

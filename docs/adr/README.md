@@ -91,7 +91,6 @@ so existing links keep working. Update links to the new filename.
 | `0018-deterministic-salt-derivation.md` | [ADR-0029](0029-deterministic-salt-derivation.md) | Duplicate id |
 | `0018-event-topic-and-data-layout.md` | [ADR-0030](0030-event-topic-and-data-layout.md) | Duplicate id |
 | `0018-incentive-pool-approver-quorum.md` | [ADR-0031](0031-incentive-pool-approver-quorum.md) | Duplicate id |
-| `0018-record-commitment-protocol.md` | [ADR-0032](0032-record-commitment-protocol.md) | Duplicate id |
 | `0018-stable-address-registry-router.md` | [ADR-0033](0033-stable-address-registry-router.md) | Duplicate id |
 | `0019-cryptographic-agility.md` | [ADR-0034](0034-cryptographic-agility.md) | Duplicate id |
 | `0019-facility-registry.md` | [ADR-0035](0035-facility-registry.md) | Duplicate id |

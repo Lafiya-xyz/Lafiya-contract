@@ -193,9 +193,9 @@ jobs:
         run: node --experimental-strip-types crates/lafiya-commitment/reference-ts/lrc1.test.ts
       - name: LRC-1 (Python)
         run: python crates/lafiya-commitment/reference-py/lrc1_test.py --random-count 1000
-      - name: Salt derivation, ADR-0018 (TypeScript)
+      - name: Salt derivation, ADR-0029 (TypeScript)
         run: node --experimental-strip-types crates/lafiya-commitment/reference-ts/salt.test.ts
-      - name: Salt derivation, ADR-0018 (Python)
+      - name: Salt derivation, ADR-0029 (Python)
         run: python crates/lafiya-commitment/reference-py/salt_test.py
 
   fmt:

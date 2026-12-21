@@ -1,0 +1,3 @@
+{
+  "_comment": "Kill-score ratchet for .github/workflows/mutants-nightly.yml (#924). Scores are percentages; raise an entry only in a reviewed commit after a nightly run reports a higher score. Contracts without an entry warn until seeded."
+}

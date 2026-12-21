@@ -1,4 +1,4 @@
-# ADR-0018: Deterministic salt derivation (HKDF-SHA256) from a patient master secret
+# ADR-0029: Deterministic salt derivation (HKDF-SHA256) from a patient master secret
 
 - **Status:** Proposed
 - **Date:** 2026-10-17
