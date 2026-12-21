@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand};
 
+mod api_docs;
 mod docs;
 mod sandbox;
 mod workspace_lint;
@@ -18,6 +19,12 @@ enum Task {
     /// Generate the contract and CLI reference pages of the docs site
     Docs {
         /// Fail instead of writing if the committed pages are out of date
+        #[arg(long)]
+        check: bool,
+    },
+    /// Regenerate the function tables in docs/api.md from the contract sources
+    DocsApi {
+        /// Fail instead of writing if the committed tables are out of date
         #[arg(long)]
         check: bool,
     },
@@ -60,6 +67,7 @@ enum Task {
 fn main() -> anyhow::Result<()> {
     match Cli::parse().task {
         Task::Docs { check } => docs::run(check),
+        Task::DocsApi { check } => api_docs::run(check),
         Task::Sandbox { sub } => sandbox::run(&sub),
         Task::Rehearse { report, strict } => rehearse(report.as_deref(), strict),
         Task::Build => build(),

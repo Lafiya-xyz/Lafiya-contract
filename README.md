@@ -95,7 +95,7 @@ All three core registry contracts are implemented and unit-tested (target milest
 
 ## Smart Contract Layer
 
-Four Soroban contracts, each in its own crate under `contracts/`.
+Four Soroban contracts, each in its own crate under `contracts/`. The generated [function tables](docs/api.md#function-tables) give each function's auth requirement, pause behaviour, events and rustdoc summary.
 
 **Design principle:** no personal health data ever touches the blockchain. Personal data lives in `lafiya-web`'s encrypted, access-controlled off-chain database. Stellar holds only hashes, attestations, and payments. This is what keeps Lafiya both privacy-respecting and regulator-compatible.
 
