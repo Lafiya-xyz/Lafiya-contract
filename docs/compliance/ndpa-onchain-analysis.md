@@ -98,7 +98,7 @@ and to stop further processing.
 
 | Element | Strategy | Sufficient? |
 | --- | --- | --- |
-| `record_hash` (storage and events) | **Crypto-shredding.** Every LRC-1 commitment includes a random salt (≥128 bits) stored only off-chain. On an erasure request the controller destroys the salt and the record. The hash can then no longer be recomputed or confirmed from any guess. Also call `revoke_attestation` so no verifier treats it as live. | **Yes, if salts are mandatory.** Without a salt, destroying the off-chain record does not help: an attacker who guesses the fields can still confirm the hash. |
+| `record_hash` (storage and events) | **Crypto-shredding.** Every LRC-1 commitment includes a random salt (≥128 bits) stored only off-chain. On an erasure request the controller destroys the salt and the record. The hash can then no longer be recomputed or confirmed from any guess. Also call `revoke_attestation` so no verifier treats it as live. | **Not yet.** Holds only if the salt is mandatory (R4) and can be destroyed per record (R9). Under [ADR-0018](../adr/0018-deterministic-salt-derivation.md) the salt is re-derived from a patient master secret that is backed up, so it cannot be destroyed for one record, and a surviving backup keeps every salt recoverable. Without a salt, destroying the off-chain record does not help: an attacker who guesses the fields can still confirm the hash. |
 | `{attester, timestamp}` linked to `record_hash` | Falls with the hash: once the hash is unlinkable, "a CHW attested *something* at time T" is no longer about the patient. | Yes, once the hash is shredded. The CHW-side linkage remains (see below). |
 | Attester address, `region`, `license_hash`, lifecycle events | `remove_attester` stops current processing. History cannot be erased. Destroy the off-chain address↔identity mapping held by the programme. Use **salted** `license_hash` so destroying the salt makes it unlinkable. | **Partial.** An address with public history stays linkable by anyone who already knew the mapping. Mitigate with per-deployment keys and minimal metadata (Recommendations R2 and R3). |
 | `Suspended` state and events | Reinstate or remove. History cannot be erased. | **Partial.** This is why reason codes must never go on-chain (R1). |
@@ -112,6 +112,27 @@ Access: everything on-chain is already public. The controller's
 answer to an access request lists the data subject's hashes and addresses
 from its off-chain mapping.
 
+### 4.1 Field-by-field linkability without the salt
+
+For each on-chain field, the question is whether an adversary holding the
+public ledger, but not the off-chain salt or mapping, can link the field to a
+natural person. **Yes** means a mitigation must be tracked in section 6.
+
+| Field (location) | Linkable without the salt? | Links to | Mitigation | Tracking |
+| --- | --- | --- | --- | --- |
+| `record_hash` (`DataKey::Attestation`, `AttestationRecorded`, `AttestationRevoked`) | **Yes** if the committed fields are low-entropy (dictionary guessing). **No** once a ≥128-bit salt is mandatory (R4). | Patient record | R4 (mandatory salt), R9 (per-record erasure) | R4, R9 |
+| `AttestationSequence`, `AttestationCount` | Only through `record_hash`; same as above. | Patient record | R5 | Accepted risk (R5) |
+| `attester` (`Attestation`, `AttestationRecorded`) | **Yes.** The address is public, and the address↔CHW mapping is off-chain, so no salt helps. | CHW; with `record_hash`, a patient–CHW pair | R2, R3, per-deployment keys; destroy the off-chain mapping on erasure (section 4) | R2, R3 |
+| `timestamp` (`Attestation`, `AttestationRecorded`) | **Yes**, as CHW activity over time. It does not identify the patient on its own. | CHW; with `region`, a CHW's place and time | R10 (coarser timestamp precision) | R10 |
+| `AttesterInfo.region` | **Yes**, with the address in a small LGA cohort. | CHW | R2 | R2 |
+| `AttesterInfo.license_hash` | **Yes** if unsalted (enumeration against licence registers). **No** once salted per programme (R3). | CHW | R3 | R3 |
+| `Suspended` state and events | **Yes**, with the address. | CHW | R1 (no reason codes) | R1 |
+| `Admin`, `Signer` keys, admin events | **Yes** if the operator is a person. | Operator | R8 | Accepted risk (R8) |
+
+Each row marked **Yes** has a mitigation in section 6. None of these
+mitigations is an engineering issue yet; each still needs to be filed and
+linked before this analysis is complete.
+
 ## 5. DPIA-style risk scoring (contract layer)
 
 Likelihood (L) and impact (I) are scored 1–3; risk = L × I (1–3 low, 4–6
@@ -124,7 +145,7 @@ medium, 7–9 high). "Residual" assumes the recommendations are implemented.
 | K3 | Reversal of unsalted `license_hash` against public licence registers | 3 | 2 | **6 medium** | 2 low (R3) |
 | K4 | Disclosure of CHW disciplinary status via suspension state/events | 2 | 2 | 4 medium | 4 medium (accepted: needed for patient safety) — **9 high** if reason codes were added (R1) |
 | K5 | Patient visit patterns inferred from re-attestation frequency and timestamps | 2 | 2 | 4 medium | 2 low (R4, R5) |
-| K6 | Right to erasure cannot be honoured on a permanent ledger | 3 | 2 | **6 medium** | 2 low with crypto-shredding (R4, R6) |
+| K6 | Right to erasure cannot be honoured on a permanent ledger | 3 | 2 | **6 medium** | 2 low with crypto-shredding (R4, R6, R9) |
 | K7 | Future fields (access logs, supersession, card pointers) leak patient data | 2 | 3 | **6 medium** | 2 low (R7, checklist) |
 
 ## 6. Recommendations
@@ -143,6 +164,8 @@ column records that; maintainers fill in issue numbers as they file them.
 | R6 | Document the erasure runbook: destroy salt + record off-chain, call `revoke_attestation`, record the request. Add it to `docs/runbooks/`. | K6 | Engineering issue to file. |
 | R7 | Every new on-chain field or event must pass the CONTRIBUTING checklist and update this inventory. | K7 | Done in this PR (CONTRIBUTING checklist). |
 | R8 | Operators (admin, signers) should be organisational multisigs, not personal keys. | Admin rows | Accepted risk (proposed): already the recommended deployment. |
+| R9 | Give each record's salt its own erasure lifecycle. Under ADR-0018 the salt is derived from a backed-up master secret, so it cannot be destroyed per record. Amend ADR-0018 so that erasing one record destroys a per-record key or salt, and make backups exclude it or be re-keyed on erasure. Until then, do not claim crypto-shredding in erasure responses. | K1, K6 | Engineering issue to file (ADR-0018 amendment + `lafiya-web` backup policy). |
+| R10 | Coarsen `timestamp` in `AttestationRecorded` and the attestation record to the precision the verifier needs (for example, day). | K2, K5 | Engineering issue to file (breaking event change; needs a versioned event). |
 
 ## 7. Indexer data inventory and classification
 
