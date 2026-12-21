@@ -97,9 +97,33 @@ jobs:
           exit 1
       - name: Integration tests
         run: make test-integration
+      # The sandbox publishes on the same port 8000, so the integration node
+      # goes first. It is re-created on the same image by `sandbox up`.
+      - name: Sandbox edge-cases scenario
+        env:
+          QUICKSTART_IMAGE: stellar/quickstart:${{ matrix.image }}
+        run: |
+          docker rm -f stellar
+          cargo xtask sandbox up --scenario edge-cases
+          cargo xtask sandbox verify --scenario edge-cases 2>&1 | tee sandbox-verify.log
+      - name: Sandbox delta report
+        if: always()
+        run: |
+          {
+            echo "## Protocol delta: quickstart:${{ matrix.image }}"
+            echo ""
+            echo "Output of \`sandbox verify --scenario edge-cases\` on this protocol image. A drift from the scenario fails the leg:"
+            echo ""
+            echo '```'
+            cat sandbox-verify.log 2>/dev/null || echo "(verify did not run)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Sandbox down
+        if: always()
+        run: cargo xtask sandbox down
       - name: Dump quickstart logs on failure
         if: failure()
-        run: docker logs stellar || true
+        run: docker logs stellar || docker logs lafiya-sandbox || true
 
   report:
     name: Track failure

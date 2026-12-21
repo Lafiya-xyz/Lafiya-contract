@@ -46,8 +46,8 @@ When a relevant change is announced, the owner opens a tracking issue labelled
 | `SDK (pinned)` | The exact `soroban-sdk` in `Cargo.lock`. This is the baseline, so a failure here means the toolchain or environment changed. |
 | `SDK (latest-patch)` | The newest `soroban-sdk` release that satisfies `Cargo.toml`'s requirement (`cargo update -p soroban-sdk`). |
 | `SDK (main)` | `rs-soroban-sdk`'s `main` branch, the next major release. Expect some failures here. Treat them as advance notice, not as blockers. |
-| `Protocol (quickstart:latest)` | `make test-integration` on a local network running the **current** protocol. |
-| `Protocol (quickstart:testing)` | `make test-integration` on a local network running the **next** protocol, ahead of the testnet vote. |
+| `Protocol (quickstart:latest)` | `make test-integration`, then the `edge-cases` sandbox scenario (`sandbox up` + `verify`), on a local network running the **current** protocol. |
+| `Protocol (quickstart:testing)` | The same steps on a local network running the **next** protocol, ahead of the testnet vote. The sandbox `verify` output is written to the run summary as the protocol delta. |
 
 If any job fails on a scheduled run, the `report` job opens an issue, or
 comments on the one that is already open.
