@@ -1,5 +1,7 @@
 # Runbook: Attester Fraud/Anomaly Flag Response
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Audience:** whoever operates the fraud-scoring job from
 [`crates/lafiya-fraud-scoring`](../../crates/lafiya-fraud-scoring) (issue #415) and whoever
 reviews its output.

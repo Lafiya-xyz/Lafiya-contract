@@ -1,5 +1,7 @@
 # Runbook: Testnet Reset
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Incident severity:** **SEV4**; **SEV3** if the automation fails to recover.
 Roles: IC = release manager, operations lead = on-call operator, communications
 lead = none. See

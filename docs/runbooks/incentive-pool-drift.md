@@ -1,5 +1,7 @@
 # Runbook: incentive-pool balance drift
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Trigger:** a `BalanceMismatch` event, `claim` failing with
 `ReconciliationRequired` (22), or `reconcile()` returning nonzero `drift`.
 

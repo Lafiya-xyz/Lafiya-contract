@@ -1,5 +1,7 @@
 # Runbook: Triaging a Security Report
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Audience:** maintainers on security rotation who receive a private
 vulnerability report for this repository.
 

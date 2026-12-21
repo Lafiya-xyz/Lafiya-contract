@@ -541,6 +541,8 @@ jobs:
         run: python3 scripts/conformance/gen_catalog.py --check
       - name: Check ADR numbering
         run: python3 scripts/check_adr_numbering.py
+      - name: Check runbooks record a last-drilled date
+        run: python3 scripts/check_runbook_drills.py
       - name: Mainnet readiness gate
         run: |
           python3 scripts/check_mainnet_readiness.py

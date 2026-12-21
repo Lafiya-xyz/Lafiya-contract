@@ -1,5 +1,7 @@
 # Runbook: Recovering from an RPC Outage or Ambiguous Submission
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Audience:** anyone running `scripts/admin.sh`, `scripts/deploy.sh`, `scripts/upgrade.sh`,
 or `cargo run -p lafiya-cli` and hitting a timeout, connection error, or rate limit.
 

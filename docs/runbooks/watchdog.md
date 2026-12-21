@@ -1,5 +1,7 @@
 # Runbook: Security Watchdog (`lafiya-watchdog`)
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Incident severity:** **SEV1** for an unexplained privileged event; **SEV3** for
 watchdog blindness (no pages when events are known to be flowing). Roles: IC =
 on-call maintainer, operations lead = on-call operator, communications lead =

@@ -1,5 +1,7 @@
 # Runbook: Continuous Testnet Deployment
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Incident severity:** **SEV4**; **SEV3** if staging is blocked. Roles: IC =
 release manager, operations lead = release manager, communications lead = none.
 See [incident management](../process/incident-management.md#6-runbook-severity-defaults).
