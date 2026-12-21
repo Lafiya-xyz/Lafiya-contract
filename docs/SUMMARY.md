@@ -22,6 +22,8 @@
 
 # Integrate
 
+- [Verify a card end-to-end in 15 minutes](integration/verifier-tutorial.md)
+- [Verify a card end-to-end in 15 minutes](integration/verifier-tutorial.md)
 - [TypeScript bindings](typescript-bindings.md)
   - [attester-registry bindings](imported/bindings-attester-registry.md)
   - [attestation-registry bindings](imported/bindings-attestation-registry.md)
