@@ -55,3 +55,27 @@ small, fine-grained counts.
 
 `python3 -m unittest discover -s dashboard` asserts that no published cell
 holds a value between 1 and k−1, and tests secondary suppression.
+
+## Privacy review checklist (dashboard and governance feed)
+
+Checked against `dashboard/generate.py` and `dashboard/governance/feed.py`.
+A box is ticked only where the code or config was checked, not where a
+decision is still open.
+
+- [x] Dashboard cells use k = 10 by default; `--k-threshold` below 2 is rejected.
+      `dashboard.yml` passes no override, so the default applies.
+- [x] Dashboard has no record hashes, patient identifiers, or attester-level rows.
+- [x] Governance feed includes only the privileged event names in `PRIVILEGED`
+      (`feed.py`). Attestation and record events are excluded.
+- [x] Feed uses only public event fields plus `messages.json` templates. No
+      off-chain data is read.
+- [ ] **Open: attester addresses in the governance feed.** The `attester_*`
+      templates in `dashboard/governance/messages.json` insert the attester
+      address (`{topic0}`) into the public summary. This conflicts with the
+      "Attester-level activity: not published" control above. The issue asks
+      for attester changes in the feed, so a reviewer must choose either
+      (a) treat attester addresses as operator public keys and update the
+      Controls table, or (b) replace the address with a neutral label such as
+      "an attester" and keep `tx_url` for verification. Until this is decided,
+      the feed is not privacy-reviewed.
+- [ ] Human sign-off by the privacy reviewer.

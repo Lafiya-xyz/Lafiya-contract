@@ -41,7 +41,10 @@ arguments in `test_generate.py` (`ARGS`) and commit the new expected files.
 
 `.github/workflows/dashboard.yml` runs daily, appends new events to
 `dashboard/events.jsonl` on the `gh-pages` branch (so history outlives RPC event
-retention), regenerates the site, and publishes it under `/dashboard`. It runs
+retention), regenerates the site, and publishes it under `/dashboard`. The
+governance feed ([docs/governance-feed.md](../docs/governance-feed.md)) is
+published alongside it at `/dashboard/governance/`. Its attester-address
+question is still open; see the checklist in [PRIVACY.md](PRIVACY.md). It runs
 only when the repository variables `LAFIYA_DASHBOARD_NETWORK`,
 `LAFIYA_DASHBOARD_RPC_URL`, `LAFIYA_DASHBOARD_CONTRACTS`, and
 `LAFIYA_DASHBOARD_START_LEDGER` are set. The attester region map is read from
