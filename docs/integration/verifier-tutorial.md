@@ -186,8 +186,8 @@ Two rules apply:
 
 - **Staleness.** By default a snapshot older than 24 hours returns
   `unavailable`. Set `staleness` on the verifier, or pass `riskClass` per call,
-  to change this. The policy is described in
-  [Snapshot staleness](../specs/verification-model.md#snapshot-staleness).
+  to change this. The policy is described in the
+  [verifier SDK reference](../verifier-sdk.md#offline-mode).
 - **Persistence.** Use `SnapshotCache` with `FileSnapshotStore` (Node) or
   `IndexedDbSnapshotStore` (browsers) to keep the last good snapshot between
   app launches. The cache refuses ledger rollbacks.

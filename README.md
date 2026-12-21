@@ -31,9 +31,6 @@ This repository holds only the Soroban smart contract layer:
 
 The full documentation lives at **[https://lafiya-xyz.github.io/Lafiya-contract/main/](https://lafiya-xyz.github.io/Lafiya-contract/main/)** (versioned per release, with search).
 
-Building a verifier app (hospital, EMS, or responder tooling)? Start with the
-[verify a Lafiya card end-to-end in 15 minutes](docs/integration/verifier-tutorial.md) tutorial.
-
 In Nigeria, health records are paper, siloed per facility, and effectively lost the moment a patient moves, is referred, or arrives unconscious. In an emergency, the facts that decide treatment — especially **genotype** (AS/SS sickle-cell status), blood group, and drug allergies — are usually unknown to whoever is treating you, and wrong assumptions cost lives.
 
 Even once that data is digitized (in `lafiya-web`), a responder still has no way to know whether a card's contents were ever checked by a real health worker. Without an independent, tamper-evident verification layer:

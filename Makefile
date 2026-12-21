@@ -1,4 +1,4 @@
-.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env
+.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env up down reset
 
 # Crates that are workspace members but not part of the contract wasm build.
 INDEXER_CRATE ?= lafiya-indexer
@@ -88,6 +88,22 @@ conformance-update: wasm-contracts
 	python3 scripts/conformance/check_snapshot.py --update
 	python3 scripts/conformance/gen_events_doc.py
 	python3 scripts/conformance/gen_catalog.py
+
+# Local network: `make up` starts the seeded sandbox (stellar/quickstart plus both
+# registries, attesters and attestations); `make reset` rebuilds it from scratch.
+# Both are safe to re-run. See sandbox/README.md. Pick a scenario with SCENARIO=.
+SCENARIO ?= minimal
+
+up:
+	cargo xtask sandbox up --scenario $(SCENARIO)
+	@echo "Endpoints (from sandbox/.env.local):"
+	@grep -E '^LAFIYA_(RPC_URL|NETWORK_PASSPHRASE|ATTESTER_REGISTRY_ID|ATTESTATION_REGISTRY_ID)=' sandbox/.env.local
+
+down:
+	cargo xtask sandbox down
+
+reset:
+	cargo xtask sandbox reset --scenario $(SCENARIO)
 
 clean:
 	cargo clean
