@@ -349,7 +349,7 @@ Bounded USDC payout/escrow contract for the M2 milestone. Donors fund the pool, 
 | `is_work_item_approved(id) / is_work_item_claimed(id) / get_work_item(id)` | Work-item state getters. |
 | `get_attester_total_claimed(attester)` | Per-attester cumulative claim getter. |
 
-`incentive-pool` calls `attester-registry` through the same local `#[contractclient]` interface pattern used by `attestation-registry` (see [ADR-0002](docs/adr/0002-cross-contract-interfaces.md)).
+`incentive-pool` calls `attester-registry` through the same local `#[contractclient]` interface pattern used by `attestation-registry` (see [ADR-0002](docs/adr/0002-contractclient-boundary.md)).
 
 ## Repository Structure
 

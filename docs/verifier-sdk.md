@@ -115,7 +115,7 @@ verdicts are still reported and only a would-be `verified` becomes
 
 `resolveContract(reader, store, routerId, name, { minInterfaceVersion })`
 resolves a contract id through the optional stable-address router
-([ADR-0018](adr/0018-stable-address-registry-router.md)), remembering the
+([ADR-0033](adr/0033-stable-address-registry-router.md)), remembering the
 last-known state and rejecting rollbacks. Direct contract ids in trust anchors
 remain supported.
 

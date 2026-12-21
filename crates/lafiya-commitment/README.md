@@ -24,10 +24,10 @@ contracts only ever see the resulting opaque 32-byte commitment.
 - [`src/salt.rs`](src/salt.rs), [`reference-ts/salt.ts`](reference-ts/salt.ts),
   [`reference-py/salt.py`](reference-py/salt.py) — deterministic salt
   derivation (HKDF-SHA256 from a patient master secret,
-  [ADR-0018](../../docs/adr/0018-deterministic-salt-derivation.md)), checked
+  [ADR-0029](../../docs/adr/0029-deterministic-salt-derivation.md)), checked
   against [`vectors/salt-derivation-vectors.json`](vectors/salt-derivation-vectors.json).
 - [`src/alg.rs`](src/alg.rs) — reserved cryptographic algorithm identifiers
-  ([ADR-0019](../../docs/adr/0019-cryptographic-agility.md)).
+  ([ADR-0034](../../docs/adr/0034-cryptographic-agility.md)).
 
 ## Running the tests
 

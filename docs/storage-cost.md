@@ -307,7 +307,7 @@ Status-list indices are allocated so they do not reveal record identity: the
 index is derived from a keyed hash of the record, not from the record hash
 itself, and indices are assigned in allocation order rather than by any
 record-derived ordering. See
-[`adr/0012-w3c-vc-export-format.md`](adr/0012-w3c-vc-export-format.md) for
+[`adr/0022-w3c-vc-export-format.md`](adr/0022-w3c-vc-export-format.md) for
 the threat analysis of index correlation.
 
 ## Batch leaf revocation

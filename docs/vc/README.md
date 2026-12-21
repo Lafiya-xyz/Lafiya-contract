@@ -118,8 +118,8 @@ hex string.
   `get_portable_id(u64) -> FacilityId` maps an alias to its portable ID.
 - New enrollments MUST assign the portable ID; the `u64` alias is derived from
   the enrollment counter and is not portable across re-genesis, jurisdictions,
-  or federation (see [ADR-0016](../adr/0016-re-genesis.md) and
-  [ADR-0020](../adr/0020-multi-jurisdiction.md)).
+  or federation (see [ADR-0016](../adr/0016-registry-re-genesis-state-migration.md) and
+  [ADR-0020](../adr/0020-multi-jurisdiction-deployment-topology.md)).
 - Migration for deployed state: read every facility by `u64`, compute its
   `FacilityId` from the stored external code, write the portable index entry,
   then flip the registry to portable-first reads. See

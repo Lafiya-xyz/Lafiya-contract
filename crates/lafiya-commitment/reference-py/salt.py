@@ -1,7 +1,7 @@
 """Deterministic LRC-1 salt derivation (HKDF-SHA256) — Python reference.
 
 Mirrors ``crates/lafiya-commitment/src/salt.rs`` byte for byte. The scheme is
-specified in ``docs/adr/0018-deterministic-salt-derivation.md``::
+specified in ``docs/adr/0029-deterministic-salt-derivation.md``::
 
     prk  = HKDF-Extract(salt=EXTRACT_SALT, ikm=master_secret)
     info = INFO_TAG || DERIVATION_V1 || u32be(len(record_id)) || record_id

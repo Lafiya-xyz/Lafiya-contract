@@ -33,7 +33,7 @@ so now is the cheapest time to add missing algorithm fields.
 | 9 | Offline receipt (ADR-0014, QR key `7`) | Ed25519 over a SHA-256 canonical preimage. The trust bundle is Ed25519-signed | Receipt `v = 1` (implied) | Offline integrity |
 | 10 | Patient signature (QR key `9`) | Ed25519 over `SHA-256("lafiya:qr:patient-sig:v1" ‖ CBOR)` | Domain tag `v1` (implied) | Anti-substitution (soft) |
 | 11 | QR `network_id` (key `2`) | `SHA-256(passphrase)[0:4]` | Implied | Identifier only, not security |
-| 12 | W3C VC export ([ADR-0012](0012-w3c-vc-export-format.md)) | `eddsa-jcs-2022` / `eddsa-rdfc-2022` | Data Integrity `cryptosuite` property | Credential integrity |
+| 12 | W3C VC export ([ADR-0022](0022-w3c-vc-export-format.md)) | `eddsa-jcs-2022` / `eddsa-rdfc-2022` | Data Integrity `cryptosuite` property | Credential integrity |
 | 13 | Stellar network itself (transaction signatures, ledger hashes) | Ed25519, SHA-256 | Stellar protocol | Root of on-chain trust |
 | 14 | Tooling (`lafiya-cli` audit log and deployment ledger, `lafiya-config` record hashes, network id in `submit`) | SHA-256 | Field names (`wasm_sha256`, …) | Operator audit trail |
 
@@ -174,7 +174,7 @@ Consequences for Lafiya:
 | **T1 Prepare** | Any of: a NIST or IETF deprecation notice for an active algorithm; a published attack cutting its security margin below 112 bits; Stellar shipping a PQ host function; credible CRQC estimates inside the card lifetime of 10 years. Planning anchor: NIST IR 8547 deprecates 112-bit quantum-vulnerable signatures after 2030 and disallows them after 2035, so for Ed25519 T1 starts no later than **2028** | Write the activating ADR and add vectors in all languages. Ship verifier support first, behind the id, with no issuance yet. |
 | **T2 Dual window** | Verifier support deployed to most active verifiers (from release-manifest adoption data), at the latest 2 minor releases after T1 | Wallets and attesters issue both suites (hash) or hybrid signatures. Re-attest live records. |
 | **T3 Sunset** | Announced at least 2 minor releases in advance, after re-attestation coverage targets are met | Stop issuing the old suite. Keep verifying it. |
-| **T4 Historical** | Card lifetime elapsed, or an actual break | **Break of a hash** (practical collisions or second preimages): mark the suite *historical*. Accept it only for attestations recorded before a published cutoff ledger, and surface a "legacy algorithm" reason in verdicts. **Break of a signature scheme**: set the trust cutoff ledger (§4), require PQ or hybrid signers for all later authorizations, invalidate offline receipts in that scheme, and emergency-stop affected registries ([ADR-0012: coordinated emergency stop](0012-coordinated-emergency-stop.md)) until attesters have rotated. |
+| **T4 Historical** | Card lifetime elapsed, or an actual break | **Break of a hash** (practical collisions or second preimages): mark the suite *historical*. Accept it only for attestations recorded before a published cutoff ledger, and surface a "legacy algorithm" reason in verdicts. **Break of a signature scheme**: set the trust cutoff ledger (§4), require PQ or hybrid signers for all later authorizations, invalidate offline receipts in that scheme, and emergency-stop affected registries ([ADR-0021: coordinated emergency stop](0021-coordinated-emergency-stop.md)) until attesters have rotated. |
 
 Ownership: maintainers review the T0 inventory at every minor release. Moving between stages
 requires an ADR update, and any change verifiers can see requires a `CHANGELOG.md` entry.
@@ -227,9 +227,9 @@ Stellar's own transaction signatures, the root of on-chain trust, are still Ed25
 
 - [Stability policy](../stability-policy.md), [QR payload v1](../specs/qr-payload-v1.md),
   [ADR-0008](0008-record-commitment-canonicalization.md),
-  [ADR-0012 LRC-2](0012-lrc2-selective-disclosure.md),
-  [ADR-0014](0014-offline-attestation-receipts.md),
-  [ADR-0018](0018-deterministic-salt-derivation.md)
+  [ADR-0023 LRC-2](0023-lrc2-selective-disclosure.md),
+  [ADR-0025](0025-offline-attestation-receipts.md),
+  [ADR-0029](0029-deterministic-salt-derivation.md)
 - FIPS 204 (ML-DSA), FIPS 205 (SLH-DSA), NIST IR 8547 (transition to post-quantum
   cryptography standards)
 - Issue #564

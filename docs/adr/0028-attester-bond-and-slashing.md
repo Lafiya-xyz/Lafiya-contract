@@ -145,5 +145,5 @@ case; the process should be tuned so `f·B` stays well below monthly earnings.
 ## References
 
 - Issue #587
-- [ADR-0009](0009-treasury-asset-custody-model.md), [ADR-0012](0012-chw-attester-key-custody.md)
+- [ADR-0009](0009-treasury-asset-custody-model.md), [ADR-0019](0019-chw-attester-key-custody.md)
 - `contracts/attester-registry/src/bond.rs`

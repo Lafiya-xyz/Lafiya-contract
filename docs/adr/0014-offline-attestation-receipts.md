@@ -336,7 +336,7 @@ Test vectors for receipts and trust bundles are in `crates/lafiya-qr/vectors/`.
 ## References
 
 - [ADR-0008](0008-record-commitment-canonicalization.md) — LRC-1
-- [ADR-0012](0012-lrc2-selective-disclosure.md) — LRC-2
+- [ADR-0023](0023-lrc2-selective-disclosure.md) — LRC-2
 - [ADR-0013/qr-payload-v1.md](../specs/qr-payload-v1.md) — QR payload spec
 - [Issue #390](https://github.com/Lafiya-xyz/Lafiya-contract/issues/390)
 - [`crates/lafiya-qr/src/lib.rs`](../../crates/lafiya-qr/src/lib.rs) — OfflineReceipt codec

@@ -1,5 +1,5 @@
-<!-- adr-redirect: 0018-record-commitment-protocol.md -->
-# Moved: ADR-0018
+<!-- adr-redirect: 0032-record-commitment-protocol.md -->
+# Moved: ADR-0032
 
-This ADR was renumbered to [ADR-0018](0018-record-commitment-protocol.md) to resolve a duplicate id. See the
+This ADR was renumbered to [ADR-0032](0032-record-commitment-protocol.md) to resolve a duplicate id. See the
 [renumbering map](README.md#renumbering-map).

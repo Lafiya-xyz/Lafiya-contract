@@ -578,7 +578,7 @@ threats:
     status: "mitigated"
     code:
       - "packages/verifier-sdk/src/chain.ts::OfflineChainReader"
-      - "docs/adr/0014-offline-attestation-receipts.md"
+      - "docs/adr/0025-offline-attestation-receipts.md"
     tests:
       - "crates/lafiya-qr/src/lib.rs::round_trip_offline_receipt"
       - "packages/verifier-sdk/test/verifier.test.ts::verifies offline from a snapshot bundle"

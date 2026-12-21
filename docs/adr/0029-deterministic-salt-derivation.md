@@ -164,7 +164,7 @@ This was rejected because anyone with chain access could then compute the salts.
 - Wallets must enforce strictly increasing `salt_version` per record.
 - The `info` layout and constants are frozen for `SALT_DERIVATION_V1`. Any change needs a new
   layout version byte and new vectors, under the cryptographic-agility rules in
-  [ADR-0019](0019-cryptographic-agility.md).
+  [ADR-0034](0034-cryptographic-agility.md).
 
 ## Follow-up
 
