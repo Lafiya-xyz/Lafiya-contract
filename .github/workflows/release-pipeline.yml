@@ -1,0 +1,343 @@
+name: Release pipeline
+
+# End-to-end release pipeline (docs/releasing.md#release-pipeline):
+#
+#   preflight -> build -> manifest -> testnet-deploy -> canary-soak
+#             -> readiness -> mainnet-approval -> ledger
+#
+# - build reuses release-manifest.yml (reproducible wasm, SHA256SUMS, SBOMs, VEX,
+#   manifest, CLI archives) in dry-run mode, so nothing is published here. The
+#   artifact `release-<tag>` is the only thing passed between stages.
+# - Every later stage downloads that artifact and checks it against the manifest
+#   digest computed by the manifest stage. Nothing is rebuilt downstream except
+#   the testnet deploy, which deploys the verified wasm and then re-reads each
+#   contract's on-chain wasm and compares it with the manifest.
+# - Gates are GitHub environments: `testnet` (deployer and canary secrets) and
+#   `mainnet` (required reviewers = the multisig signers).
+# - dry_run (default) runs every stage, but chain-touching steps are skipped and
+#   reported as skipped. No secrets are read, nothing is pushed to the ledger.
+#   This is the mode a fork uses to prove the pipeline wiring.
+#
+# Publishing the GitHub Release is still done by release-manifest.yml on the tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag vX.Y.Z. Real runs must be dispatched on this tag's ref."
+        type: string
+        required: true
+      dry_run:
+        description: "Run every stage without touching testnet, mainnet or the ledger"
+        type: boolean
+        default: true
+      soak_hours:
+        description: "Testnet canary soak, one canary per hour (1-5; one job runs at most ~6h)"
+        type: number
+        default: 1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pipeline-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  NETWORK: testnet
+  RPC_URL: https://soroban-testnet.stellar.org
+  HORIZON_URL: https://horizon-testnet.stellar.org
+  TAG: ${{ inputs.tag }}
+  DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+
+jobs:
+  preflight:
+    name: Validate tag and ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check tag format and ref
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must look like vX.Y.Z, got '$TAG'"
+            exit 1
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run: tag existence and ref are not enforced."
+            exit 0
+          fi
+          # A real run must be dispatched on the tag itself, so the build stage
+          # cannot silently ship a branch head under a release name.
+          if [ "$GITHUB_REF" != "refs/tags/$TAG" ]; then
+            echo "::error::real runs must be dispatched with --ref $TAG (got $GITHUB_REF)"
+            exit 1
+          fi
+          git rev-parse -q --verify "refs/tags/$TAG" > /dev/null
+
+  build:
+    name: Reproducible build, SBOMs, manifest
+    needs: preflight
+    # Reuses the tag pipeline in dry-run mode: builds and uploads release-<tag>, publishes nothing.
+    uses: ./.github/workflows/release-manifest.yml
+    with:
+      tag: ${{ inputs.tag }}
+      dry_run: true
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+      attestations: write
+
+  manifest:
+    name: Verify artifact and compute digests
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      manifest_sha256: ${{ steps.digest.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ inputs.tag }}
+          path: dist
+      - name: Validate manifest and wasm digests
+        run: |
+          python3 scripts/validate_release_manifest.py dist/release-manifest.json
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          manifest = json.loads(pathlib.Path("dist/release-manifest.json").read_text(encoding="utf-8"))
+          errors = []
+          for artifact in manifest.get("artifacts", manifest.get("contracts", [])):
+              wasm = artifact.get("wasm") or {}
+              if not wasm.get("sha256"):
+                  continue
+              stem = artifact["name"].replace("-", "_")
+              path = pathlib.Path("dist") / f"{stem}.wasm"
+              if not path.is_file():
+                  errors.append(f"{artifact['name']}: {path} missing from the artifact")
+              elif hashlib.sha256(path.read_bytes()).hexdigest() != wasm["sha256"]:
+                  errors.append(f"{artifact['name']}: {path} does not match the manifest sha256")
+          if errors:
+              sys.exit("\n".join(errors))
+          PY
+      - name: Digest for downstream stages
+        id: digest
+        run: echo "manifest_sha256=$(sha256sum dist/release-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  testnet-deploy:
+    name: Deploy verified wasm to testnet
+    needs: manifest
+    runs-on: ubuntu-latest
+    environment: testnet
+    timeout-minutes: 60
+    outputs:
+      attester_registry: ${{ steps.deploy.outputs.attester_registry }}
+      attestation_registry: ${{ steps.deploy.outputs.attestation_registry }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ inputs.tag }}
+          path: dist
+      - name: Check artifact digest
+        env:
+          EXPECTED: ${{ needs.manifest.outputs.manifest_sha256 }}
+        run: echo "$EXPECTED  dist/release-manifest.json" | sha256sum -c -
+      - name: Dry run
+        if: env.DRY_RUN == 'true'
+        run: echo "Dry run: skipping testnet deployment."
+      - name: Install toolchain
+        if: env.DRY_RUN != 'true'
+        run: rustup target add wasm32v1-none
+      - name: Install Stellar CLI
+        if: env.DRY_RUN != 'true'
+        run: cargo install --locked stellar-cli
+      - name: Import deployer identity and fund it
+        if: env.DRY_RUN != 'true'
+        env:
+          DEPLOYER_SECRET: ${{ secrets.TESTNET_DEPLOYER_SECRET }}
+        run: |
+          if [ -z "$DEPLOYER_SECRET" ]; then
+            echo "::error::TESTNET_DEPLOYER_SECRET is not set on the 'testnet' environment"
+            exit 1
+          fi
+          echo "$DEPLOYER_SECRET" | stellar keys add deployer --secret-key
+          DEPLOYER_ADDRESS="$(stellar keys address deployer)"
+          if ! curl -sf "$HORIZON_URL/accounts/$DEPLOYER_ADDRESS" > /dev/null; then
+            curl -sf --retry 3 --retry-delay 10 "https://friendbot.stellar.org/?addr=$DEPLOYER_ADDRESS" > /dev/null
+          fi
+      - name: Deploy the artifact wasm
+        id: deploy
+        if: env.DRY_RUN != 'true'
+        run: |
+          # Put the verified release wasm where the deploy script expects it, then
+          # refuse to deploy anything whose digest differs from the manifest.
+          mkdir -p target/wasm32v1-none/release
+          cp dist/*.wasm target/wasm32v1-none/release/
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          manifest = json.loads(pathlib.Path("dist/release-manifest.json").read_text(encoding="utf-8"))
+          for artifact in manifest.get("artifacts", manifest.get("contracts", [])):
+              stem = artifact["name"].replace("-", "_")
+              wasm = pathlib.Path("target/wasm32v1-none/release") / f"{stem}.wasm"
+              if wasm.is_file() and artifact.get("wasm", {}).get("sha256"):
+                  if hashlib.sha256(wasm.read_bytes()).hexdigest() != artifact["wasm"]["sha256"]:
+                      sys.exit(f"{wasm}: differs from the release manifest")
+          PY
+          ./scripts/deploy-testnet.sh --identity deployer --network "$NETWORK" --yes --skip-build
+          echo "attester_registry=$(jq -r .attester_registry "deployments/$NETWORK.json")" >> "$GITHUB_OUTPUT"
+          echo "attestation_registry=$(jq -r .attestation_registry "deployments/$NETWORK.json")" >> "$GITHUB_OUTPUT"
+      - name: Verify on-chain wasm matches the manifest
+        if: env.DRY_RUN != 'true'
+        env:
+          ATTESTER: ${{ steps.deploy.outputs.attester_registry }}
+          ATTESTATION: ${{ steps.deploy.outputs.attestation_registry }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          manifest = json.loads(pathlib.Path("dist/release-manifest.json").read_text(encoding="utf-8"))
+          expected = {a["name"]: a["wasm"]["sha256"] for a in manifest.get("artifacts", manifest.get("contracts", [])) if a.get("wasm", {}).get("sha256")}
+          ids = {"attester-registry": os.environ["ATTESTER"], "attestation-registry": os.environ["ATTESTATION"]}
+          errors = []
+          for name, contract_id in ids.items():
+              out = pathlib.Path(f"onchain-{name}.wasm")
+              subprocess.run(["stellar", "contract", "fetch", "--id", contract_id, "--network", "testnet", "--out-file", str(out)], check=True)
+              actual = hashlib.sha256(out.read_bytes()).hexdigest()
+              if actual != expected.get(name):
+                  errors.append(f"{name} ({contract_id}) runs {actual}, manifest says {expected.get(name)}")
+          if errors:
+              sys.exit("\n".join(errors))
+          PY
+
+  canary-soak:
+    name: Canary soak on testnet
+    needs: testnet-deploy
+    runs-on: ubuntu-latest
+    environment: testnet
+    timeout-minutes: 340
+    steps:
+      - name: Validate soak length
+        env:
+          SOAK_HOURS: ${{ inputs.soak_hours }}
+        run: |
+          if ! [[ "$SOAK_HOURS" =~ ^[1-5]$ ]]; then
+            echo "::error::soak_hours must be an integer from 1 to 5, got '$SOAK_HOURS'"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Dry run
+        if: env.DRY_RUN == 'true'
+        run: echo "Dry run: skipping the ${{ inputs.soak_hours }}h canary soak."
+      - name: Install Stellar CLI
+        if: env.DRY_RUN != 'true'
+        env:
+          CLI_URL: https://github.com/stellar/stellar-cli/releases/download/v0.8.0/soroban-cli-0.8.0-x86_64-unknown-linux-gnu
+          CLI_SHA256: bb4683b49915415925a45a00c8b6a54389b70acd831738dc45578d26e05dee24
+        run: |
+          curl -fsSL "$CLI_URL" -o stellar-cli
+          echo "$CLI_SHA256  stellar-cli" | sha256sum -c -
+          chmod +x stellar-cli
+          sudo mv stellar-cli /usr/local/bin/
+      - name: Canary once per hour
+        if: env.DRY_RUN != 'true'
+        env:
+          ATT_REGISTRY: ${{ needs.testnet-deploy.outputs.attestation_registry }}
+          NETWORK_URL: ${{ env.RPC_URL }}
+          NETWORK_NAME: testnet
+          CANARY_ADDRESS: ${{ vars.CANARY_ATTESTER_ADDRESS }}
+          CANARY_SECRET: ${{ secrets.CANARY_ATTESTER_SECRET }}
+          SOAK_HOURS: ${{ inputs.soak_hours }}
+        run: |
+          for i in $(seq 1 "$SOAK_HOURS"); do
+            echo "Canary $i of $SOAK_HOURS"
+            ./scripts/canary.sh
+            if [ "$i" -lt "$SOAK_HOURS" ]; then
+              sleep 3600
+            fi
+          done
+
+  readiness:
+    name: Mainnet readiness check
+    needs: [testnet-deploy, canary-soak]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check mainnet readiness evidence
+        run: python3 scripts/check_mainnet_readiness.py
+
+  mainnet-approval:
+    name: Mainnet approval (multisig signers)
+    needs: readiness
+    runs-on: ubuntu-latest
+    # Required reviewers on the `mainnet` environment are the multisig signers.
+    # The job runs only after they approve; mainnet deployment then follows
+    # docs/runbooks/contract-upgrade.md with the digests shown in the manifest stage.
+    environment: mainnet
+    timeout-minutes: 5
+    steps:
+      - name: Approved
+        run: echo "Mainnet approval recorded for ${TAG}."
+
+  ledger:
+    name: Record stage outputs in the deployment ledger
+    needs: [testnet-deploy, canary-soak, readiness, mainnet-approval]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Write rows
+        env:
+          ATTESTER: ${{ needs.testnet-deploy.outputs.attester_registry }}
+          ATTESTATION: ${{ needs.testnet-deploy.outputs.attestation_registry }}
+          DEPLOY_RESULT: ${{ needs.testnet-deploy.result }}
+          SOAK_RESULT: ${{ needs.canary-soak.result }}
+          READY_RESULT: ${{ needs.readiness.result }}
+          APPROVAL_RESULT: ${{ needs.mainnet-approval.result }}
+          SOAK_HOURS: ${{ inputs.soak_hours }}
+        run: |
+          NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          RUN="[run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          COMMIT="${GITHUB_SHA::7}"
+          rows=(
+            "| $NOW | release $TAG testnet-deploy | $COMMIT | \`${ATTESTER:--}\` | \`${ATTESTATION:--}\` | $DEPLOY_RESULT | $RUN |"
+            "| $NOW | release $TAG canary-soak (${SOAK_HOURS}h) | $COMMIT | - | - | $SOAK_RESULT | $RUN |"
+            "| $NOW | release $TAG readiness | $COMMIT | - | - | $READY_RESULT | $RUN |"
+            "| $NOW | release $TAG mainnet-approval | $COMMIT | - | - | $APPROVAL_RESULT | $RUN |"
+          )
+          {
+            echo "## Release pipeline $TAG (dry_run: $DRY_RUN)"
+            echo "| Time (UTC) | Kind | Commit | attester-registry | attestation-registry | Result | Run |"
+            echo "| --- | --- | --- | --- | --- | --- | --- |"
+            printf '%s\n' "${rows[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run: not writing the ledger."
+            exit 0
+          fi
+          for row in "${rows[@]}"; do
+            ./scripts/append-deployment-ledger.sh "$row"
+          done

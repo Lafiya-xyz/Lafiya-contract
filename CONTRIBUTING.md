@@ -31,6 +31,21 @@ TypeScript package (`verifier-sdk`). It is exercised weekly on a clean devcontai
 The easiest path is the devcontainer in [`.devcontainer/`](.devcontainer/) ("Reopen in Container" or a Codespace); it
 has every tool pinned and preinstalled, and `make first-run` works there with no extra steps.
 
+### Local network quickstart
+
+To run a seeded local chain (both registries deployed and wired, attesters, attestations, revocations) in one command:
+
+```bash
+make up                 # start stellar/quickstart, deploy, seed; prints RPC URL, passphrase and contract IDs
+make reset              # tear down and rebuild from scratch; safe to re-run
+make down               # stop the local chain
+make up SCENARIO=pilot  # pick a scenario from sandbox/scenarios/ (default: minimal)
+```
+
+`make up` needs Docker and the `stellar` CLI (`make first-run` checks for both). The endpoints are written to
+`sandbox/.env.local`, which is git-ignored. Every key is derived from a public seed, so the sandbox is **dev only**.
+Details and the scenario format are in [`sandbox/README.md`](sandbox/README.md).
+
 ### Troubleshooting
 
 | Symptom | Fix |

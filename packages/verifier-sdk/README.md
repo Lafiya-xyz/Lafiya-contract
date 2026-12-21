@@ -1,6 +1,8 @@
 # @lafiya/verifier
 
-Verify Lafiya emergency-card QR codes against on-chain attestations. See
+Verify Lafiya emergency-card QR codes against on-chain attestations. New to
+the SDK? Start with the
+[15-minute verifier tutorial](../../docs/integration/verifier-tutorial.md). See
 [docs/verifier-sdk.md](../../docs/verifier-sdk.md) for the full guide
 (verdicts, transport errors, localized responder strings).
 

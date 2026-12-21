@@ -144,7 +144,7 @@ Four Soroban contracts, each in its own crate under `contracts/`.
 | `upgrade(new_wasm_hash: BytesN<32>)` | Replaces the contract's code with the already-uploaded wasm blob at `new_wasm_hash`. Requires admin auth; storage is untouched. See [Contract upgrades](#contract-upgrades). |
 | `migrate()` | Runs any pending storage-schema migration, then records the new schema version. Requires admin auth; errors with `MigrationNotRequired` when nothing is pending. |
 
-In the repository: [glossary](docs/glossary.md) · [ADRs](docs/adr/README.md) · [runbooks](docs/runbooks/) · [local sandbox](sandbox/README.md) · [TLA+ models](verification/tla/README.md)
+In the repository: [verifier tutorial (verify a card in 15 minutes)](docs/integration/verifier-tutorial.md) · [glossary](docs/glossary.md) · [ADRs](docs/adr/README.md) · [runbooks](docs/runbooks/) · [local sandbox](sandbox/README.md) · [TLA+ models](verification/tla/README.md)
 
 | Function | Description |
 | --- | --- |
