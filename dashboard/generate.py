@@ -24,6 +24,8 @@ from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import snapshot  # noqa: E402
 
+import utils.transport
+import utils.session
 K_ANONYMITY = 10  # default minimum cohort; override with --k-threshold
 SUPPRESSED = None  # rendered as "<10" in HTML, empty in CSV, null in JSON
 UNKNOWN_REGION = "unknown"

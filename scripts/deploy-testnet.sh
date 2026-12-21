@@ -16,6 +16,7 @@ IDENTITY=""
 ADMIN_ADDRESS=""
 SIGNER_POLICY=""
 YES=false
+SKIP_BUILD=false
 
 # Help message
 show_help() {
@@ -28,6 +29,8 @@ show_help() {
     echo "                                  (default: single ed25519 signer = admin address, weight 1, threshold 1)"
     echo "  -n, --network <network>         Stellar network (default: testnet)"
     echo "  -y, --yes                       Skip interactive confirmation prompt"
+    echo "  --skip-build                    Deploy the wasm already in target/wasm32v1-none/release/"
+    echo "                                  (e.g. the release artifact verified by the pipeline)"
     echo "  -h, --help                      Show this help message"
     echo ""
     echo "Example:"
@@ -55,6 +58,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         -y|--yes)
             YES=true
+            shift
+            ;;
+        --skip-build)
+            SKIP_BUILD=true
             shift
             ;;
         -h|--help)
@@ -126,9 +133,13 @@ if [ "$YES" = false ]; then
     fi
 fi
 
-# 1. Build WASM contracts
-echo "Building WASM contracts for release..."
-cargo build --workspace --release --target wasm32v1-none
+# 1. Build WASM contracts (or reuse the prebuilt release wasm with --skip-build)
+if [ "$SKIP_BUILD" = true ]; then
+    echo "Skipping build; deploying prebuilt WASM from target/wasm32v1-none/release/"
+else
+    echo "Building WASM contracts for release..."
+    cargo build --workspace --release --target wasm32v1-none
+fi
 
 # Paths to the compiled WASM files
 ATTESTER_WASM="target/wasm32v1-none/release/attester_registry.wasm"

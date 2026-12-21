@@ -64,7 +64,67 @@ Releases are cut by automation; humans approve at the gates marked **(gate)**.
    [Contract Upgrade Runbook](runbooks/contract-upgrade.md), using the wasm hashes
    from the release's `SHA256SUMS`.
 
-### Dry run
+The stages in steps 2–4 are chained end to end by the
+[release pipeline](#release-pipeline) below.
+
+---
+
+## Release Pipeline
+
+`.github/workflows/release-pipeline.yml` runs the whole path from a tag to the
+mainnet gate in one workflow run:
+
+```text
+preflight → build → manifest → testnet-deploy → canary-soak → readiness → mainnet-approval → ledger
+```
+
+| Stage | Job | What it does | Gate |
+| --- | --- | --- | --- |
+| Preflight | `preflight` | Checks the tag format. A real run must be dispatched on `refs/tags/vX.Y.Z`. | — |
+| Build | `build` | Reuses `release-manifest.yml` in dry-run mode: reproducible wasm, `SHA256SUMS`, SBOMs, VEX, manifest, CLI archives. Uploads `release-<tag>`. | — |
+| Manifest | `manifest` | Downloads the artifact, validates the manifest, checks every wasm's SHA-256 against it, and computes the manifest digest. | — |
+| Testnet deploy | `testnet-deploy` | Deploys the verified wasm (`deploy-testnet.sh --skip-build`), then fetches each contract's on-chain wasm and compares it with the manifest. | `testnet` environment |
+| Canary soak | `canary-soak` | Runs `scripts/canary.sh` once per hour for `soak_hours` (1–5) against the new attestation registry. | `testnet` environment |
+| Readiness | `readiness` | Runs `scripts/check_mainnet_readiness.py`. | — |
+| Mainnet approval | `mainnet-approval` | Empty job that only runs after the approvals configured on the `mainnet` environment. | `mainnet` environment (required reviewers = multisig signers) |
+| Ledger | `ledger` | Writes one row per stage to `docs/deployments/testnet.md` on the `testnet-ledger` branch and to the job summary. Runs even if earlier stages fail. | — |
+
+**Passing artifacts.** Stages never pass files to each other or rebuild
+them. The only artifact is `release-<tag>`. The stages that use it
+(`testnet-deploy`) download it and check `release-manifest.json` against the digest
+computed by `manifest`. The
+testnet deploy also checks the on-chain wasm against the manifest's `wasm.sha256`,
+so a deployed contract that differs from the release fails the run.
+
+**Dry run.** `dry_run` is on by default, and it is the mode forks use to prove
+the wiring. Every stage runs and reports, but chain-touching steps are skipped:
+no deployer or canary secret is read, nothing is deployed, and the ledger is not
+written. The job summary says so.
+
+**Real run.** Dispatch the workflow on the tag ref (`gh workflow run release-pipeline.yml --ref vX.Y.Z -f tag=vX.Y.Z -f dry_run=false`).
+The `preflight` job refuses any other ref.
+
+**Gates.** The `testnet` environment holds `TESTNET_DEPLOYER_SECRET` and
+`CANARY_ATTESTER_SECRET`. The `mainnet` environment needs required reviewers set
+to the multisig signers, or the `mainnet-approval` stage has no gate. Both are
+configured in repository settings, not in the workflow.
+
+**Limits.**
+- The soak is capped at 5 hours per run because a GitHub-hosted job runs at most
+  6 hours. Longer soaks need a scheduled follow-up.
+- The canary attester must already be authorized on the freshly deployed
+  registry, or `canary-soak` fails.
+- The tag-triggered `release-manifest.yml` still publishes the GitHub Release on
+  its own. Gating that publication behind this pipeline is a follow-up.
+
+### Dry run of the whole pipeline
+
+Actions → *Release pipeline* → *Run workflow* on any branch (or fork), with a
+`tag` that exists in that repository and `dry_run` checked (the default). Every
+stage should finish green. The job summary lists each stage with `dry run`
+noted. Nothing is attested, released, deployed, or written to the ledger.
+
+### Dry run of the build alone
 
 Actions → *Release* → *Run workflow* on any branch (or fork), with `dry_run`
 checked (the default). It builds the full artifact set — wasm, `SHA256SUMS`,
