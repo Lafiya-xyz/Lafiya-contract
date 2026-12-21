@@ -1,4 +1,4 @@
-.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env up down reset
+.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env up down reset first-run
 
 # Crates that are workspace members but not part of the contract wasm build.
 INDEXER_CRATE ?= lafiya-indexer
@@ -104,6 +104,11 @@ down:
 
 reset:
 	cargo xtask sandbox reset --scenario $(SCENARIO)
+
+# One-command contributor setup: checks prerequisites, then smoke-tests the
+# attester-registry contract and the verifier-sdk package. See scripts/first-run.sh.
+first-run:
+	./scripts/first-run.sh
 
 clean:
 	cargo clean
