@@ -1,16 +1,16 @@
 import { readFileSync } from "node:fs";
 import { xdr } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
+import type { LafiyaEvent, RawEvent } from "../src/decode.js";
 import {
   compareCursors,
   ledgerOfCursor,
   memoryCursorStore,
+  OutOfRetention,
   RetentionGapError,
   streamEvents,
   type EventsRpc,
-  type LafiyaEvent,
-  type RawEvent,
-} from "../src/index.js";
+} from "../src/stream.js";
 
 const raws: RawEvent[] = JSON.parse(
   readFileSync(new URL("./fixtures/events.json", import.meta.url), "utf8"),
@@ -89,11 +89,30 @@ describe("streamEvents", () => {
   it("throws a RetentionGapError instead of skipping unretained ledgers", async () => {
     await expect(
       collect(streamEvents({ rpc: fakeRpc(1005), contracts: ["C"], startLedger: 1000 })),
-    ).rejects.toMatchObject({ name: "RetentionGapError", requestedLedger: 1000, oldestLedger: 1005 });
+    ).rejects.toMatchObject({ name: "OutOfRetention", requestedLedger: 1000, oldestLedger: 1005 });
 
     await expect(
       collect(streamEvents({ rpc: fakeRpc(1005), contracts: ["C"], cursor: raws[1].id })),
     ).rejects.toBeInstanceOf(RetentionGapError);
+  });
+
+  it("exports retention expiry as OutOfRetention", async () => {
+    await expect(
+      collect(streamEvents({ rpc: fakeRpc(1005), contracts: ["C"], startLedger: 1000 })),
+    ).rejects.toBeInstanceOf(OutOfRetention);
+  });
+
+  it("rejects page sizes that exceed the fixed buffer bound", async () => {
+    await expect(
+      collect(
+        streamEvents({
+          rpc: fakeRpc(),
+          contracts: ["C"],
+          startLedger: 1000,
+          pageSize: 1_001,
+        }),
+      ),
+    ).rejects.toThrow("pageSize must be an integer between 1 and 1000");
   });
 
   it("maps an RPC out-of-range error to a RetentionGapError", async () => {
@@ -490,5 +509,28 @@ describe("streamEvents gap detection under the new ordering scheme", () => {
       streamEvents({ rpc: replaying, contracts: ["C"], startLedger: 1000, pageSize: 2, follow: false }),
     );
     expect(seen.map((e) => e.cursor)).toEqual(rpc.events.map((e) => e.id));
+  });
+
+  it("deduplicates the same ledger/transaction/event identity across operation cursors", async () => {
+    const raw = { ...raws[0], ledger: 1000, id: toid(1000) };
+    const duplicate = {
+      ...raw,
+      id: `${((BigInt(1000) << 32n) | 1n).toString().padStart(19, "0")}-0000000000`,
+    };
+    const rpc: EventsRpc = {
+      async getEvents() {
+        return {
+          events: [raw, duplicate],
+          cursor: duplicate.id,
+          latestLedger: 2000,
+          oldestLedger: 900,
+        };
+      },
+    };
+    const seen = await collect(
+      streamEvents({ rpc, contracts: ["C"], startLedger: 1000, follow: false }),
+    );
+    expect(seen).toHaveLength(1);
+    expect(seen[0].cursor).toBe(raw.id);
   });
 });

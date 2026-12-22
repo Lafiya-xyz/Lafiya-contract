@@ -12,6 +12,7 @@ export {
   compareCursors,
   ledgerOfCursor,
   memoryCursorStore,
+  OutOfRetention,
   RetentionGapError,
   streamEvents,
   type CursorStore,

@@ -29,9 +29,9 @@ for await (const ev of streamEvents({
 - **`streamEvents(options)`** pages with `getEvents` cursors, resumes from any
   event's `cursor`, and keeps polling when `follow` is true (the default).
   If the start is older than the RPC's retention window it throws
-  `RetentionGapError` (with `requestedLedger` and `oldestLedger`) instead of
-  skipping the missing events. Backfill that range from an archive or an
-  indexer, then resume.
+  `OutOfRetention` (also exported as the deprecated `RetentionGapError`, with
+  `requestedLedger` and `oldestLedger`) instead of skipping the missing events.
+  Backfill that range from an archive or an indexer, then resume.
 
 ## Long-lived consumers
 
@@ -61,12 +61,12 @@ for await (const ev of streamEvents({
 
 - **Ordering.** Events are yielded in strictly increasing `cursor` order
   (ledger, then transaction, operation and event index; `compareCursors`
-  implements it). Anything at or before the last event seen, such as a page
-  replayed after a reconnect or served by a lagging RPC node, is dropped, so
-  one stream never yields the same cursor twice.
+  implements it). Replays are also deduplicated by `(ledger, transaction
+  index, event index)`, even if a replay uses a different operation cursor.
+  Anything at or before the last event is dropped.
 - **Backpressure.** `streamEvents` is a pull-based async iterator: the next
   `getEvents` page is requested only after the consumer has pulled every
-  event of the current one. At most one page (`pageSize` events) is held in
+  event of the current one. At most one page (up to 1,000 events) is held in
   memory, however slow the consumer is.
 - **Persistence.** With a `cursorStore`, a loaded cursor wins over `cursor`
   and `startLedger`. An event's cursor is saved only once the consumer pulls
@@ -81,9 +81,9 @@ for await (const ev of streamEvents({
   outage), `onGap({ fromLedger, toLedger })` is awaited and the stream then
   continues from the oldest retained ledger. `fromLedger` is the ledger of
   the last cursor, so the range is inclusive and may overlap events already
-  delivered. Without `onGap`, `RetentionGapError` is thrown. Backfill must
-  be idempotent: a restart before the next event is saved reports the same
-  gap again.
+  delivered. Without `onGap`, the iterator throws `OutOfRetention`. Backfill
+  must be idempotent: a restart before the next event is saved reports the
+  same gap again.
 
 ### Exactly-once at the consumer
 

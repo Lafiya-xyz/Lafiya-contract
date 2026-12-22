@@ -65,7 +65,7 @@ export interface StreamOptions {
    * Called when ledgers the stream needs are outside RPC retention (on
    * start, or after an outage). Backfill `gap` from an archive or indexer
    * before resolving; the stream then continues from the RPC's oldest
-   * retained ledger. Without it the stream throws {@link RetentionGapError}.
+   * retained ledger. Without it the stream throws {@link OutOfRetention}.
    */
   onGap?: (gap: LedgerGap) => Promise<void> | void;
   /** Retry transient `getEvents` failures with exponential backoff. */
@@ -81,13 +81,15 @@ export interface StreamOptions {
   signal?: AbortSignal;
 }
 
+const MAX_PAGE_SIZE = 1_000;
+
 /**
  * The requested start is older than the RPC's retention window, so events
  * between `requestedLedger` and `oldestLedger` can no longer be read from
  * this RPC. Streaming refuses to silently skip them: backfill the gap from
  * an archive (or an indexer) and resume from `oldestLedger`.
  */
-export class RetentionGapError extends Error {
+export class OutOfRetention extends Error {
   constructor(
     readonly requestedLedger: number,
     readonly oldestLedger: number,
@@ -95,8 +97,42 @@ export class RetentionGapError extends Error {
     super(
       `events from ledger ${requestedLedger} are outside RPC retention (oldest available: ${oldestLedger})`,
     );
-    this.name = "RetentionGapError";
+    this.name = "OutOfRetention";
   }
+}
+
+/** @deprecated Use {@link OutOfRetention}. */
+export { OutOfRetention as RetentionGapError };
+
+interface EventIdentity {
+  ledger: number;
+  txIndex: number;
+  eventIndex: number;
+}
+
+function identityFromCursor(cursor: string): EventIdentity {
+  const [toid, eventIndex = "0"] = cursor.split("-");
+  const value = BigInt(toid);
+  return {
+    ledger: Number(value >> 32n),
+    txIndex: Number((value & 0xffff_ffffn) >> 12n),
+    eventIndex: Number(eventIndex),
+  };
+}
+
+function identityOf(raw: RawEvent): EventIdentity {
+  const fromCursor = identityFromCursor(raw.id);
+  return {
+    ledger: raw.ledger,
+    txIndex: raw.txIndex ?? fromCursor.txIndex,
+    eventIndex: raw.eventIndex ?? fromCursor.eventIndex,
+  };
+}
+
+function compareIdentity(a: EventIdentity, b: EventIdentity): number {
+  if (a.ledger !== b.ledger) return a.ledger - b.ledger;
+  if (a.txIndex !== b.txIndex) return a.txIndex - b.txIndex;
+  return a.eventIndex - b.eventIndex;
 }
 
 /**
@@ -188,6 +224,9 @@ export async function* streamEvents(
     pollIntervalMs = 5000,
     signal,
   } = options;
+  if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > MAX_PAGE_SIZE) {
+    throw new RangeError(`pageSize must be an integer between 1 and ${MAX_PAGE_SIZE}`);
+  }
   const { attempts = 5, baseDelayMs = 500, maxDelayMs = 30_000 } = options.retry ?? {};
   const wanted = kinds ? new Set<EventKind>(kinds) : undefined;
   const filters = [{ type: "contract" as const, contractIds: contracts }];
@@ -198,6 +237,7 @@ export async function* streamEvents(
   }
   // Highest raw event id seen, for dropping duplicates and regressions.
   let lastSeen = cursor;
+  let lastIdentity = cursor === undefined ? undefined : identityFromCursor(cursor);
   // Retention is checked on the first page and on the first page after any
   // failure, since an outage is when the cursor can fall out of retention.
   let checkRetention = true;
@@ -207,7 +247,7 @@ export async function* streamEvents(
     cursor !== undefined ? ledgerOfCursor(cursor) : startLedger!;
 
   const gap = async (requested: number, oldestLedger: number) => {
-    if (!onGap) throw new RetentionGapError(requested, oldestLedger);
+    if (!onGap) throw new OutOfRetention(requested, oldestLedger);
     // Report the gap in RPC ordering: the last cursor we saw bounds the
     // missing range from below; the post-gap cursor is filled in by the
     // caller once the next page is read.
@@ -262,6 +302,9 @@ export async function* streamEvents(
     for (const raw of page.events) {
       if (lastSeen !== undefined && compareCursors(raw.id, lastSeen) <= 0) continue;
       lastSeen = raw.id;
+      const identity = identityOf(raw);
+      if (lastIdentity !== undefined && compareIdentity(identity, lastIdentity) <= 0) continue;
+      lastIdentity = identity;
       const event = decodeEvent(raw);
       if (event && (!wanted || wanted.has(event.kind))) {
         yield event;

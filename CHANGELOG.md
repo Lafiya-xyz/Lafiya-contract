@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`@lafiya/events`: bounded resumable stream deduplication (#918).**
+  Enforce a finite page-size bound, deduplicate replays by ledger/transaction/event
+  identity, and expose retention expiry as `OutOfRetention` while retaining the
+  `RetentionGapError` compatibility export.
+
 ### Changed
 
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**
