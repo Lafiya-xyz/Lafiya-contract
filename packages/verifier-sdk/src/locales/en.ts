@@ -71,6 +71,12 @@ export const catalog: Record<Verdict, CatalogEntry> = {
     action: "Use it with care. Check key facts with the patient.",
     provenance: p,
   },
+  disputed: {
+    title: "Patient disputes record",
+    guidance: "The patient has disputed this record. It may be wrong or out of date.",
+    action: "Do not rely on it until a health worker reviews the concern.",
+    provenance: p,
+  },
   verified: {
     title: "Card checked",
     guidance: "A trusted health worker signed this record.",
