@@ -208,6 +208,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt
+          sccache: "false"
       - run: cargo fmt --all -- --check
 
   clippy:
@@ -221,6 +222,9 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: sccache hit rate
+        if: always()
+        run: bash scripts/ci/sccache-summary.sh
 
   # Build once, test many: compile every test binary a single time and fan
   # the archive out to partitioned test jobs. The only workspace feature is
@@ -236,6 +240,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - uses: taiki-e/install-action@nextest
       - run: cargo nextest archive --workspace --all-features --locked --archive-file nextest-archive.tar.zst
+      - name: sccache hit rate
+        if: always()
+        run: bash scripts/ci/sccache-summary.sh
       - uses: actions/upload-artifact@v7
         with:
           name: nextest-archive
@@ -345,6 +352,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
       - run: cargo build --locked -p lafiya-indexer -p lafiya-qr
+      - name: sccache hit rate
+        if: always()
+        run: bash scripts/ci/sccache-summary.sh
 
   crates-clippy:
     name: Crates clippy (indexer, qr)
@@ -357,6 +367,9 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --locked -p lafiya-indexer -p lafiya-qr --all-targets -- -D warnings
+      - name: sccache hit rate
+        if: always()
+        run: bash scripts/ci/sccache-summary.sh
 
   crates-test:
     name: Crates test (indexer e2e, qr)
@@ -386,6 +399,9 @@ jobs:
         run: cargo test --locked -p lafiya-qr
       - name: Test lafiya-indexer (includes Postgres e2e)
         run: cargo test --locked -p lafiya-indexer --all-targets
+      - name: sccache hit rate
+        if: always()
+        run: bash scripts/ci/sccache-summary.sh
 
   # Cross-platform CLI matrix (issue #732): lafiya-cli must build and pass its
   # tests on Linux, macOS, and Windows. Path handling, keyring backends,
@@ -429,6 +445,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
+        with:
+          sccache: "false"
       - uses: taiki-e/install-action@cargo-deny
       - run: cargo deny check
 
@@ -447,6 +465,9 @@ jobs:
         run: bash scripts/generate_bindings.sh
       - name: Fail on drift
         run: git diff --exit-code bindings/
+      - name: sccache hit rate
+        if: always()
+        run: bash scripts/ci/sccache-summary.sh
 
   build-wasm:
     name: Build (wasm32v1-none)
@@ -458,6 +479,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           targets: wasm32v1-none
+          cache-scope: wasm32v1-none
       # Only the Soroban contract crates target wasm32v1-none; the other
       # workspace members (lafiya-cli, lafiya-config, lafiya-commitment) are
       # std binaries/libs that can't build for this no_std-only target.
@@ -478,6 +500,9 @@ jobs:
           name: release-wasm
           path: target/wasm32v1-none/release/*.wasm
           retention-days: 7
+      - name: sccache hit rate
+        if: always()
+        run: bash scripts/ci/sccache-summary.sh
 
   # Builds the shared QR codec for the browser verifier and enforces the
   # bundle size budget. The budget lives in the SDK package so PRs that
@@ -492,8 +517,12 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           targets: wasm32-unknown-unknown
+          cache-scope: wasm32-unknown-unknown
       - name: Build lafiya-qr for wasm32-unknown-unknown
         run: cargo build --release --locked --target wasm32-unknown-unknown -p lafiya-qr
+      - name: sccache hit rate
+        if: always()
+        run: bash scripts/ci/sccache-summary.sh
       - name: Report bundle size and enforce budget
         run: python3 packages/verifier-sdk/scripts/check_wasm_budget.py \
           --wasm target/wasm32-unknown-unknown/release/lafiya_qr.wasm \
