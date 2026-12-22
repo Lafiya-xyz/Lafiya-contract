@@ -378,6 +378,113 @@ pub fn verify_v1_salted(
     Ok(commitments_eq(&recomputed, expected))
 }
 
+/// Commitment suite identifier (ADR-0019 §3): each LRC version fixes its hash.
+/// A new hash means a new suite, never a new hash id beside an old version.
+pub const SUITE_LRC1: u8 = VERSION_V1;
+/// Reserved suite id for the SHA-256 successor (ADR-0019 §3, not yet active).
+pub const SUITE_LRC2: u8 = 0x02;
+
+/// A commitment suite a verifier is willing to accept, with an optional
+/// deprecation cut-off (Unix seconds). After the cut-off the suite is
+/// rejected even though its algorithm is still known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuitePolicy {
+    /// Suite id (`SUITE_LRC1`, …).
+    pub suite: u8,
+    /// Unix timestamp after which this suite is rejected. `None` = no cut-off.
+    pub deprecated_after: Option<u64>,
+}
+
+impl SuitePolicy {
+    /// A suite accepted indefinitely.
+    pub const fn active(suite: u8) -> Self {
+        Self {
+            suite,
+            deprecated_after: None,
+        }
+    }
+
+    /// A suite accepted until `cutoff` (Unix seconds), rejected at/after it.
+    pub const fn deprecated_after(suite: u8, cutoff: u64) -> Self {
+        Self {
+            suite,
+            deprecated_after: Some(cutoff),
+        }
+    }
+
+    /// Whether this suite is accepted at `now` (Unix seconds).
+    pub fn accepts(&self, now: u64) -> bool {
+        match self.deprecated_after {
+            None => true,
+            Some(cutoff) => now < cutoff,
+        }
+    }
+}
+
+/// Error returned by [`verify_with_policy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    /// The suite is not in the verifier's configured set.
+    UnsupportedSuite { suite: u8 },
+    /// The suite is configured but its deprecation cut-off has passed.
+    DeprecatedSuite { suite: u8, cutoff: u64 },
+    /// Encoding failed while recomputing the commitment.
+    Encode(EncodeError),
+}
+
+impl From<EncodeError> for VerifyError {
+    fn from(e: EncodeError) -> Self {
+        VerifyError::Encode(e)
+    }
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            VerifyError::UnsupportedSuite { suite } => {
+                write!(f, "unsupported commitment suite {suite:#04x}")
+            }
+            VerifyError::DeprecatedSuite { suite, cutoff } => {
+                write!(f, "commitment suite {suite:#04x} deprecated after {cutoff}")
+            }
+            VerifyError::Encode(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for VerifyError {}
+
+/// Verify a salted commitment against a configured set of suites and
+/// deprecation dates (ADR-0019 §3). During a transition window both v1 and a
+/// successor suite verify; once a suite's cut-off passes it is rejected.
+///
+/// The suite id is bound into the preimage through the version byte, so a
+/// verifier never trusts an unauthenticated algorithm field.
+pub fn verify_with_policy(
+    suite: u8,
+    policy: &[SuitePolicy],
+    now: u64,
+    salt: &Salt,
+    fields: &[FieldValue],
+    expected: &[u8; 32],
+) -> Result<bool, VerifyError> {
+    let entry = policy
+        .iter()
+        .find(|p| p.suite == suite)
+        .ok_or(VerifyError::UnsupportedSuite { suite })?;
+    if !entry.accepts(now) {
+        return Err(VerifyError::DeprecatedSuite {
+            suite,
+            cutoff: entry.deprecated_after.unwrap_or(0),
+        });
+    }
+    match suite {
+        SUITE_LRC1 => Ok(verify_v1_salted(salt, fields, expected)?),
+        other => Err(VerifyError::UnsupportedSuite { suite: other }),
+    }
+}
+
 /// Decode a LRC-1 canonical payload back into fields (round-trip verification).
 /// Returns error if payload is malformed or exceeds size limits.
 pub fn decode_payload(mut payload: &[u8]) -> Result<Vec<FieldValue>, EncodeError> {
