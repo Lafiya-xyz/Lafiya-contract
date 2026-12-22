@@ -69,6 +69,10 @@ export interface ChainReader {
   readonly source: "rpc" | "offline";
   /** Unix seconds the data was captured at; set by snapshot-backed readers. */
   readonly snapshotAt?: number;
+  /** Ledger captured by an offline snapshot, when the envelope supplies it. */
+  readonly snapshotLedger?: number;
+  /** Latest ledger observed from the RPC, used to identify cached results. */
+  getLatestLedger?(trust: NetworkTrust): Promise<number>;
   /**
    * The latest attestation for `recordHash`, or `null` if none exists.
    * Implementations should return `{ archived: true, ... }` (rather than
@@ -303,7 +307,10 @@ export interface OfflineFacilityState {
 export class OfflineChainReader implements ChainReader {
   readonly source = "offline" as const;
 
-  constructor(readonly bundle: OfflineBundle) {}
+  constructor(
+    readonly bundle: OfflineBundle,
+    readonly snapshotLedger?: number,
+  ) {}
 
   get snapshotAt(): number {
     return this.bundle.snapshotAt;
