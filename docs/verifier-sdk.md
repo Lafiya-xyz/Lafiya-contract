@@ -32,7 +32,7 @@ const trust = await loadTrustAnchors({
 const verifier = new LafiyaVerifier({ network: "testnet", trust });
 
 const result = await verifier.verifyCard(qrPayload, { disclosedFields, maxAgeDays: 365 });
-// { verdict, reasons[], attestation?, attester?, checkedAt, source }
+// { verdict, reasons[], asOfLedger, stale, attestation?, attester?, checkedAt, source }
 ```
 
 `verifyCard` never throws: RPC and parsing failures become verdicts.
@@ -96,7 +96,8 @@ or SEP-1 discovery, where the home domain's `stellar.toml` publishes
 Pass `chain: new OfflineChainReader(bundle)` to verify from a previously
 downloaded bundle of attestations and attester states instead of RPC.
 Results then report `source: "offline"` and `staleAsOf` (the snapshot's
-capture time).
+capture time). Every result reports `asOfLedger` (the captured ledger, or
+`null` when the source has no ledger metadata) and `stale`.
 
 Persist bundles with `SnapshotCache` over a pluggable store
 (`MemorySnapshotStore`, `FileSnapshotStore` for Node, `IndexedDbSnapshotStore`
@@ -105,11 +106,38 @@ bundle, ledger, and previous hash (plus an optional publisher signature
 checked by `verifySignature`); the cache refuses ledger rollbacks, and
 corrupt or unknown-schema records load as a miss.
 
-Staleness is governed by `staleness: { defaultMaxSeconds, byRiskClass, onStale }`
-(default: 24 hours, `"fail"`) and `verifyCard(..., { riskClass })`. A stale
-snapshot returns `unavailable` in `"fail"` mode; in `"warn"` mode negative
-verdicts are still reported and only a would-be `verified` becomes
+Freshness is governed by `staleness: { defaultMaxSeconds, byRiskClass,
+onlineMaxStalenessSeconds, onStale }`. Offline snapshots default to 24 hours,
+with per-risk-class overrides; online cached verdicts default to 60 seconds.
+A stale snapshot returns `unavailable` in `"fail"` mode; in `"warn"` mode
+negative verdicts are still reported and only a would-be `verified` becomes
 `unavailable`. See [Snapshot staleness](specs/verification-model.md#snapshot-staleness).
+
+### Verdict cache and revocation events
+
+The verifier caches results by the trusted `(recordHash, contractId)` pair.
+Online entries expire after `onlineMaxStalenessSeconds`; offline entries are
+reused only for the same non-stale snapshot. Every cached result retains its
+`asOfLedger`. Connect the event stream to invalidate a revoked record on the
+same stream tick:
+
+```ts
+import { rpc } from "@stellar/stellar-sdk";
+import { streamEvents } from "@lafiya/events";
+
+const server = new rpc.Server(trust.testnet.rpcUrl);
+const controller = new AbortController();
+const watch = verifier.watchRevocations(streamEvents({
+  rpc: server,
+  contracts: [attestationRegistryId],
+  startLedger,
+  signal: controller.signal,
+}));
+watch.catch((error) => reportStreamFailure(error));
+```
+
+`watchRevocations` evicts only the matching registry/record entry for
+`AttestationRevoked`. Stop the stream by aborting `controller`.
 
 ### Router resolution (optional)
 

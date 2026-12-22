@@ -98,6 +98,104 @@ describe("LafiyaVerifier", () => {
       source: "rpc",
     });
     expect(result.attestation?.attestedAt).toEqual(new Date(Number(fresh.timestamp) * 1000));
+    expect(result).toMatchObject({ asOfLedger: null, stale: false });
+  });
+
+  it("caches a result by record and contract, then refreshes it after online expiry", async () => {
+    const state: FakeState = { history: [fresh] };
+    const baseChain = fakeChain(state);
+    let ledger = 700;
+    const chain = { ...baseChain, getLatestLedger: async () => ledger };
+    let now = NOW;
+    const verifier = new LafiyaVerifier({
+      network: "testnet",
+      trust: TRUST,
+      chain,
+      now: () => now,
+      staleness: { defaultMaxSeconds: 86_400, onlineMaxStalenessSeconds: 60, onStale: "fail" },
+    });
+
+    const first = await verifier.verifyCard(qr());
+    const hit = await verifier.verifyCard(qr());
+    expect(first).toMatchObject({ verdict: "verified", asOfLedger: 700, stale: false });
+    expect(hit.checkedAt).toEqual(NOW);
+    expect(chain.calls.filter((call) => call === "getAttestation")).toHaveLength(1);
+
+    ledger++;
+    now = new Date(NOW.getTime() + 61_000);
+    const expired = await verifier.verifyCard(qr());
+    expect(expired.asOfLedger).toBe(701);
+    expect(chain.calls.filter((call) => call === "getAttestation")).toHaveLength(2);
+  });
+
+  it("misses the cache for another record hash", async () => {
+    const chain = fakeChain({ history: [fresh] });
+    const verifier = new LafiyaVerifier({
+      network: "testnet",
+      trust: TRUST,
+      chain: { ...chain, getLatestLedger: async () => 701 },
+      now: () => NOW,
+    });
+    await verifier.verifyCard(qr());
+    await verifier.verifyCard(qr({ record: "cd".repeat(32) }));
+    expect(chain.calls.filter((call) => call === "getAttestation")).toHaveLength(2);
+  });
+
+  it("invalidates the matching cached verdict as soon as a revocation event arrives", async () => {
+    const state: FakeState = { history: [fresh] };
+    const baseChain = fakeChain(state);
+    const verifier = new LafiyaVerifier({
+      network: "testnet",
+      trust: TRUST,
+      chain: { ...baseChain, getLatestLedger: async () => 702 },
+      now: () => NOW,
+    });
+    expect((await verifier.verifyCard(qr())).verdict).toBe("verified");
+
+    async function* revocation() {
+      yield { kind: "AttestationRevoked", recordHash: RECORD, contractId: REGISTRY };
+    }
+    await verifier.watchRevocations(revocation());
+    state.history = [];
+    state.revoked = true;
+    expect((await verifier.verifyCard(qr())).verdict).toBe("revoked");
+    expect(baseChain.calls.filter((call) => call === "getAttestation")).toHaveLength(2);
+  });
+
+  it("does not repopulate the cache with an in-flight result after revocation", async () => {
+    const state: FakeState = { history: [fresh] };
+    const baseChain = fakeChain(state);
+    let releaseRead!: (value: typeof fresh | null) => void;
+    let firstRead = true;
+    const chain = {
+      ...baseChain,
+      getLatestLedger: async () => 703,
+      getAttestation: async () => {
+        if (firstRead) {
+          firstRead = false;
+          return new Promise<typeof fresh | null>((resolve) => {
+            releaseRead = resolve;
+          });
+        }
+        return state.history?.at(-1) ?? null;
+      },
+    };
+    const verifier = new LafiyaVerifier({
+      network: "testnet",
+      trust: TRUST,
+      chain,
+      now: () => NOW,
+    });
+
+    const pending = verifier.verifyCard(qr());
+    await Promise.resolve();
+    verifier.invalidateVerdict(RECORD, REGISTRY);
+    releaseRead(fresh);
+    expect((await pending).verdict).toBe("verified");
+
+    state.history = [];
+    state.revoked = true;
+    expect((await verifier.verifyCard(qr())).verdict).toBe("revoked");
   });
 
   it("reports every failure, highest precedence first", async () => {

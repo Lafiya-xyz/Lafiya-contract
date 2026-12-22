@@ -4,6 +4,7 @@ export {
   type StalenessPolicy,
   type VerificationResult,
   type VerifierOptions,
+  type VerifierStreamEvent,
   type VerifyOptions,
 } from "./verifier.js";
 export {

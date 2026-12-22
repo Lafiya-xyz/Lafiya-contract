@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`@lafiya/verifier`: ledger-aware verdict caching (#917).**
+  Cache results by record hash and trusted registry, report freshness and
+  source ledger, and invalidate matching entries from revocation events.
+
 ### Changed
 
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**
