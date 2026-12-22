@@ -1,7 +1,7 @@
 name: Setup Rust
 description: >-
-  Install the pinned Rust toolchain (plus optional components/targets) and the
-  shared cargo cache. Single source of truth for Rust setup in CI.
+  Install the pinned Rust toolchain (plus optional components/targets), sccache
+  and the shared cargo cache. Single source of truth for Rust setup in CI.
 
 inputs:
   components:
@@ -16,6 +16,17 @@ inputs:
     description: Whether to restore the Swatinem/rust-cache cache.
     required: false
     default: "true"
+  cache-scope:
+    description: >-
+      Cache namespace for rust-cache and sccache (e.g. host, wasm32v1-none).
+      Each target gets its own scope so the GitHub Actions cache entries do not
+      evict each other.
+    required: false
+    default: "host"
+  sccache:
+    description: Whether to wrap rustc with sccache (GitHub Actions cache backend).
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -25,6 +36,28 @@ runs:
       with:
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
+    - name: Install sccache
+      if: inputs.sccache == 'true'
+      uses: taiki-e/install-action@v2
+      with:
+        tool: sccache
+    - name: Enable sccache
+      if: inputs.sccache == 'true'
+      shell: bash
+      env:
+        CACHE_SCOPE: ${{ inputs.cache-scope }}
+      run: |
+        {
+          echo "RUSTC_WRAPPER=sccache"
+          echo "SCCACHE_GHA_ENABLED=true"
+          echo "SCCACHE_GHA_VERSION=${CACHE_SCOPE}"
+          # sccache cannot cache incremental artifacts; turn them off so
+          # dev/test builds are cacheable too.
+          echo "CARGO_INCREMENTAL=0"
+        } >> "$GITHUB_ENV"
     - name: Restore cargo cache
       if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      with:
+        key: ${{ inputs.cache-scope }}
+        cache-on-failure: "true"
