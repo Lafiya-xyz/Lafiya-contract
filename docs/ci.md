@@ -158,11 +158,29 @@ actionable without digging through logs.
 
 ## Caching
 
-The workflow keeps `Swatinem/rust-cache`. `sccache` with the GitHub Actions cache backend
-was considered: it helps most when many jobs compile the same crates, but after the
-build-once change only `clippy`, `build-tests`, and `build-wasm` compile, each with
-different flags, so the expected gain is small against the extra cache-API traffic. Revisit
-if compile jobs multiply; record the measured numbers here.
+Every Rust job goes through `.github/actions/setup-rust`, which provides two layers:
+
+- **sccache** (GitHub Actions cache backend) wraps `rustc` per compile unit, so a dependency
+  bump only recompiles the crates whose inputs changed. The action sets `RUSTC_WRAPPER`,
+  `SCCACHE_GHA_ENABLED`, and `CARGO_INCREMENTAL=0` (sccache cannot cache incremental
+  artifacts). Jobs that never compile (`fmt`, `crates-deny`) opt out with `sccache: "false"`.
+- **Swatinem/rust-cache** restores `target/` and `~/.cargo`. Its key is the job id plus the
+  scope; `cache-on-failure` is on so a failing run still seeds the next one.
+
+Cache scopes come from the `cache-scope` input. The default is `host`; the Wasm jobs use
+`wasm32v1-none` and `wasm32-unknown-unknown`. Each scope gets its own `SCCACHE_GHA_VERSION`
+and rust-cache key, so target-specific entries are not evicted by the host builds.
+
+Hit rate is reported per job: the `sccache hit rate` step runs `scripts/ci/sccache-summary.sh`
+with `if: always()` and writes a table (requests, hits, misses, rate) to the job summary. The
+script never fails the job.
+
+Target: above 80% hit rate on a typical PR. Measured numbers to be recorded from the job
+summaries of a sample of PRs:
+
+| PR | Job | Scope | Hit rate |
+|---|---|---|---|
+| _to be recorded_ | | | |
 
 ## Wall-clock time
 
