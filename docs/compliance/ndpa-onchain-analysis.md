@@ -83,12 +83,17 @@ history are permanent** in ledger history and in any third-party indexer.
 
 ### 3.4 Not present today (future fields)
 
-Supersession links, access logs, and card pointers do **not** exist in the
-contracts. Each would be **Yes** for the patient: access logs reveal who
-looked up a patient and when, and supersession links chain a patient's
-records together. They must go through the checklist in
+Access logs and card pointers do **not** exist in the contracts. Each would be
+**Yes** for the patient: access logs reveal who looked up a patient and when.
+They must go through the checklist in
 [CONTRIBUTING.md](../../CONTRIBUTING.md#on-chain-data-review-checklist) before
 they are added.
+
+Supersession links **do** exist (`RecordVersionLinked`, `PreviousRecordHash` /
+`NextRecordHash`), as do coverage bitmaps and probation counters. They are
+classified field by field in
+[`ndpa-dpia-onchain-linkability.md`](ndpa-dpia-onchain-linkability.md) (rows A7,
+A8 and B9), which also records the open mitigations.
 
 ## 4. Erasure strategy (NDPA data-subject rights, s.34)
 
