@@ -221,8 +221,10 @@ A `disputed` verdict means the patient signed a dispute over the record
 commitment. Disputes are an overlay: they never delete the attestation and
 are cleared only by an attester or admin. The result includes
 `result.dispute // { disputedAt, clearedAt? }` when present. Responder
-guidance: treat `disputed` as a soft failure — do not delete the record,
-but require re-verification by a health worker before relying on it.
+guidance: do not rely on the record until a health worker reviews and
+resolves the concern. `verifyDisputeSignatureV2` checks the v2 domain-separated
+message, expiry, Ed25519 signature, and a caller-supplied patient-role
+authorizer that binds the signer identity to its key.
 Disputes are a linkability signal (they tie a patient signature to a
 record), so do not log or display dispute metadata beyond what the UI
 needs.

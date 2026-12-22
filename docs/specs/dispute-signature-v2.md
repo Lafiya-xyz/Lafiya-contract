@@ -52,4 +52,10 @@ disputes to keep verifying.
 `scripts/gen_dispute_vectors.py` from synthetic inputs. Both implementations consume it:
 
 - Rust: `contracts/attestation-registry/src/dispute_test.rs::dispute_v2_matches_shared_vectors`
-- TypeScript: `packages/verifier-sdk/test/dispute.test.ts` (`disputeMessageV2`)
+- TypeScript: `packages/verifier-sdk/test/dispute.test.ts` (`disputeMessageV2`,
+  `verifyDisputeSignatureV2`)
+
+The TypeScript verifier checks the fixed v2 domain, signature bytes, and
+expiry. Callers must provide `authorizeSigner`, which resolves the signer
+identity and confirms its patient role; verification fails closed when that
+authorization is absent or false.

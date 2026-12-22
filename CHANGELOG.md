@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`@lafiya/verifier`: complete dispute-signature-v2 verification (#920).**
+  Validate domain-bound Ed25519 signatures, expiry and caller-verified patient
+  identity, with clear responder guidance for disputed records.
+
 ### Changed
 
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**
