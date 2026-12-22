@@ -1,4 +1,4 @@
-.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env
+.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env up down reset
 
 # Crates that are workspace members but not part of the contract wasm build.
 INDEXER_CRATE ?= lafiya-indexer
@@ -115,3 +115,21 @@ config-list:
 
 deploy:
 	./scripts/deploy.sh --network $(NETWORK)
+
+# Local network: `make up` starts the sandbox (stellar/quickstart with all
+# contracts deployed, wired and seeded) and prints the endpoints. Idempotent.
+# `make reset` tears it down and rebuilds from scratch. Pick data with SCENARIO=<name>.
+SCENARIO ?= minimal
+
+up:
+	cargo xtask sandbox up --scenario $(SCENARIO)
+	@echo "Local network ready (scenario: $(SCENARIO)). Endpoints from sandbox/.env.local:"
+	@grep -E '^LAFIYA_(RPC_URL|NETWORK_PASSPHRASE|ATTESTER_REGISTRY_ID|ATTESTATION_REGISTRY_ID|ADMIN_ADDRESS)=' sandbox/.env.local
+
+down:
+	cargo xtask sandbox down
+
+reset:
+	cargo xtask sandbox reset --scenario $(SCENARIO)
+	@echo "Local network reset (scenario: $(SCENARIO))."
+	@grep -E '^LAFIYA_(RPC_URL|ATTESTER_REGISTRY_ID|ATTESTATION_REGISTRY_ID)=' sandbox/.env.local
