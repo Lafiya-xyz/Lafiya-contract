@@ -922,8 +922,8 @@ impl IncentivePool {
 
     /// Withdraw `amount` tokens from the pool to `to`. Requires admin auth.
     /// This is the recovery mechanism for excess or misallocated funds.
-    /// Reserved liabilities (open work items and unclaimed vesting grants)
-    /// are excluded from the withdrawable balance.
+    /// Outstanding obligations (approved, unclaimed work items and
+    /// unclaimed vesting grants) are excluded from the withdrawable balance.
     pub fn withdraw(env: Env, to: Address, amount: i128) -> Result<(), Error> {
         Self::admin(&env)?.require_auth();
         Self::require_not_paused(&env)?;
@@ -998,15 +998,15 @@ impl IncentivePool {
     pub fn check_invariants(env: Env) -> InvariantReport {
         let mut report = InvariantReport::new();
 
-        // Solvency: custody must cover outstanding reservations.
-        let reserved = Self::total_reserved(&env);
+        // Solvency: custody must cover all outstanding obligations.
+        let obligations = Self::total_reserved(&env);
         let balance = match Self::token(&env) {
             Ok(token_addr) => {
                 token::Client::new(&env, &token_addr).balance(&env.current_contract_address())
             }
             Err(_) => 0,
         };
-        if balance < reserved {
+        if balance < obligations {
             report.push(InvariantViolation::new(
                 "solvency",
                 "token.balance < total_reserved",
