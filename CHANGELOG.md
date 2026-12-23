@@ -14,6 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **attestation-registry: `batch_attest` limit is now `MAX_BATCH_SIZE` = 8
+  (#814), down from `BATCH_LIMIT` = 50.** The old limit was unreachable: 50
+  requests need about 450 ledger writes and the network allows 200 per
+  transaction. Larger batches fail with `BatchTooLarge` before any
+  cross-contract call. Clients sending more than 8 requests must split them.
+- **attestation-registry: `set_attester_registry` probes the new address
+  (#817, KI-6).** It returns `InvalidRegistryWiring` unless `get_interface`
+  reports an attester-registry with a supported interface version.
+  `AttesterRegistryRepointed` gains an `interface_version` data field.
+- **attestation-registry: `revoke_attestation` on an unknown hash returns
+  `AttestationNotFound` (#816, KI-8)**, not `NotInitialized`.
+
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**
   `consent_attestation` rejects `attestation_expires_at > now +
   max_attestation_age` with `InvalidAttestationExpiry`. `attest` stores

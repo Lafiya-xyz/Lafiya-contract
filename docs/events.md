@@ -129,6 +129,7 @@ for how these events are consumed.
 |---|---|---|
 | `previous` | `Address` | topic_list |
 | `new` | `Address` | topic_list |
+| `interface_version` | `u32` | data |
 | `contract_kind` | `Symbol` | data |
 | `schema_version` | `u32` | data |
 

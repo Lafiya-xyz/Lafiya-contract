@@ -52,6 +52,8 @@ export interface AttesterInfoUpdatedPayload {
 export interface AttesterRegistryRepointedPayload {
   previous: string;
   new: string;
+  /** Absent on events emitted before this field was added. */
+  interfaceVersion?: number;
 }
 
 export interface AttesterReinstatedPayload {
@@ -162,7 +164,7 @@ export const EVENT_SPECS: Record<EventKind, readonly EventSpec[]> = {
   AttestationRevoked: [{"dataFormat": "map", "fields": [{"key": "recordHash", "location": "topic", "name": "record_hash", "type": {"bytes_n": {"n": 32}}}], "prefixTopics": ["attestation_revoked"]}],
   AttesterAdded: [{"dataFormat": "map", "fields": [{"key": "attester", "location": "topic", "name": "attester", "type": "address"}], "prefixTopics": ["attester_added"]}],
   AttesterInfoUpdated: [{"dataFormat": "map", "fields": [{"key": "attester", "location": "topic", "name": "attester", "type": "address"}], "prefixTopics": ["attester_info_updated"]}],
-  AttesterRegistryRepointed: [{"dataFormat": "map", "fields": [{"key": "previous", "location": "topic", "name": "previous", "type": "address"}, {"key": "new", "location": "topic", "name": "new", "type": "address"}], "prefixTopics": ["attester_registry_repointed"]}],
+  AttesterRegistryRepointed: [{"dataFormat": "map", "fields": [{"key": "previous", "location": "topic", "name": "previous", "type": "address"}, {"key": "new", "location": "topic", "name": "new", "type": "address"}, {"key": "interfaceVersion", "location": "data", "name": "interface_version", "type": "u32"}], "prefixTopics": ["attester_registry_repointed"]}, {"dataFormat": "map", "fields": [{"key": "previous", "location": "topic", "name": "previous", "type": "address"}, {"key": "new", "location": "topic", "name": "new", "type": "address"}], "prefixTopics": ["attester_registry_repointed"]}],
   AttesterReinstated: [{"dataFormat": "map", "fields": [{"key": "attester", "location": "topic", "name": "attester", "type": "address"}], "prefixTopics": ["attester_reinstated"]}],
   AttesterRemoved: [{"dataFormat": "map", "fields": [{"key": "attester", "location": "topic", "name": "attester", "type": "address"}], "prefixTopics": ["attester_removed"]}],
   AttesterStateChanged: [{"dataFormat": "map", "fields": [{"key": "attester", "location": "topic", "name": "attester", "type": "address"}, {"key": "status", "location": "data", "name": "status", "type": "symbol"}, {"key": "tier", "location": "data", "name": "tier", "type": "symbol"}, {"key": "region", "location": "data", "name": "region", "type": "symbol"}, {"key": "probation", "location": "data", "name": "probation", "type": "bool"}, {"key": "infoHash", "location": "data", "name": "info_hash", "type": {"bytes_n": {"n": 32}}}, {"key": "seq", "location": "data", "name": "seq", "type": "u64"}], "prefixTopics": ["attester_state_changed"]}],

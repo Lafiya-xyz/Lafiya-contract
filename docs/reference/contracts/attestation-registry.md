@@ -386,7 +386,7 @@ Activated Merkle root over the segment hashes of an epoch.
 | `StatusListUpdated` | `"status_list_updated"`, `epoch: u64`, `segment_index: u32` | `version: u32` | Emitted when a status-list segment's bits or version change. |
 | `StatusListRootSet` | `"status_list_root_set"`, `epoch: u64` | `root: BytesN<32>` | Emitted when an epoch's status-list root is activated. |
 | `StatusListBitUnrevoked` | `"status_list_bit_unrevoked"`, `epoch: u64`, `segment_index: u32`, `bit_index: u32` |  | Emitted when a revocation bit is explicitly cleared via `unrevoke_status_list_bit`. |
-| `AttesterRegistryRepointed` | `"attester_registry_repointed"`, `previous: Address`, `new: Address` |  | Emitted when the `attester-registry` contract this registry consults is repointed. |
+| `AttesterRegistryRepointed` | `"attester_registry_repointed"`, `previous: Address`, `new: Address` | `interface_version: u32` | Emitted when the `attester-registry` contract this registry consults is repointed. |
 | `FacilityDeactivated` | `"facility_deactivated"`, `facility: Address` | `reason: DeactivationReason`, `deactivated_at: u64` | Emitted when a facility is deactivated, recording the reason code and timestamp. |
 | `FacilityReactivated` | `"facility_reactivated"`, `facility: Address` | `reactivated_at: u64` | Emitted when a facility is reactivated. |
 | `Paused` | `"paused"`, `by: Address` |  | Emitted when state-changing operations are paused. |

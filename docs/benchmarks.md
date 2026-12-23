@@ -126,6 +126,47 @@ scripts/bench_measure.sh | jq '.metrics | with_entries(select(.key | startswith(
 Compare the result with the previous commit's `commits/<sha>.json` on the
 `bench-history` branch. If the per-item cost changed, recompute the largest
 batch that fits and update `MAX_DISBURSE_BATCH` and this section together.
+
+## Attestation batch size
+
+`batch_attest` accepts at most `MAX_BATCH_SIZE` = 8 requests. That is the
+largest batch whose worst case stays below 70% of every mainnet
+per-transaction limit. The worst case is distinct attesters, a rate limit in
+force, and every record linked to a previous version:
+
+| Resource | Cost of `n` requests | 70% of limit | Largest `n` |
+|---|---|---|---|
+| Ledger entries (reads + writes) | `33n + 4` | 280 of 400 | **8** |
+| Write entries | `13n` | 140 of 200 | 10 |
+| Event bytes | `576n` | 11,468 of 16,384 | 19 |
+| CPU instructions | 39.9M at 8, 111M at 16, 348M at 32 | 280M of 400M | 16 measured |
+| Memory | 10.0 MB at 8, 26.6 MB at 16, 86.7 MB at 32 | 29.4 MB of 41.9 MB | 16 measured |
+
+The entry and event costs are exact linear fits. CPU and memory grow faster
+than linearly, so the table gives the largest measured size that fits. Records
+with a full attestation history touch more entries per request and use part of
+the remaining 30%.
+
+All measurements, and how they were taken, are in
+`budgets/attestation-registry-batch-attest.json`. The unit test
+`batch_attest_at_max_size_stays_within_budget` ties the constant to that file
+and enforces the 70% ceiling on entries and event bytes. `lafiya-bench` tracks
+`attestation-registry/batch_attest_*` on every commit.
+
+### Attester lookups
+
+`batch_attest` calls `is_attester` once per distinct attester and remembers
+the answer for the rest of the call. For a single attester that saves:
+
+| Requests | One lookup per request | Memoized | Saved |
+|---|---|---|---|
+| 8 | 21.4M instructions | 16.8M | 22% |
+| 32 (above the limit, for reference) | 122.1M | 101.4M | 17% |
+
+This is below the 40% that #815 aimed for, because storage writes and the
+per-request `record_attestation_receipt` call make up most of the cost. A
+`Map<Address, bool>` memo measured the same as the `Vec` in use (within 0.1%).
+
 ## Worst-case cross-contract scenarios
 
 The per-entry-point budgets in `budgets/baseline.json` are measured on

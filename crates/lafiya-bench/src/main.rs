@@ -19,7 +19,7 @@ use anyhow::Context;
 use clap::Parser;
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::token::StellarAssetClient;
-use soroban_sdk::{vec, Address, Bytes, BytesN, Env, IntoVal, Symbol, Val, Vec};
+use soroban_sdk::{vec, Address, Bytes, BytesN, Env, IntoVal, Map, Symbol, Val, Vec};
 
 /// Number of attesters enrolled before measuring the "loaded" scenarios.
 const LOADED_ATTESTERS: u32 = 50;
@@ -280,6 +280,87 @@ fn session_invalidation(env: &Env, registry: &Address, admin: &Address, report: 
         "suspend_attester",
         vec![env, admin.into_val(env), owner.into_val(env)],
     );
+}
+
+/// Measure `batch_attest` up to `MAX_BATCH_SIZE`, at its worst case (distinct
+/// attesters, rate limit on, every record linked to a previous version) and for
+/// a single attester. See "Attestation batch size" in `docs/benchmarks.md`.
+fn attestation_registry_batch(dir: &Path, report: &mut Report) -> anyhow::Result<()> {
+    let attesters = std::fs::read(dir.join("attester_registry.wasm"))?;
+    let wasm = std::fs::read(dir.join("attestation_registry.wasm"))?;
+    for worst_case in [false, true] {
+        for size in [1u8, 2, 4, 8] {
+            let shape = if worst_case { "worst_case" } else { "single_attester" };
+            let key = format!("attestation-registry/batch_attest_{shape}_n{size}");
+            let env = new_env();
+            let admin = Address::generate(&env);
+            let allowlist = deploy(&env, &attesters, vec![&env, admin.into_val(&env)]);
+            let registry = deploy(
+                &env,
+                &wasm,
+                vec![&env, admin.into_val(&env), allowlist.into_val(&env)],
+            );
+            grant_registrar(&env, &allowlist, &admin);
+            if worst_case {
+                let limit = vec![&env, 1_000u32.into_val(&env), 1_000u32.into_val(&env)];
+                report.setup(&env, &key, &[(&registry, "set_attestation_rate_limit", limit)]);
+            }
+
+            let mut attester = Address::generate(&env);
+            let mut requests: Vec<Val> = Vec::new(&env);
+            for i in 0..size {
+                if i == 0 || worst_case {
+                    attester = Address::generate(&env);
+                    let enrol = vec![&env, admin.into_val(&env), attester.into_val(&env)];
+                    report.setup(&env, &key, &[(&allowlist, "add_attester", enrol)]);
+                }
+                let patient = Address::generate(&env);
+                let consent = |record: &BytesN<32>| {
+                    vec![
+                        &env,
+                        patient.into_val(&env),
+                        attester.into_val(&env),
+                        record.into_val(&env),
+                        1_000_000u64.into_val(&env),
+                    ]
+                };
+                let record = BytesN::from_array(&env, &[i + 1; 32]);
+                let mut previous: Val = ().into_val(&env);
+                if worst_case {
+                    let linked = BytesN::from_array(&env, &[i + 101; 32]);
+                    let attest = vec![
+                        &env,
+                        attester.into_val(&env),
+                        patient.into_val(&env),
+                        linked.into_val(&env),
+                    ];
+                    report.setup(
+                        &env,
+                        &key,
+                        &[
+                            (&registry, "consent_attestation", consent(&linked)),
+                            (&registry, "attest", attest),
+                        ],
+                    );
+                    previous = linked.into_val(&env);
+                }
+                report.setup(
+                    &env,
+                    &key,
+                    &[(&registry, "consent_attestation", consent(&record))],
+                );
+                let mut request: Map<Symbol, Val> = Map::new(&env);
+                request.set(Symbol::new(&env, "attester"), attester.into_val(&env));
+                request.set(Symbol::new(&env, "patient"), patient.into_val(&env));
+                request.set(Symbol::new(&env, "record_hash"), record.into_val(&env));
+                request.set(Symbol::new(&env, "previous_record_hash"), previous);
+                requests.push_back(request.into_val(&env));
+            }
+            let args = vec![&env, requests.into_val(&env)];
+            report.measure(&env, &key, &registry, "batch_attest", args);
+        }
+    }
+    Ok(())
 }
 
 fn attestation_registry(dir: &Path, report: &mut Report) -> anyhow::Result<()> {
@@ -1058,6 +1139,7 @@ fn main() -> anyhow::Result<()> {
         ("incentive-pool", incentive_pool),
         ("attester-registry-populated", attester_registry_populated),
         ("attester-registry-growth", attester_registry_growth),
+        ("attestation-registry-batch", attestation_registry_batch),
         ("attestation-registry-populated", attestation_registry_populated),
         ("attestation-registry-growth", attestation_registry_growth),
         ("multisig-account-populated", multisig_account_populated),
