@@ -162,7 +162,10 @@ pub fn decide_fee_bump(
     // Escalate to at least the high-priority percentile, and strictly above
     // whatever was already bid -- a fee bump that doesn't raise the bid
     // wouldn't change the transaction's position in surge pricing.
-    let candidate = choose_inclusion_fee(stats, Priority::High).max(current_inclusion_fee + 1);
+    let Some(minimum) = current_inclusion_fee.checked_add(1) else {
+        return Ok(None);
+    };
+    let candidate = choose_inclusion_fee(stats, Priority::High).max(minimum);
     let bounded = enforce_budget(candidate, max_fee)?;
     Ok(Some(FeeBumpDecision {
         new_inclusion_fee: bounded,
@@ -502,4 +505,47 @@ mod tests {
         assert!(log.lines()[0].contains("inclusion=100 resource=400 total=500"));
         assert!(log.lines()[0].contains("combined with real tx fee 500 = 1000"));
     }
+}
+
+/// Quote a simulated transaction from getFeeStats and prior
+/// (simulated, charged) resource fee samples. Reserve the worst recent
+/// proportional overrun, then spend only the remaining budget on inclusion.
+pub fn quote_fees(
+    stats: FeeStats,
+    target: Priority,
+    simulation: u64,
+    history: &[(u64, u64)],
+    cap: u64,
+    log: &mut crate::RecoveryLog,
+) -> Result<(u64, u64), FeeError> {
+    let resource = history.iter().rev().take(32)
+        .filter(|(estimate, actual)| *estimate > 0 && actual > estimate)
+        .map(|&(estimate, actual)| {
+            let scaled = (u128::from(simulation) * u128::from(actual)).div_ceil(u128::from(estimate));
+            u64::try_from(scaled).unwrap_or(u64::MAX)
+        })
+        .max().unwrap_or(simulation);
+    let bid = choose_inclusion_fee(stats, target);
+    let inclusion = bid.min(cap.saturating_sub(resource));
+    log.record(format!(
+        "target={target:?} bid={bid} resource={resource} inclusion={inclusion} cap={cap}"
+    ));
+    if inclusion == 0 {
+        return Err(FeeError::ExceedsBudget {
+            computed: resource.saturating_add(bid),
+            max_fee: cap,
+        });
+    }
+    Ok((resource, inclusion))
+}
+
+#[test]
+fn quote_normal_surge_and_capped_fees() {
+    let stats = FeeStats { p50: 100, p90: 500, p99: 900 };
+    let mut log = crate::RecoveryLog::new();
+    assert_eq!(quote_fees(stats, Priority::Normal, 100, &[], 900, &mut log), Ok((100, 100)));
+    assert_eq!(quote_fees(stats, Priority::High, 101, &[(10, 11)], 900, &mut log), Ok((112, 500)));
+    assert_eq!(quote_fees(stats, Priority::High, 100, &[], 300, &mut log), Ok((100, 200)));
+    assert!(quote_fees(stats, Priority::High, 100, &[], 99, &mut log).is_err());
+    assert!(log.lines()[2].contains("inclusion=200 cap=300"));
 }

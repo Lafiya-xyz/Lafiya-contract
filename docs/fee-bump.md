@@ -30,3 +30,15 @@ Nothing is re-signed from scratch.
 
 Sponsor key custody, rotation, and monitoring are in the
 [relayer runbook](runbooks/relayer-operations.md#sponsor-key-custody).
+
+## Quoting a capped submission
+
+Pass the inclusion percentiles from getFeeStats, the separate simulated resource
+fee in stroops and recent (simulated, charged) resource samples to
+`fees::quote_fees`. Normal selects p50 and High selects p90. The last 32
+observations set the worst proportional overrun, rounded up. The quote returns
+(resource, inclusion). Build and sign the inner transaction once with these
+amounts. Set `FeeBumpPolicy.max_fee` to `Some(cap - resource)` and pass the
+inclusion bid and that signed transaction to `feebump::submit_with_fee_bump`.
+Only the sponsor envelope changes on retry. A quote without room for a positive
+inclusion bid fails before submission.

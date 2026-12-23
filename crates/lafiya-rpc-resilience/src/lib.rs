@@ -38,6 +38,8 @@ pub mod mock;
 /// Resource-fee margins, inclusion-fee percentile bidding, and fee-bump
 /// decisions (issue #408). See the module doc in `fees.rs`.
 pub mod fees;
+pub mod quorum;
+pub mod feebump;
 
 /// Rolling per-provider health scoring (latency percentiles, error rate,
 /// staleness vs. the network tip) used to order providers by observed

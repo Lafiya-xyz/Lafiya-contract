@@ -41,3 +41,4 @@ export {
   type StatusListClientOptions,
   type InclusionProof,
 } from "./status-list.js";
+export { readQuorum, type QuorumRead, type ReadProvider } from "./transport.js";
