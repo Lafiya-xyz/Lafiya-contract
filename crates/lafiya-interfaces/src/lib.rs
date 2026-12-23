@@ -12,7 +12,24 @@
 //! exported interface matches the shared trait (see the `impl` checks in each
 //! provider crate).
 
-use soroban_sdk::{contractclient, Address, Env, Vec};
+use soroban_sdk::{contractclient, contracttype, Address, Env, Vec};
+
+/// Interface metadata exported by provider contracts via `get_interface()`.
+///
+/// Consumers compare `version` (major version) against the version they were
+/// built against and fail closed when the major version is incompatible.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InterfaceInfo {
+    /// Interface kind identifier (e.g. `"attester-registry"`).
+    pub kind: soroban_sdk::Symbol,
+    /// Interface version; the major version is the leading component.
+    pub version: u32,
+    /// Feature flags advertised by the provider.
+    pub features: Vec<soroban_sdk::Symbol>,
+    /// Schema versions supported by the provider.
+    pub schema_versions: Vec<u32>,
+}
 
 /// Client trait for the `attestation-registry` contract.
 ///
@@ -21,6 +38,9 @@ use soroban_sdk::{contractclient, Address, Env, Vec};
 /// so that signature drift is caught at build time.
 #[contractclient(name = "AttesterRegistryClient")]
 pub trait AttesterRegistry {
+    /// Returns the interface metadata (kind, version, features, schemas).
+    fn get_interface(env: Env) -> InterfaceInfo;
+
     /// Register a new attester with the given metadata.
     fn register_attester(env: Env, attester: Address, metadata: Vec<u8>);
 
@@ -46,6 +66,9 @@ pub trait AttesterRegistry {
 /// contracts use this trait instead of a hand-copied definition.
 #[contractclient(name = "IncentivePoolClient")]
 pub trait IncentivePool {
+    /// Returns the interface metadata (kind, version, features, schemas).
+    fn get_interface(env: Env) -> InterfaceInfo;
+
     /// Deposit `amount` of the pool token from `from`.
     fn deposit(env: Env, from: Address, amount: i128);
 
@@ -68,6 +91,9 @@ pub trait IncentivePool {
 /// contracts use this trait instead of a hand-copied definition.
 #[contractclient(name = "HealthRecordsClient")]
 pub trait HealthRecords {
+    /// Returns the interface metadata (kind, version, features, schemas).
+    fn get_interface(env: Env) -> InterfaceInfo;
+
     /// Grant `grantee` read access to the record owned by `owner`.
     fn grant_access(env: Env, owner: Address, grantee: Address);
 
@@ -84,6 +110,23 @@ pub trait HealthRecords {
     fn get_record(env: Env, owner: Address, record_id: u64) -> Vec<u8>;
 }
 
+/// Client trait for the `facility-registry` contract.
+///
+/// Mirrors the public interface of `contracts/facility-registry`. Consuming
+/// contracts use this trait instead of a hand-copied definition.
+#[contractclient(name = "FacilityRegistryClient")]
+pub trait FacilityRegistry {
+    /// Returns the interface metadata (kind, version, features, schemas).
+    fn get_interface(env: Env) -> InterfaceInfo;
+
+    /// Register a facility with the given metadata.
+    fn register_facility(env: Env, facility: Address, metadata: Vec<u8>);
+
+    /// Returns `true` if `facility` is currently registered and active.
+    fn is_facility(env: Env, facility: Address) -> bool;
+}
+
 pub use AttesterRegistryClient;
+pub use FacilityRegistryClient;
 pub use HealthRecordsClient;
 pub use IncentivePoolClient;

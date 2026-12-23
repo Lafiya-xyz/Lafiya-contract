@@ -114,6 +114,23 @@ enum Commands {
         #[command(subcommand)]
         sub: PoolSub,
     },
+    /// Coordinated emergency stop: pause every deployed contract in ONE
+    /// transaction (ADR 0021). Simulates the transaction first and only
+    /// submits it if the simulation succeeds, so a partial pause is
+    /// impossible.
+    ///
+    /// Example: `lafiya-cli --network testnet emergency-stop --source guardian --yes`
+    EmergencyStop {
+        /// Stellar identity or G... address used as transaction source
+        #[arg(long)]
+        source: Option<String>,
+        /// Emit machine-readable JSON instead of text
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Skip the interactive confirmation prompt (required in CI)
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+    },
     /// Incentive-pool testnet rehearsal against the real USDC SAC
     Rehearse {
         #[command(subcommand)]
@@ -708,6 +725,183 @@ fn parse_override(raw: &str) -> Result<(String, String), String> {
         .ok_or_else(|| format!("expected KEY=VALUE, got `{raw}`"))
 }
 
+// ── coordinated emergency stop (ADR 0021) ─────────────────────────────────────
+
+/// The four contracts paused by `lafiya-cli emergency-stop`, in the order
+/// they appear in the single transaction. Every entry uses the `pause`
+/// entry point; the attester registry takes an explicit `guardian` argument
+/// (see ADR 0021), which is supplied by the contract itself.
+fn emergency_stop_targets() -> Vec<(ContractKind, &'static str)> {
+    vec![
+        (ContractKind::AttesterRegistry, "pause"),
+        (ContractKind::AttestationRegistry, "pause"),
+        (ContractKind::FacilityRegistry, "pause"),
+        (ContractKind::IncentivePool, "pause"),
+    ]
+}
+
+/// Resolve the contract id for every emergency-stop target, failing fast with
+/// an actionable message if any of them is missing from the deployment config.
+fn emergency_stop_contract_ids(
+    network: &str,
+    cfg: &NetworkConfig,
+) -> anyhow::Result<Vec<(ContractKind, String)>> {
+    let mut ids = Vec::with_capacity(4);
+    for (kind, _) in emergency_stop_targets() {
+        let id = cfg.require_contract_id(network, kind).map_err(|e| {
+            anyhow::anyhow!(
+                "{e}; `emergency-stop` needs all four contracts deployed on `{network}` \
+                 (attester-registry, attestation-registry, facility-registry, incentive-pool). \
+                 Deploy the missing contract or pass --set contracts.<name>=C... before retrying."
+            )
+        })?;
+        validate_address("contract_id", id)
+            .with_context(|| format!("invalid contract id for {kind:?} on `{network}`"))?;
+        ids.push((kind, id.to_string()));
+    }
+    Ok(ids)
+}
+
+/// Build the argument vector for the single `stellar contract invoke` call
+/// that carries all four pause invocations. `--send=no` requests simulation
+/// only; the caller re-runs the same vector with `--send=yes` after the
+/// simulation succeeds.
+fn emergency_stop_invoke_args(
+    cfg: &NetworkConfig,
+    ids: &[(ContractKind, String)],
+    source: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "contract".to_string(),
+        "invoke".to_string(),
+        "--rpc-url".to_string(),
+        cfg.rpc_url.clone(),
+        "--network-passphrase".to_string(),
+        cfg.network_passphrase.clone(),
+        "--send=no".to_string(),
+    ];
+    if let Some(src) = source {
+        args.push("--source".to_string());
+        args.push(src.to_string());
+    }
+    for (_, id) in ids {
+        args.push("--id".to_string());
+        args.push(id.clone());
+    }
+    for (_, method) in emergency_stop_targets() {
+        args.push("--".to_string());
+        args.push(method.to_string());
+    }
+    args
+}
+
+/// Machine-readable result of `lafiya-cli emergency-stop`.
+#[derive(Debug, Clone, serde::Serialize)]
+struct EmergencyStopReport {
+    network: String,
+    source: Option<String>,
+    simulated: bool,
+    submitted: bool,
+    contracts: Vec<EmergencyStopTarget>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct EmergencyStopTarget {
+    kind: String,
+    contract_id: String,
+    method: String,
+}
+
+fn render_emergency_stop(report: &EmergencyStopReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Emergency stop on {}\n", report.network));
+    for t in &report.contracts {
+        out.push_str(&format!("  - {} ({}) -> {}\n", t.kind, t.contract_id, t.method));
+    }
+    out.push_str(&format!(
+        "Simulated: {}\nSubmitted: {}\n",
+        report.simulated, report.submitted
+    ));
+    out
+}
+
+/// Simulate, then submit, the single transaction that pauses all four
+/// contracts. The simulation must succeed before anything is submitted, so a
+/// partial pause cannot occur.
+fn run_emergency_stop(
+    network: &str,
+    cfg: &NetworkConfig,
+    source: Option<&str>,
+    yes: bool,
+) -> anyhow::Result<EmergencyStopReport> {
+    let ids = emergency_stop_contract_ids(network, cfg)?;
+    let contracts: Vec<EmergencyStopTarget> = ids
+        .iter()
+        .zip(emergency_stop_targets())
+        .map(|((kind, id), (_, method))| EmergencyStopTarget {
+            kind: format!("{kind:?}"),
+            contract_id: id.clone(),
+            method: method.to_string(),
+        })
+        .collect();
+
+    if which::which("stellar").is_err() {
+        anyhow::bail!(
+            "stellar CLI not found; install with `cargo install --locked stellar-cli` \
+             before running `emergency-stop`"
+        );
+    }
+
+    if !yes {
+        eprintln!(
+            "About to pause {} contract(s) on `{network}` in ONE transaction:",
+            contracts.len()
+        );
+        for t in &contracts {
+            eprintln!("  - {} ({})", t.kind, t.contract_id);
+        }
+        eprint!("Continue? [y/N] ");
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            anyhow::bail!("emergency-stop aborted by operator");
+        }
+    }
+
+    // 1. Simulate the whole transaction first.
+    let sim_args = emergency_stop_invoke_args(cfg, &ids, source);
+    let sim_status = std::process::Command::new("stellar")
+        .args(&sim_args)
+        .status()
+        .context("running `stellar contract invoke` (simulation)")?;
+    if !sim_status.success() {
+        anyhow::bail!(
+            "emergency-stop simulation failed; nothing was submitted (no partial pause)"
+        );
+    }
+
+    // 2. Only after a successful simulation, submit the same transaction.
+    let mut submit_args = sim_args;
+    if let Some(pos) = submit_args.iter().position(|a| a == "--send=no") {
+        submit_args[pos] = "--send=yes".to_string();
+    }
+    let status = std::process::Command::new("stellar")
+        .args(&submit_args)
+        .status()
+        .context("running `stellar contract invoke` (submit)")?;
+    if !status.success() {
+        anyhow::bail!("emergency-stop submission failed");
+    }
+
+    Ok(EmergencyStopReport {
+        network: network.to_string(),
+        source: source.map(|s| s.to_string()),
+        simulated: true,
+        submitted: true,
+        contracts,
+    })
+}
+
 /// Single-quote a value for safe use in `eval`.
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
@@ -962,6 +1156,9 @@ enum AdminSub {
 #[derive(Subcommand, Debug)]
 enum OpsSub {
     /// Pause a contract (blocks state-changing operations)
+    ///
+    /// For a coordinated incident use `lafiya-cli emergency-stop`, which
+    /// pauses every contract in a single atomic transaction (ADR 0021).
     Pause {
         /// Which contract: attester-registry, attestation-registry, or both
         #[arg(long, default_value = "attester-registry")]
@@ -1130,6 +1327,22 @@ fn main() -> anyhow::Result<()> {
             }
         },
         Commands::Rehearsal { .. } => {} // handled above
+        Commands::EmergencyStop { source, json, yes } => {
+            let _span =
+                tracing::info_span!("emergency_stop", network = %cli.network).entered();
+            let source = validated_source(source)?;
+            let report = run_emergency_stop(
+                &cli.network,
+                &network_cfg,
+                source.as_deref(),
+                yes,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", render_emergency_stop(&report));
+            }
+        }
         Commands::Trust { .. } => {
             anyhow::bail!("`trust` is not available in this build")
         }
@@ -4367,5 +4580,94 @@ mod tests {
             } => assert_eq!(patient, ATTESTER_ADDR),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    // ── emergency-stop (ADR 0021) ─────────────────────────────────────────────
+
+    #[test]
+    fn emergency_stop_parses_flags() {
+        let cli = Cli::try_parse_from([
+            "lafiya-cli",
+            "--network",
+            "testnet",
+            "emergency-stop",
+            "--source",
+            "guardian",
+            "--json",
+            "--yes",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::EmergencyStop { source, json, yes } => {
+                assert_eq!(source.as_deref(), Some("guardian"));
+                assert!(json);
+                assert!(yes);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn emergency_stop_defaults_are_offline_safe() {
+        let cli = Cli::try_parse_from(["lafiya-cli", "emergency-stop"]).unwrap();
+        match cli.command {
+            Commands::EmergencyStop { source, json, yes } => {
+                assert!(source.is_none());
+                assert!(!json);
+                assert!(!yes);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn emergency_stop_targets_all_four_contracts() {
+        let targets = emergency_stop_targets();
+        assert_eq!(targets.len(), 4, "{targets:?}");
+        let kinds: Vec<ContractKind> = targets.iter().map(|(k, _)| *k).collect();
+        assert!(kinds.contains(&ContractKind::AttesterRegistry));
+        assert!(kinds.contains(&ContractKind::AttestationRegistry));
+        assert!(kinds.contains(&ContractKind::FacilityRegistry));
+        assert!(kinds.contains(&ContractKind::IncentivePool));
+        for (_, method) in &targets {
+            assert_eq!(*method, "pause");
+        }
+    }
+
+    #[test]
+    fn emergency_stop_fails_fast_on_missing_contract_id() {
+        let cfg = NetworkConfig {
+            rpc_urls: vec![],
+            rpc_url: "https://soroban-testnet.stellar.org".to_string(),
+            network_passphrase: "Test SDF Network ; September 2015".to_string(),
+            contracts: ContractIds {
+                incentive_pool: String::new(),
+                attester_registry: "CBCRV4OYENAUXO2OXWU3JMKDXD7NGVLGXSHOXC55P7XUSHM2MD6JTFZA"
+                    .to_string(),
+                attestation_registry: "CBCRV4OYENAUXO2OXWU3JMKDXD7NGVLGXSHOXC55P7XUSHM2MD6JTFZA"
+                    .to_string(),
+                facility_registry: "CBCRV4OYENAUXO2OXWU3JMKDXD7NGVLGXSHOXC55P7XUSHM2MD6JTFZA"
+                    .to_string(),
+            },
+        };
+        let err = emergency_stop_contract_ids("testnet", &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("incentive"), "{err}");
+        assert!(err.contains("emergency-stop"), "{err}");
+    }
+
+    #[test]
+    fn emergency_stop_builds_one_transaction_with_four_invocations() {
+        let cfg = test_cfg();
+        let ids = emergency_stop_contract_ids("testnet", &cfg).unwrap();
+        assert_eq!(ids.len(), 4);
+        let args = emergency_stop_invoke_args(&cfg, &ids, Some("guardian"));
+        // One `stellar contract invoke` invocation, four `--id` targets.
+        assert_eq!(args.iter().filter(|a| *a == "--id").count(), 4);
+        assert_eq!(args.iter().filter(|a| *a == "pause").count(), 4);
+        assert_eq!(args.iter().filter(|a| *a == "--source").count(), 1);
+        // Simulation must be requested before submission.
+        assert!(args.iter().any(|a| a == "--send=no"));
     }
 }

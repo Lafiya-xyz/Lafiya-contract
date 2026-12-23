@@ -69,6 +69,13 @@ use soroban_sdk::{
 /// as a trait interface (rather than a direct crate dependency) so that
 /// `attester-registry`'s own contract implementation never links into this
 /// crate's wasm — only the typed cross-contract call it generates does.
+/// Minimal probe used to read a dependency's `get_interface()` metadata for
+/// runtime interface version negotiation.
+#[contractclient(name = "InterfaceProbeClient")]
+pub trait InterfaceProbeInterface {
+    fn get_interface(env: Env) -> InterfaceInfo;
+}
+
 #[contractclient(name = "AttesterRegistryClient")]
 pub trait AttesterRegistryInterface {
     fn is_attester(env: Env, attester: Address) -> bool;
@@ -189,7 +196,7 @@ pub const DEPRECATED_READS: [&str; 5] = [
     "get_attester_attestation_status",
 ];
 
-pub const FEATURES: [&str; 11] = [
+pub const FEATURES: [&str; 12] = [
     "pause",
     "history",
     "revocation",
@@ -201,6 +208,7 @@ pub const FEATURES: [&str; 11] = [
     "merkle_anchor",
     "rate_limit",
     "scope",
+    "interface_negotiation",
 ];
 
 /// Interface and capability metadata returned by `get_interface`, so
@@ -1145,9 +1153,11 @@ impl AttestationRegistry {
             return Err(Error::InvalidRegistryWiring);
         }
 
+        let major = Self::dependency_major(&env, &new_registry)?;
         let previous = Self::attester_registry(&env)?;
 
         storage::set(&env, &DataKey::AttesterRegistry, &new_registry);
+        storage::set(&env, &DataKey::AttesterRegistryMajor, &major);
 
         AttesterRegistryRepointed {
             previous,
@@ -1161,10 +1171,35 @@ impl AttestationRegistry {
         Ok(())
     }
 
+    /// Re-read the interface major versions of the configured
+    /// `attester-registry` and `facility-registry` dependencies and update the
+    /// stored majors. Requires the admin's authorization.
+    ///
+    /// Dependents fail closed with `IncompatibleDependency` when a dependency's
+    /// interface major version no longer matches the stored value. After an
+    /// intentional dependency upgrade the admin runs this entry point to
+    /// re-negotiate the majors and resume calls.
+    pub fn refresh_dependencies(env: Env) -> Result<(), Error> {
+        let admin = Self::admin(&env)?;
+        admin.require_auth();
+
+        let attester_registry = Self::attester_registry(&env)?;
+        let attester_major = Self::dependency_major(&env, &attester_registry)?;
+        storage::set(&env, &DataKey::AttesterRegistryMajor, &attester_major);
+
+        if let Some(facility_registry) = Self::facility_registry(&env) {
+            let facility_major = Self::dependency_major(&env, &facility_registry)?;
+            storage::set(&env, &DataKey::FacilityRegistryMajor, &facility_major);
+        }
+
+        storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
     /// Pause the contract, blocking `attest` until `unpause` is called.
-    /// Requires the Guardian role.
+    /// Requires the shared Guardian role (see `lafiya_contract_common`).
     pub fn pause(env: Env, guardian: Address) -> Result<(), Error> {
-        Self::require_role(&env, Role::Guardian, &guardian)?;
+        Self::require_guardian(&env, &guardian)?;
         storage::set(&env, &DataKey::Paused, &true);
         Paused {
             by: guardian,
@@ -1618,6 +1653,7 @@ impl AttestationRegistry {
             validate::bounded_ascii(&class.to_string(), validate::MAX_SYMBOL_LEN)
                 .map_err(|_| Error::InvalidInput)?;
             let registry_id = Self::attester_registry(&env)?;
+            Self::require_dependency_major(&env, &registry_id, &DataKey::AttesterRegistryMajor)?;
             match AttesterRegistryClient::new(&env, &registry_id)
                 .try_is_class_allowed(&attester, &class)
             {
@@ -1632,6 +1668,11 @@ impl AttestationRegistry {
                 .instance()
                 .get(&DataKey::FacilityRegistry)
                 .ok_or(Error::FacilityRegistryNotSet)?;
+            Self::require_dependency_major(
+                &env,
+                &facility_registry,
+                &DataKey::FacilityRegistryMajor,
+            )?;
             // Prefer the effective-affiliation view, which reports whether the
             // attester is still active. Fall back to the plain affiliation
             // check for facility registries that predate the effective view.
@@ -1680,9 +1721,13 @@ impl AttestationRegistry {
     /// the admin.
     pub fn set_facility_registry(env: Env, facility_registry: Address) -> Result<(), Error> {
         Self::admin(&env)?.require_auth();
+        let major = Self::dependency_major(&env, &facility_registry)?;
         env.storage()
             .instance()
             .set(&DataKey::FacilityRegistry, &facility_registry);
+        env.storage()
+            .instance()
+            .set(&DataKey::FacilityRegistryMajor, &major);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -3242,6 +3287,37 @@ impl AttestationRegistry {
             return Err(Error::InvalidRecordVersion);
         }
         Ok(existing_previous.is_none().then_some(previous_hash))
+    }
+
+    /// Read a dependency's interface major version from its `get_interface()`
+    /// entry point. Fails closed with `IncompatibleDependency` when the
+    /// dependency does not expose a readable interface.
+    fn dependency_major(env: &Env, dependency: &Address) -> Result<u32, Error> {
+        let client = InterfaceProbeClient::new(env, dependency);
+        match client.try_get_interface() {
+            Ok(Ok(interface)) => Ok(interface.version),
+            _ => Err(Error::IncompatibleDependency),
+        }
+    }
+
+    /// Fail closed when `dependency`'s current interface major version does not
+    /// match the major version recorded in `major_key`.
+    fn require_dependency_major(
+        env: &Env,
+        dependency: &Address,
+        major_key: &DataKey,
+    ) -> Result<(), Error> {
+        let expected: u32 = storage::get(env, major_key).unwrap_or(0);
+        let actual = Self::dependency_major(env, dependency)?;
+        if expected == 0 || expected != actual {
+            return Err(Error::IncompatibleDependency);
+        }
+        Ok(())
+    }
+
+    /// Require the shared Guardian role for `account`.
+    fn require_guardian(env: &Env, account: &Address) -> Result<(), Error> {
+        Self::require_role(env, Role::Guardian, account)
     }
 
     /// Resolve a batch by attester, falling back to the legacy root-only key

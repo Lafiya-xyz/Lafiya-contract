@@ -66,6 +66,99 @@ def version_in_range(version_str: str, range_str: str) -> bool:
 REQUIRED_MATRIX_CONTRACTS = ("incentive-pool",)
 
 
+def _interface_major(contract: dict[str, Any]) -> int | None:
+    """Extract the interface major version from a manifest contract entry.
+
+    Accepts either an explicit ``interface_major_version`` field or an
+    ``interface_version`` string of the form ``X.Y.Z`` (or ``X.Y``).
+    Returns None when the manifest does not declare one.
+    """
+    explicit = contract.get("interface_major_version")
+    if explicit is not None:
+        return int(explicit)
+    version_str = contract.get("interface_version")
+    if version_str is None:
+        return None
+    m = re.match(r"^(\d+)", str(version_str))
+    if not m:
+        raise ValueError(f"unsupported interface_version syntax: {version_str!r}")
+    return int(m.group(1))
+
+
+def _required_major(dep: dict[str, Any]) -> int | None:
+    """Extract the interface major version a dependent requires of a dependency.
+
+    Accepts ``interface_major_version``, ``required_interface_major_version``,
+    or a ``required_interface_version`` string (``X.Y.Z`` / ``X.Y``).
+    Returns None when the dependent does not pin a major version.
+    """
+    for key in ("interface_major_version", "required_interface_major_version"):
+        value = dep.get(key)
+        if value is not None:
+            return int(value)
+    version_str = dep.get("required_interface_version")
+    if version_str is None:
+        return None
+    m = re.match(r"^(\d+)", str(version_str))
+    if not m:
+        raise ValueError(f"unsupported required_interface_version syntax: {version_str!r}")
+    return int(m.group(1))
+
+
+def check_dependency_graph(manifest: dict[str, Any]) -> list[str]:
+    """Validate the manifest's declared dependency graph.
+
+    For every contract that declares ``dependencies``, each dependency edge
+    must name a contract present in the manifest, and the dependency's
+    interface major version must match the major version the dependent
+    requires. Any mismatch is reported as an incompatible edge.
+    """
+    errors: list[str] = []
+    contracts_by_name = {c["name"]: c for c in manifest.get("contracts", [])}
+
+    for contract in manifest.get("contracts", []):
+        dependent_name = contract["name"]
+        dependencies = contract.get("dependencies") or []
+        for dep in dependencies:
+            if isinstance(dep, str):
+                dep_name, dep_req = dep, {}
+            else:
+                dep_name = dep.get("name") or dep.get("contract")
+                dep_req = dep
+            if not dep_name:
+                errors.append(
+                    f"{dependent_name}: dependency entry missing a contract name"
+                )
+                continue
+
+            target = contracts_by_name.get(dep_name)
+            if target is None:
+                errors.append(
+                    f"{dependent_name} -> {dep_name}: dependency not present in manifest"
+                )
+                continue
+
+            required_major = _required_major(dep_req)
+            if required_major is None:
+                continue
+
+            actual_major = _interface_major(target)
+            if actual_major is None:
+                errors.append(
+                    f"{dependent_name} -> {dep_name}: dependent requires interface major "
+                    f"{required_major}, but manifest declares no interface version for "
+                    f"{dep_name}"
+                )
+            elif actual_major != required_major:
+                errors.append(
+                    f"{dependent_name} -> {dep_name}: incompatible dependency edge — "
+                    f"dependent requires interface major {required_major}, "
+                    f"manifest has {actual_major}"
+                )
+
+    return errors
+
+
 def check(manifest: dict[str, Any], requirements: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     contracts_by_name = {c["name"]: c for c in manifest.get("contracts", [])}
@@ -76,6 +169,8 @@ def check(manifest: dict[str, Any], requirements: dict[str, Any]) -> list[str]:
     for contract_name in REQUIRED_MATRIX_CONTRACTS:
         if contract_name not in matrix_contracts:
             errors.append(f"{contract_name}: missing from manifest compatibility matrix")
+
+    errors.extend(check_dependency_graph(manifest))
 
     for contract_name, req in requirements.get("contracts", {}).items():
         contract = contracts_by_name.get(contract_name)

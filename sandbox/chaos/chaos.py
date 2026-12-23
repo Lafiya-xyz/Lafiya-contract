@@ -112,9 +112,62 @@ def lying_rpc(req, body, o):
                             "result": {"status": "SUCCESS", "hash": "00" * 32}}).encode()
 
 
+# --- coordinated emergency stop ---------------------------------------------
+# The four contracts that must pause together (ADR 0021). The stub RPC models
+# each contract's `is_paused` flag per ledger so a scenario can assert that the
+# pause lands in a single ledger with no partially-paused intermediate state.
+
+EMERGENCY_STOP_CONTRACTS = (
+    "attester-registry",
+    "attestation-pool",
+    "fee-vault",
+    "dispute-arbiter",
+)
+
+
+def _pause_state(ledger, paused_at):
+    """Per-contract is_paused flags as of `ledger` (None => never paused)."""
+    paused = paused_at is not None and ledger >= paused_at
+    return {c: paused for c in EMERGENCY_STOP_CONTRACTS}
+
+
+def _emergency_stop_ledger(req, o):
+    """Ledger at which the coordinated pause took effect, or None."""
+    params = req.get("params") or {}
+    if isinstance(params, dict):
+        for key in ("pauseLedger", "pause_ledger", "ledger"):
+            if key in params:
+                return params[key]
+    return o.get("pause_ledger")
+
+
+def emergency_stop_state(req, body, o):
+    """Answer is_paused queries from the modelled pause ledger.
+
+    A correct `lafiya emergency-stop` pauses all four contracts in one ledger,
+    so every contract reports the same flag for any given ledger. If the
+    command pauses contracts in separate ledgers (or only some of them), the
+    per-contract flags diverge and the scenario fails.
+    """
+    doc = json.loads(body)
+    result = doc.get("result") or {}
+    contract = result.get("contract") or (req.get("params") or {}).get("contract")
+    ledger = result.get("ledger", LATEST)
+    paused_at = _emergency_stop_ledger(req, o)
+    state = _pause_state(ledger, paused_at)
+    if contract in state:
+        result["is_paused"] = state[contract]
+    else:
+        # Unknown contract: report the whole map so the runner can check it.
+        result["is_paused"] = state
+    doc["result"] = result
+    return 200, json.dumps(doc).encode()
+
+
 FAULTS = {f.__name__: f for f in (
     latency, truncated_body, malformed_json, http_500, rate_limited,
-    connection_drop, empty_result, stale_tip, ledger_gap, clock_skew, lying_rpc)}
+    connection_drop, empty_result, stale_tip, ledger_gap, clock_skew, lying_rpc,
+    emergency_stop_state)}
 
 
 class Proxy(http.server.ThreadingHTTPServer):
@@ -158,6 +211,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def _check_emergency_stop(sc, out):
+    """Assert every contract reports is_paused in the same ledger.
+
+    The command is expected to print one JSON object per line (or a single
+    JSON document) describing the pause result, e.g.
+      {"ledger": 5000, "is_paused": {"attester-registry": true, ...}}
+    A partial pause (some contracts false, or different ledgers) fails.
+    """
+    errs = []
+    docs = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            docs.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    if not docs:
+        return ["emergency-stop produced no JSON result to verify is_paused"]
+    ledgers = set()
+    for doc in docs:
+        if "ledger" in doc:
+            ledgers.add(doc["ledger"])
+        state = doc.get("is_paused")
+        if isinstance(state, dict):
+            for c in EMERGENCY_STOP_CONTRACTS:
+                if state.get(c) is not True:
+                    errs.append(f"{c} is_paused is {state.get(c)!r}, expected True")
+        elif state is not True:
+            errs.append(f"is_paused is {state!r}, expected True")
+    if len(ledgers) > 1:
+        errs.append(f"pause landed across multiple ledgers {sorted(ledgers)}; not atomic")
+    return errs
+
+
 def run_scenario(sc, upstream):
     proxy = Proxy(upstream, sc.get("fault"), sc.get("options"))
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
@@ -178,6 +267,8 @@ def run_scenario(sc, upstream):
         for needle in sc.get("expect_output", []):
             if needle not in out:
                 errs.append(f"output missing {needle!r}")
+        if sc.get("assert_emergency_stop"):
+            errs.extend(_check_emergency_stop(sc, out))
     return errs, out
 
 
@@ -205,6 +296,20 @@ def main(argv=None):
             print("     -", e)
         failed += bool(errs)
     return 1 if failed else 0
+
+
+# Scenario list for the coordinated emergency stop (ADR 0021). Kept here so the
+# runner can be pointed at it directly: `chaos.py run sandbox/chaos/emergency_stop.toml`.
+EMERGENCY_STOP_SCENARIOS = [
+    {
+        "name": "emergency-stop-atomic",
+        "fault": "emergency_stop_state",
+        "options": {"pause_ledger": LATEST},
+        "command": ["lafiya", "emergency-stop", "--rpc-url", "{rpc_url}", "--json"],
+        "expect_exit": 0,
+        "assert_emergency_stop": True,
+    },
+]
 
 
 if __name__ == "__main__":

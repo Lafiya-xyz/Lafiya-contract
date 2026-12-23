@@ -221,6 +221,101 @@ fn set_attester_registry_by_non_admin_fails() {
     assert!(client.try_set_attester_registry(&new_registry).is_err());
 }
 
+// ───────────────────────── Interface version negotiation ─────────────────────────
+
+#[test]
+fn set_attester_registry_records_dependency_major_version() {
+    let (env, client, attester_registry, admin) = setup();
+    let expected_major = attester_registry.get_interface().interface_version;
+
+    assert_eq!(
+        client.get_attester_registry_interface_version(),
+        Some(expected_major)
+    );
+
+    let new_registry = env.register(attester_registry::AttesterRegistry, (admin,));
+    client.set_attester_registry(&new_registry);
+    assert_eq!(
+        client.get_attester_registry_interface_version(),
+        Some(expected_major)
+    );
+}
+
+#[test]
+fn incompatible_attester_registry_major_fails_closed_until_refreshed() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let record_hash = hash(&env, 200);
+    attest_with_consent(&env, &client, &attester, &record_hash);
+
+    // Simulate the dependency being upgraded to an incompatible major version.
+    let incompatible_major = client.get_attester_registry_interface_version().unwrap() + 1;
+    env.as_contract(&attester_registry.address, || {
+        env.storage()
+            .instance()
+            .set(&attester_registry::DataKey::InterfaceVersion, &incompatible_major);
+    });
+
+    assert_eq!(
+        client.try_attest(
+            &attester,
+            &Address::generate(&env),
+            &hash(&env, 201)
+        ),
+        Err(Ok(Error::IncompatibleDependency))
+    );
+    assert_eq!(
+        client.try_is_verified(&record_hash),
+        Err(Ok(Error::IncompatibleDependency))
+    );
+
+    // Refreshing re-reads the dependency and records the new major version.
+    client.refresh_dependencies();
+    assert_eq!(
+        client.get_attester_registry_interface_version(),
+        Some(incompatible_major)
+    );
+    assert!(client.is_verified(&record_hash));
+}
+
+#[test]
+fn refresh_dependencies_requires_admin() {
+    let (env, client, _attester_registry, _admin) = setup();
+    let outsider = Address::generate(&env);
+
+    env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &outsider,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "refresh_dependencies",
+            args: ().into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(client.try_refresh_dependencies().is_err());
+}
+
+#[test]
+fn coordinated_pause_authorizes_through_shared_guardian_role() {
+    let (env, client, attester_registry, admin) = setup();
+    let guardian = Address::generate(&env);
+    client.grant_role(&Role::Guardian, &guardian);
+    attester_registry.grant_role(&attester_registry::Role::Guardian, &guardian);
+
+    // A single guardian identity is recognized by both contracts.
+    client.pause(&guardian);
+    attester_registry.pause(&guardian);
+
+    assert!(client.is_paused());
+    assert!(attester_registry.is_paused());
+
+    client.unpause();
+    attester_registry.unpause();
+    assert!(!client.is_paused());
+    assert!(!attester_registry.is_paused());
+    assert!(client.has_role(&Role::Guardian, &admin));
+}
+
 // ───────────────────────── Consent and attest ─────────────────────────
 
 #[test]

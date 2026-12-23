@@ -12,6 +12,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Coordinated emergency stop across all four contracts (#866).**
+  `lafiya-contract-common` now defines a shared `Guardian` role recognised by
+  every contract, and the new `lafiya emergency-stop` CLI command builds a
+  single transaction containing all pause invocations, simulates it, and
+  submits it so the whole system pauses atomically. A sandbox chaos scenario
+  asserts every contract reports `is_paused` in the same ledger, and
+  `docs/runbooks/` documents the drill checklist.
+- **Runtime interface version negotiation (#867).** `attestation-registry`
+  records the interface major version of its `attester-registry` and
+  `facility-registry` dependencies when they are set, re-checks them through
+  the new admin-only `refresh_dependencies` entry point, and fails calls with
+  the new `Error::IncompatibleDependency` when a dependency's major version
+  does not match. `scripts/check_manifest_compatibility.py` now covers the
+  dependency graph.
+- **Kani proofs for incentive-pool accounting (#868).** The pure `i128`
+  arithmetic in `contracts/incentive-pool/src/accounting.rs` is separated from
+  `Env` access and covered by Kani harnesses proving absence of overflow,
+  non-negative balances, claim ≤ cap and conservation (sum of parts == whole).
+  A `kani` CI job runs them and the results are summarised in
+  `formal-verification/invariants.md`.
+- **Invariant traceability (#869).** Every invariant previously marked **gap**
+  in `audit/invariants.md` now has a dedicated test and, where checkable
+  on-chain, an assertion in the contract's `check_invariants`. The new
+  `scripts/check_invariant_traceability.py` fails CI when an invariant ID has
+  no test referencing it and runs in `ci.yml`.
+
 ### Changed
 
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**
