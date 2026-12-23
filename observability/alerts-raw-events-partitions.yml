@@ -1,0 +1,30 @@
+groups:
+  - name: lafiya-indexer-partitions
+    interval: 60s
+    rules:
+      - alert: LafiyaRawEventsPartitionHeadroomLow
+        expr: lafiya_indexer_raw_events_partition_headroom_periods < 2
+        for: 15m
+        labels:
+          severity: warning
+          component: lafiya-indexer
+        annotations:
+          summary: "Low raw_events partition headroom ({{ $value }} periods)"
+          description: >-
+            Fewer than 2 future raw_events partitions are attached ahead of the
+            current ingestion checkpoint. Check the partition maintenance loop
+            and Postgres DDL permissions before ingestion reaches the end of the
+            latest partition.
+
+      - alert: LafiyaRawEventsPartitionHeadroomCritical
+        expr: lafiya_indexer_raw_events_partition_headroom_periods < 1
+        for: 5m
+        labels:
+          severity: critical
+          component: lafiya-indexer
+        annotations:
+          summary: "Critical raw_events partition headroom ({{ $value }} periods)"
+          description: >-
+            No future raw_events partitions are attached ahead of the current
+            ingestion checkpoint. Inserts will fail once the ledger crosses the
+            current partition boundary.
