@@ -8,6 +8,10 @@ on:
       - "verification/tla/**"
       - "contracts/**"
       - ".github/workflows/tla.yml"
+  schedule:
+    # Nightly trace validation against the model (03:17 UTC).
+    - cron: "17 3 * * *"
+  workflow_dispatch:
 
 jobs:
   tlc:
@@ -38,6 +42,18 @@ jobs:
         run: verification/tla/gen-traces.sh
       - name: Validate traces against AttestationLifecycle spec
         run: verification/tla/run-trace-validation.sh
+      - name: Negative check — deliberately mismatched model must fail validation
+        run: |
+          set -euo pipefail
+          # Apply a deliberate mismatch to the model and assert that trace
+          # validation rejects the corpus. A passing validation here means the
+          # trace validator is not actually checking the model.
+          verification/tla/run-trace-validation.sh --apply-mismatch
+          if verification/tla/run-trace-validation.sh; then
+            echo "::error::Trace validation passed against a deliberately mismatched model"
+            exit 1
+          fi
+          echo "Negative check passed: mismatched model was rejected."
       - name: Upload trace corpus and validation output
         if: always()
         uses: actions/upload-artifact@v4

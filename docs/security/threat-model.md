@@ -22,8 +22,13 @@ and distribution) are modelled in the
 [off-chain threat model](threat-model-offchain.md).
 
 Issue links point to [Lafiya-xyz/Lafiya-contract](https://github.com/Lafiya-xyz/Lafiya-contract/issues).
-There is no security traceability registry yet. [#380](https://github.com/Lafiya-xyz/Lafiya-contract/issues/380)
-will map each leaf below to a regression test.
+
+Every threat in §4 carries a stable ID (`TB<n>-<STRIDE>-<n>`), a mitigation
+reference, and the test(s) that enforce it. `scripts/check_threat_traceability.py`
+parses the tables below and fails when a threat has no mitigation reference or
+no enforcing test, so the mapping is checked in CI rather than maintained by
+hand. When you add a threat, add its ID, mitigation and test in the same PR.
+=======
 
 ## 1. Assets
 
@@ -59,47 +64,68 @@ will map each leaf below to a regression test.
 
 ```mermaid
 flowchart LR
-    subgraph Field["TB1: field device (CHW)"]
+    subgraph Field["TB1: wallet / field device (CHW)"]
         CHW["CHW app + attester key"]
+        WAL["wallet (signing, consent token)"]
     end
     subgraph Ops["TB2: operator workstation"]
         CLI["lafiya-cli / scripts + config/networks.toml"]
         MS["multisig signers"]
     end
-    subgraph Relay["TB3: relayer (planned)"]
+    subgraph Relay["TB3: relayer / fee sponsor"]
         R["relayer / fee sponsor"]
     end
     subgraph RPCB["TB4: RPC providers"]
         RPC["Soroban RPC (failover list)"]
     end
-    subgraph Chain["TB5: Stellar ledger"]
+    subgraph Chain["TB5: Stellar ledger (contracts)"]
         MSA["multisig-account"]
         AR["attester-registry"]
         ATT["attestation-registry"]
+        POOL["incentive-pool"]
+        FAC["facility-registry"]
+        MERK["merkle-batch / status-list"]
     end
     subgraph Read["TB6: read side"]
         IDX["indexer / watchdog"]
         WEB["lafiya-web + TS bindings"]
         RESP["responder (QR scan)"]
     end
-    CI["TB7: CI / release pipeline"]
+    subgraph Ver["TB7: verifier"]
+        VER["verifier SDK / offline receipt"]
+    end
+    CI["TB8: CI / release pipeline"]
 
     CHW -- "signed attest(record_hash)" --> R
+    WAL -- "consent token" --> R
     CHW -. "direct submit" .-> RPC
     R --> RPC
     CLI -- "admin txs" --> MS --> RPC
     RPC --> MSA -- "__check_auth" --> AR
     RPC --> ATT -- "is_attester (cross-contract)" --> AR
+    RPC --> ATT -- "facility check" --> FAC
+    RPC --> POOL -- "active attestation" --> ATT
+    RPC --> MERK -- "batch root / status list" --> ATT
     ATT -- "events" --> IDX
     AR -- "events" --> IDX
+    POOL -- "events" --> IDX
+    MERK -- "events" --> IDX
     RPC -- "get_attestation" --> WEB --> RESP
+    RPC -- "get_attestation" --> VER
+    IDX -- "indexed views" --> VER
     CI -- "wasm, bindings, manifest" --> CLI
     CI -- "bindings" --> WEB
+    CI -- "bindings" --> VER
 ```
 
 Every arrow that crosses a TB box is a trust boundary. The only boundary
 enforced **on-chain** is TB5 (Soroban `require_auth` plus `__check_auth`).
-Everything else relies on off-chain controls.
+Everything else relies on off-chain controls. The STRIDE tables in §4 are
+organised by these boundaries: TB1 (wallet/field device), TB2 (operator
+workstation), TB3 (relayer), TB4 (RPC), TB5 (contracts), TB6 (indexer/read
+side) and TB7 (verifier). TB8 (CI/release) is covered in the bindings and
+release pipeline table.
+=======
 
 ## 4. STRIDE per component
 

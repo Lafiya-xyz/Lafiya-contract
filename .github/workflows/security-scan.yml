@@ -105,6 +105,39 @@ jobs:
           sarif_file: semgrep.sarif
           category: semgrep
 
+  supply-chain:
+    name: Supply chain (cargo-deny + cargo-vet)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_DENY_VERSION: 0.16.4
+      CARGO_VET_VERSION: 0.10.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install cargo-deny (pinned)
+        run: cargo install --locked --version "${CARGO_DENY_VERSION}" cargo-deny
+      - name: Install cargo-vet (pinned)
+        run: cargo install --locked --version "${CARGO_VET_VERSION}" cargo-vet
+      - name: cargo-deny (licenses, bans, duplicates, advisories)
+        run: cargo deny --all-features --manifest-path Cargo.toml check
+      - name: cargo-vet (fail on new unaudited crates)
+        run: cargo vet --locked
+      - name: Contract Wasm dependency graph check
+        run: |
+          set -euo pipefail
+          for manifest in contracts/*/Cargo.toml; do
+            echo "::group::cargo-deny ${manifest}"
+            cargo deny --manifest-path "${manifest}" check bans licenses advisories
+            echo "::endgroup::"
+          done
+
   gitleaks:
     name: gitleaks
     runs-on: ubuntu-latest

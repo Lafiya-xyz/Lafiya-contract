@@ -3,6 +3,253 @@ extern crate std;
 use super::*;
 use soroban_sdk::testutils::{Address as _, Events as _};
 use soroban_sdk::{Env, Event, IntoVal, String};
+use std::io::Write as _;
+
+/// Environment variable naming the file that receives TLA+ action traces.
+///
+/// When unset (the default) trace emission is a no-op, so ordinary test runs
+/// are unaffected. When set, every recorded action is appended as one JSON
+/// object per line, suitable for the trace-validation spec in
+/// `verification/tla/`.
+const TRACE_ENV_VAR: &str = "LAFIYA_TLA_TRACE";
+
+/// Appends one JSON object describing a state-changing action to the trace
+/// file named by `LAFIYA_TLA_TRACE`, if that variable is set.
+///
+/// `action` is the TLA+ action name (e.g. `"AddAttester"`), `args` is a JSON
+/// object literal of the action's relevant arguments, and `state` is a JSON
+/// object literal describing the resulting state. The line is written as
+/// `{"action":<action>,"args":<args>,"state":<state>}`.
+fn emit_trace(action: &str, args: &str, state: &str) {
+    let Ok(path) = std::env::var(TRACE_ENV_VAR) else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    let line = std::format!("{{\"action\":\"{action}\",\"args\":{args},\"state\":{state}}}\n");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .expect("failed to open TLA+ trace file");
+    file.write_all(line.as_bytes())
+        .expect("failed to write TLA+ trace line");
+}
+
+/// JSON-encodes a Soroban `String` value as a quoted string.
+fn trace_str(value: &String) -> std::string::String {
+    let mut out = std::string::String::from("\"");
+    for byte in value.to_string().as_bytes() {
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            other => out.push(other as char),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// JSON-encodes an optional Soroban `String` value.
+fn trace_opt_str(value: &Option<String>) -> std::string::String {
+    match value {
+        Some(v) => trace_str(v),
+        None => std::string::String::from("null"),
+    }
+}
+
+/// JSON-encodes an optional `u64` value.
+fn trace_opt_u64(value: &Option<u64>) -> std::string::String {
+    match value {
+        Some(v) => std::format!("{v}"),
+        None => std::string::String::from("null"),
+    }
+}
+
+/// JSON-encodes an optional 32-byte hash as a hex string.
+fn trace_opt_hash(value: &Option<BytesN<32>>) -> std::string::String {
+    match value {
+        Some(v) => {
+            let bytes = v.to_array();
+            let mut out = std::string::String::from("\"");
+            for byte in bytes {
+                out.push_str(&std::format!("{byte:02x}"));
+            }
+            out.push('"');
+            out
+        }
+        None => std::string::String::from("null"),
+    }
+}
+
+/// JSON-encodes an `AttesterStatusKind` as its TLA+ variant name.
+fn trace_status_kind(kind: &AttesterStatusKind) -> &'static str {
+    match kind {
+        AttesterStatusKind::Active => "Active",
+        AttesterStatusKind::Suspended => "Suspended",
+        AttesterStatusKind::NotYetValid => "NotYetValid",
+        AttesterStatusKind::Expired => "Expired",
+    }
+}
+
+/// JSON-encodes the observable post-state of `attester` for trace validation.
+fn trace_attester_state(
+    env: &Env,
+    client: &AttesterRegistryClient,
+    attester: &Address,
+) -> std::string::String {
+    let count = client.get_attester_count();
+    let seq = last_seq(env, &client.address);
+    match client.get_attester_status(attester) {
+        Some(status) => {
+            let info = status.info;
+            std::format!(
+                "{{\"attester\":\"{attester}\",\"status\":\"{}\",\"suspended\":{},\"region\":{},\"license_hash\":{},\"valid_from\":{},\"valid_until\":{},\"count\":{count},\"seq\":{seq}}}",
+                trace_status_kind(&status.status),
+                info.suspended,
+                trace_opt_str(&info.region),
+                trace_opt_hash(&info.license_hash),
+                trace_opt_u64(&info.valid_from),
+                trace_opt_u64(&info.valid_until),
+            )
+        }
+        None => std::format!(
+            "{{\"attester\":\"{attester}\",\"status\":\"Absent\",\"suspended\":false,\"region\":null,\"license_hash\":null,\"valid_from\":null,\"valid_until\":null,\"count\":{count},\"seq\":{seq}}}"
+        ),
+    }
+}
+
+/// Records an `AddAttester` action and the resulting state of `attester`.
+fn trace_add_attester(
+    env: &Env,
+    client: &AttesterRegistryClient,
+    attester: &Address,
+) {
+    let args = std::format!("{{\"attester\":\"{attester}\"}}");
+    let state = trace_attester_state(env, client, attester);
+    emit_trace("AddAttester", &args, &state);
+}
+
+/// Records an `AddAttesterWithInfo` action and the resulting state.
+fn trace_add_attester_with_info(
+    env: &Env,
+    client: &AttesterRegistryClient,
+    attester: &Address,
+    license_hash: &Option<BytesN<32>>,
+    region: &Option<String>,
+    valid_from: &Option<u64>,
+    valid_until: &Option<u64>,
+) {
+    let args = std::format!(
+        "{{\"attester\":\"{attester}\",\"license_hash\":{},\"region\":{},\"valid_from\":{},\"valid_until\":{}}}",
+        trace_opt_hash(license_hash),
+        trace_opt_str(region),
+        trace_opt_u64(valid_from),
+        trace_opt_u64(valid_until),
+    );
+    let state = trace_attester_state(env, client, attester);
+    emit_trace("AddAttesterWithInfo", &args, &state);
+}
+
+/// Records a `RemoveAttester` action and the resulting state.
+fn trace_remove_attester(
+    env: &Env,
+    client: &AttesterRegistryClient,
+    attester: &Address,
+) {
+    let args = std::format!("{{\"attester\":\"{attester}\"}}");
+    let state = trace_attester_state(env, client, attester);
+    emit_trace("RemoveAttester", &args, &state);
+}
+
+/// Records a `RevokeAttester` action and the resulting state.
+fn trace_revoke_attester(
+    env: &Env,
+    client: &AttesterRegistryClient,
+    attester: &Address,
+) {
+    let args = std::format!("{{\"attester\":\"{attester}\"}}");
+    let state = trace_attester_state(env, client, attester);
+    emit_trace("RevokeAttester", &args, &state);
+}
+
+/// Records a `SuspendAttester` action and the resulting state.
+fn trace_suspend_attester(
+    env: &Env,
+    client: &AttesterRegistryClient,
+    attester: &Address,
+) {
+    let args = std::format!("{{\"attester\":\"{attester}\"}}");
+    let state = trace_attester_state(env, client, attester);
+    emit_trace("SuspendAttester", &args, &state);
+}
+
+/// Records a `ReinstateAttester` action and the resulting state.
+fn trace_reinstate_attester(
+    env: &Env,
+    client: &AttesterRegistryClient,
+    attester: &Address,
+) {
+    let args = std::format!("{{\"attester\":\"{attester}\"}}");
+    let state = trace_attester_state(env, client, attester);
+    emit_trace("ReinstateAttester", &args, &state);
+}
+
+/// Records an `UpdateAttesterInfo` action and the resulting state.
+fn trace_update_attester_info(
+    env: &Env,
+    client: &AttesterRegistryClient,
+    attester: &Address,
+    license_hash: &Option<BytesN<32>>,
+    region: &Option<String>,
+    valid_from: &Option<u64>,
+    valid_until: &Option<u64>,
+) {
+    let args = std::format!(
+        "{{\"attester\":\"{attester}\",\"license_hash\":{},\"region\":{},\"valid_from\":{},\"valid_until\":{}}}",
+        trace_opt_hash(license_hash),
+        trace_opt_str(region),
+        trace_opt_u64(valid_from),
+        trace_opt_u64(valid_until),
+    );
+    let state = trace_attester_state(env, client, attester);
+    emit_trace("UpdateAttesterInfo", &args, &state);
+}
+
+/// Records a `SetProbation` action and the resulting state.
+fn trace_set_probation(
+    env: &Env,
+    client: &AttesterRegistryClient,
+    attester: &Address,
+    on_probation: bool,
+) {
+    let args = std::format!("{{\"attester\":\"{attester}\",\"on_probation\":{on_probation}}}");
+    let state = trace_attester_state(env, client, attester);
+    emit_trace("SetProbation", &args, &state);
+}
+
+/// Records a `RotateAttester` action and the resulting states of both the old
+/// and new attester addresses.
+fn trace_rotate_attester(
+    env: &Env,
+    client: &AttesterRegistryClient,
+    old_attester: &Address,
+    new_attester: &Address,
+) {
+    let args = std::format!(
+        "{{\"old_attester\":\"{old_attester}\",\"new_attester\":\"{new_attester}\"}}"
+    );
+    let state = std::format!(
+        "{{\"old\":{},\"new\":{}}}",
+        trace_attester_state(env, client, old_attester),
+        trace_attester_state(env, client, new_attester),
+    );
+    emit_trace("RotateAttester", &args, &state);
+}
 
 fn setup() -> (Env, AttesterRegistryClient<'static>, Address) {
     let system = lafiya_test_utils::SystemBuilder::new().with_attester_registry().build();
@@ -101,6 +348,7 @@ fn add_attester_allowlists_and_emits_event() {
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
 
     assert_eq!(
         env.auths(),
@@ -149,6 +397,7 @@ fn remove_attester_revokes_allowlisting() {
         schema_version: EVENT_SCHEMA_VERSION,
     };
     client.remove_attester(&admin, &attester);
+    trace_remove_attester(&env, &client, &attester);
     assert_eq!(
         env.events().all(),
         std::vec![expected_event.to_xdr(&env, &client.address)],
@@ -156,6 +405,7 @@ fn remove_attester_revokes_allowlisting() {
     assert!(!client.is_attester(&attester));
 
     client.remove_attester(&admin, &attester);
+    trace_remove_attester(&env, &client, &attester);
     assert!(env.events().all().events().is_empty());
 }
 
@@ -183,6 +433,7 @@ fn attester_can_revoke_own_key_and_emits_event() {
     assert_eq!(client.get_attester_count(), 1);
 
     client.revoke_attester(&attester);
+    trace_revoke_attester(&env, &client, &attester);
     assert_eq!(
         env.events().all(),
         std::vec![AttesterRevoked {
@@ -205,7 +456,9 @@ fn revoking_unknown_or_already_revoked_attester_is_idempotent() {
 
     let attester = Address::generate(&env);
     client.revoke_attester(&attester);
+    trace_revoke_attester(&env, &client, &attester);
     client.revoke_attester(&attester);
+    trace_revoke_attester(&env, &client, &attester);
 
     assert_eq!(
         env.events().all(),
@@ -225,9 +478,11 @@ fn attester_can_revoke_own_key_while_paused() {
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
     client.pause(&admin);
 
     client.revoke_attester(&attester);
+    trace_revoke_attester(&env, &client, &attester);
 
     assert!(!client.is_attester(&attester));
     assert_eq!(client.get_attester_count(), 0);
@@ -475,8 +730,18 @@ fn re_adding_existing_attester_preserves_info_and_emits_no_added_event() {
         &None,
         &None,
     );
+    trace_add_attester_with_info(
+        &env,
+        &client,
+        &attester,
+        &Some(original_hash.clone()),
+        &Some(original_region.clone()),
+        &None,
+        &None,
+    );
 
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
     assert_eq!(
         client.get_attester_info(&attester),
         Some(AttesterInfo {
@@ -497,6 +762,15 @@ fn re_adding_existing_attester_preserves_info_and_emits_no_added_event() {
     let replacement_region = String::from_str(&env, "NG-EA");
     client.add_attester_with_info(
         &admin,
+        &attester,
+        &Some(replacement_hash.clone()),
+        &Some(replacement_region.clone()),
+        &None,
+        &None,
+    );
+    trace_add_attester_with_info(
+        &env,
+        &client,
         &attester,
         &Some(replacement_hash),
         &Some(replacement_region),
@@ -546,7 +820,9 @@ fn update_attester_info_on_removed_attester_fails() {
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
     client.remove_attester(&admin, &attester);
+    trace_remove_attester(&env, &client, &attester);
 
     let result = client.try_update_attester_info(&admin, &attester, &None, &None, &None, &None);
     assert_eq!(result, Err(Ok(Error::AttesterNotFound)));
@@ -562,6 +838,15 @@ fn update_attester_info_updates_metadata_and_emits_distinct_event() {
     let initial_region = String::from_str(&env, "NG-WE");
     client.add_attester_with_info(
         &admin,
+        &attester,
+        &Some(initial_hash.clone()),
+        &Some(initial_region.clone()),
+        &None,
+        &None,
+    );
+    trace_add_attester_with_info(
+        &env,
+        &client,
         &attester,
         &Some(initial_hash),
         &Some(initial_region),
@@ -587,6 +872,15 @@ fn update_attester_info_updates_metadata_and_emits_distinct_event() {
     let updated_region = String::from_str(&env, "NG-EA");
     client.update_attester_info(
         &admin,
+        &attester,
+        &Some(updated_hash.clone()),
+        &Some(updated_region.clone()),
+        &Some(100),
+        &Some(200),
+    );
+    trace_update_attester_info(
+        &env,
+        &client,
         &attester,
         &Some(updated_hash.clone()),
         &Some(updated_region.clone()),
@@ -660,6 +954,7 @@ fn update_attester_info_while_paused_fails() {
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
     client.pause(&admin);
 
     let result = client.try_update_attester_info(&admin, &attester, &None, &None, &None, &None);
@@ -682,7 +977,9 @@ fn get_attester_status_for_removed_attester_is_none() {
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
     client.remove_attester(&admin, &attester);
+    trace_remove_attester(&env, &client, &attester);
 
     assert_eq!(client.get_attester_status(&attester), None);
 }
@@ -750,6 +1047,15 @@ fn get_attester_status_reports_metadata_and_suspension_consistently() {
         &Some(0),
         &Some(1),
     );
+    trace_add_attester_with_info(
+        &env,
+        &client,
+        &attester,
+        &Some(license_hash.clone()),
+        &Some(region.clone()),
+        &Some(0),
+        &Some(1),
+    );
 
     assert_eq!(
         client.get_attester_status(&attester),
@@ -775,6 +1081,7 @@ fn get_attester_status_reports_metadata_and_suspension_consistently() {
     assert!(client.is_attester(&attester));
 
     client.suspend_attester(&admin, &attester);
+    trace_suspend_attester(&env, &client, &attester);
     assert_eq!(
         client.get_attester_status(&attester),
         Some(AttesterStatus {
@@ -799,6 +1106,7 @@ fn get_attester_status_reports_metadata_and_suspension_consistently() {
     assert!(!client.is_attester(&attester));
 
     client.reinstate_attester(&admin, &attester);
+    trace_reinstate_attester(&env, &client, &attester);
     assert_eq!(
         client.get_attester_status(&attester),
         Some(AttesterStatus {
@@ -1219,11 +1527,21 @@ fn get_identity_key_is_stable_across_attester_rotation() {
 
     let old_attester = Address::generate(&env);
     let license_hash = BytesN::from_array(&env, &[7u8; 32]);
+    let region = String::from_str(&env, "NG-LA");
     client.add_attester_with_info(
         &admin,
         &old_attester,
         &Some(license_hash.clone()),
-        &Some(String::from_str(&env, "NG-LA")),
+        &Some(region.clone()),
+        &None,
+        &None,
+    );
+    trace_add_attester_with_info(
+        &env,
+        &client,
+        &old_attester,
+        &Some(license_hash),
+        &Some(region),
         &None,
         &None,
     );
@@ -1231,6 +1549,7 @@ fn get_identity_key_is_stable_across_attester_rotation() {
 
     let new_attester = Address::generate(&env);
     client.rotate_attester(&admin, &old_attester, &new_attester);
+    trace_rotate_attester(&env, &client, &old_attester, &new_attester);
 
     // The rotated address resolves to the same identity key, so cumulative
     // per-identity totals carry over across rotations.
@@ -1457,6 +1776,7 @@ fn rotate_attester_clears_session_keys() {
 
     let new_attester = Address::generate(&env);
     client.rotate_attester(&admin, &attester, &new_attester);
+    trace_rotate_attester(&env, &client, &attester, &new_attester);
     assert_eq!(
         client.is_session_valid(&attester, &session_pk, &scope),
         Err(Ok(Error::SessionNotFound))
@@ -1470,6 +1790,7 @@ fn suspend_attester_invalidates_all_sessions_with_constant_writes() {
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
     let scope = Symbol::new(&env, "attest");
     let expires_at = env.ledger().timestamp() + 1_000;
 
@@ -1482,6 +1803,7 @@ fn suspend_attester_invalidates_all_sessions_with_constant_writes() {
 
     // Suspension must invalidate every session without touching each one.
     client.suspend_attester(&admin, &attester);
+    trace_suspend_attester(&env, &client, &attester);
     for session_pk in sessions.iter() {
         assert_eq!(
             client.is_session_valid(&attester, &session_pk, &scope),
@@ -1535,6 +1857,7 @@ fn rotate_attester_invalidates_all_sessions_with_constant_writes() {
 
     let new_attester = Address::generate(&env);
     client.rotate_attester(&admin, &attester, &new_attester);
+    trace_rotate_attester(&env, &client, &attester, &new_attester);
     for session_pk in sessions.iter() {
         assert_eq!(
             client.is_session_valid(&attester, &session_pk, &scope),
@@ -1890,7 +2213,9 @@ fn try_promote_succeeds_when_criteria_are_met() {
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
     client.set_probation(&admin, &attester, &true);
+    trace_set_probation(&env, &client, &attester, true);
 
     // Record enough attestations to satisfy the default policy.
     for _ in 0..client.get_probation_policy().min_attestations {
@@ -1921,7 +2246,9 @@ fn try_promote_refuses_when_attestation_count_is_insufficient() {
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
     client.set_probation(&admin, &attester, &true);
+    trace_set_probation(&env, &client, &attester, true);
 
     let caller = Address::generate(&env);
     assert_eq!(
@@ -1938,7 +2265,9 @@ fn try_promote_refuses_when_an_upheld_dispute_exists() {
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
     client.set_probation(&admin, &attester, &true);
+    trace_set_probation(&env, &client, &attester, true);
     for _ in 0..client.get_probation_policy().min_attestations {
         client.record_attestation(&attester);
     }
@@ -1959,7 +2288,9 @@ fn try_promote_refuses_when_tenure_is_too_short() {
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
     client.set_probation(&admin, &attester, &true);
+    trace_set_probation(&env, &client, &attester, true);
     for _ in 0..client.get_probation_policy().min_attestations {
         client.record_attestation(&attester);
     }
@@ -1985,7 +2316,9 @@ fn admin_can_extend_probation_after_criteria_are_met() {
 
     let attester = Address::generate(&env);
     client.add_attester(&admin, &attester);
+    trace_add_attester(&env, &client, &attester);
     client.set_probation(&admin, &attester, &true);
+    trace_set_probation(&env, &client, &attester, true);
     for _ in 0..client.get_probation_policy().min_attestations {
         client.record_attestation(&attester);
     }
