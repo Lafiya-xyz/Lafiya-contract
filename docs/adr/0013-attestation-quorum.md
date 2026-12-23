@@ -72,6 +72,34 @@ The view **must not** enumerate attester identities, timestamps, or per-attester
 - Co-attestations attached to the old hash do **not** carry over to the new hash. Attesters must re-attest the new hash to satisfy its quorum. This prevents a supersession from silently inheriting quorum from a different (possibly weaker) attestation set.
 - The verification view for a superseded hash returns `state = Superseded` and the frozen counts at time of supersession.
 
+### 6. Policy changes are prospective
+
+A record is judged against the policy in force when it received its **first**
+attestation or co-attestation, not against the live policy.
+
+- That first write stores a `QuorumSnapshot { policy_version, required }` for the
+  record. Every path that attests (`attest`, its versioned, batch and token
+  variants, and `co_attest`) takes the snapshot; later attestations never replace it.
+- `policy_version` is a contract-wide counter, incremented by every
+  `set_quorum_policy` call, including one that removes a policy.
+- `get_quorum_status` evaluates against the snapshot and returns the
+  `policy_version` it used. Before the first attestation there is no snapshot, so it
+  reports the live policy as a preview.
+- Raising a threshold therefore never downgrades an existing record, and lowering or
+  removing one never upgrades it. The verdict can still change through new evidence.
+- `reevaluate_record` (admin) is the only way to move a record to the current policy.
+  It replaces the snapshot and emits `RecordQuorumReevaluated` with the old and new
+  versions, so a verdict change without new evidence is always auditable.
+- `set_record_class` fails with `RecordClassLocked` once a record is attested, since
+  changing the class would otherwise be a way around the snapshot.
+
+Records first attested by a build that did not take snapshots have none, and follow
+the live policy until their next attestation or a `reevaluate_record` call. Call
+`reevaluate_record` on them **before** changing a policy to pin the current verdict.
+
+Live evaluation was rejected because a verifier could see a card go from verified to
+unverified with no new evidence and no record of why.
+
 ## Acceptance criteria mapping
 
 - **Distinct-attester rule enforced; same attester twice is a no-op or error as specified.** → §2: same attester twice is a no-op (idempotent), emits `DuplicateAttesterIgnored`.

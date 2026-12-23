@@ -7,40 +7,75 @@ Every loop over a storage-derived or caller-supplied collection must carry a
 
 | Location | Loop | Bound | Worst case / justification |
 |---|---|---|---|
-| `contracts/attestation-registry/src/lib.rs:925` | `for request in requests.iter() {` | `BATCH_LIMIT` | <=50 requests, one persistent read/write each |
-| `contracts/attestation-registry/src/lib.rs:1024` | `for seq in Self::history_start(sequence)..=sequence {` | `MAX_HISTORY` | <=10 persistent reads |
-| `contracts/attestation-registry/src/lib.rs:1078` | `for seq in Self::history_start(sequence)..=sequence {` | `MAX_HISTORY` | <=10 persistent reads |
-| `contracts/attestation-registry/src/lib.rs:1176` | `for record_hash in record_hashes {` | `ACCEPTED(caller)` | read-only view; caller-supplied length, caller pays, no shared state affected |
-| `contracts/attestation-registry/src/lib.rs:1240` | `for seq in (Self::history_start(sequence)..=sequence).rev() {` | `MAX_HISTORY` | <=10 persistent reads |
-| `contracts/attestation-registry/src/lib.rs:1293` | `for feature in FEATURES {` | `FEATURES` | fixed compile-time array |
-| `contracts/attestation-registry/src/lib.rs:1319` | `for seq in Self::history_start(sequence)..=sequence {` | `MAX_HISTORY` | <=10 persistent reads |
-| `contracts/attestation-registry/src/lib.rs:1347` | `for seq in Self::history_start(sequence)..=sequence {` | `MAX_HISTORY` | <=10 persistent reads |
-| `contracts/attestation-registry/src/lib.rs:1618` | `for seq in (Self::history_start(sequence)..=sequence).rev() {` | `MAX_HISTORY` | <=10 persistent reads |
-| `contracts/attester-registry/src/lib.rs:1030` | `for attester in attesters.iter() {` | `BATCH_LIMIT` | <=40 addresses (<=20 regional), one persistent write each |
-| `contracts/attester-registry/src/lib.rs:1102` | `if attesters.iter().any(\|attester\| {` | `BATCH_LIMIT` | <=40 addresses, in-memory check only |
-| `contracts/attester-registry/src/lib.rs:1114` | `for attester in attesters.iter() {` | `BATCH_LIMIT` | <=40 addresses (<=8 regional), one persistent write each |
-| `contracts/attester-registry/src/lib.rs:1326` | `for sequence in 1..=count {` | `ACCEPTED(admin)` | one entry per admin-authorized status change; no cap, grows with attester lifecycle churn (follow-up: binary search) |
-| `contracts/attester-registry/src/lib.rs:1371` | `for (index, byte) in bytes.iter().enumerate() {` | `LOCAL` | region length checked to 4..=7 bytes on the line above |
-| `contracts/attester-registry/src/lib.rs:1409` | `for feature in FEATURES {` | `FEATURES` | fixed compile-time array |
-| `contracts/multisig-account/src/lib.rs:220` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:259` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:290` | `for signer in legacy_signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:299` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:303` | `for current in sorted.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:337` | `for public_key in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:382` | `for signer in legacy_signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:392` | `for signer in old_signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:409` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:471` | `for (index, signer) in signers.iter().enumerate() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:484` | `for previous in signers.iter().take(index) {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:496` | `for (index, requirement) in role_requirements.iter().enumerate() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:504` | `.any(\|previous\| previous.role == requirement.role)` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:510` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:539` | `for public_key in legacy_signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:560` | `for feature in FEATURES {` | `FEATURES` | fixed compile-time array |
-| `contracts/multisig-account/src/lib.rs:613` | `for index in 0..signatures.len() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:672` | `for config in signer_configs.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:681` | `for requirement in policy.role_requirements.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
-| `contracts/multisig-account/src/lib.rs:684` | `for signer in signer_configs.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/attestation-registry/src/lib.rs:1552` | `for attestation in Self::get_attestation_history(env.clone(), record_hash.clone()).iter() {` | `MAX_HISTORY` | <=10 history entries, one status read each |
+| `contracts/attestation-registry/src/lib.rs:1721` | `for request in requests.iter() {` | `BATCH_LIMIT` | <=50 requests, one persistent read/write each |
+| `contracts/attestation-registry/src/lib.rs:1915` | `for seq in Self::history_start(sequence)..=sequence {` | `MAX_HISTORY` | <=10 persistent reads |
+| `contracts/attestation-registry/src/lib.rs:1963` | `for attester in revoked_attesters.iter() {` | `MAX_HISTORY` | <=10 distinct attesters taken from the history ring, one call each |
+| `contracts/attestation-registry/src/lib.rs:1984` | `for seq in Self::history_start(sequence)..=sequence {` | `MAX_HISTORY` | <=10 persistent reads |
+| `contracts/attestation-registry/src/lib.rs:2094` | `for record_hash in record_hashes {` | `ACCEPTED(caller)` | read-only view; caller-supplied length, caller pays, no shared state affected |
+| `contracts/attestation-registry/src/lib.rs:2159` | `for seq in (Self::history_start(sequence)..=sequence).rev() {` | `MAX_HISTORY` | <=10 persistent reads |
+| `contracts/attestation-registry/src/lib.rs:2413` | `while let Some(hash) = current {` | `MAX_LINEAGE_DEPTH` | <=64 hops, checked first in the body |
+| `contracts/attestation-registry/src/lib.rs:2656` | `for feature in FEATURES {` | `FEATURES` | fixed compile-time array |
+| `contracts/attestation-registry/src/lib.rs:2696` | `for i in 0..ring.len {` | `MAX_HISTORY` | <=10 ring entries, in-memory |
+| `contracts/attestation-registry/src/lib.rs:2974` | `for name in DEPRECATED_READS {` | `DEPRECATED_READS` | fixed compile-time array |
+| `contracts/attestation-registry/src/lib.rs:3062` | `for i in start..len {` | `MAX_HISTORY` | <=10 newest entries, in-memory |
+| `contracts/attestation-registry/src/lib.rs:3073` | `for _ in 0..MAX_HISTORY {` | `MAX_HISTORY` | 10 placeholder entries, in-memory |
+| `contracts/attestation-registry/src/lib.rs:3106` | `for i in 0..ring.len {` | `MAX_HISTORY` | <=10 ring entries, in-memory |
+| `contracts/attestation-registry/src/lib.rs:3141` | `for seq in (Self::history_start(sequence)..=sequence).rev() {` | `MAX_HISTORY` | <=10 persistent reads |
+| `contracts/attestation-registry/src/lib.rs:3466` | `for i in 0..ring.len {` | `MAX_HISTORY` | <=10 ring entries, in-memory |
+| `contracts/attester-registry/src/bond.rs:431` | `for id in open_cases(env, previous).iter() {` | `MAX_OPEN_CASES` | <=5 open cases, one read and write each |
+| `contracts/attester-registry/src/lib.rs:1454` | `for attester in attesters.iter() {` | `BATCH_LIMIT` | <=40 addresses (<=20 regional), one persistent write each |
+| `contracts/attester-registry/src/lib.rs:1521` | `if attesters.iter().any(\|attester\| {` | `BATCH_LIMIT` | <=40 addresses, in-memory check only |
+| `contracts/attester-registry/src/lib.rs:1533` | `for attester in attesters.iter() {` | `BATCH_LIMIT` | <=40 addresses (<=8 regional), one persistent write each |
+| `contracts/attester-registry/src/lib.rs:1950` | `for sequence in 1..=count {` | `ACCEPTED(admin)` | one entry per admin-authorized status change; no cap, grows with attester lifecycle churn (follow-up: binary search) |
+| `contracts/attester-registry/src/lib.rs:2026` | `for feature in FEATURES {` | `FEATURES` | fixed compile-time array |
+| `contracts/attester-registry/src/lib.rs:2395` | `for pk in sessions.iter() {` | `ACCEPTED(attester)` | iterates the attester's own delegated sessions, each one authorized by the attester |
+| `contracts/attester-registry/src/lib.rs:2417` | `for pk in sessions.iter() {` | `ACCEPTED(attester)` | iterates the attester's own delegated sessions, each one authorized by the attester |
+| `contracts/attester-registry/src/lib.rs:2503` | `for sequence in 1..=count {` | `ACCEPTED(admin)` | one entry per admin-authorized status change; no cap, grows with attester lifecycle churn |
+| `contracts/facility-registry/src/lib.rs:508` | `while lo < hi {` | `MAX_AFFILIATION_PAGES` | binary search over <=125 pages, <=7 reads |
+| `contracts/facility-registry/src/lib.rs:522` | `.any(\|p\| p.since <= timestamp && p.until.is_none_or(\|until\| timestamp < until))` | `AFFILIATION_PAGE_SIZE` | one page, in-memory |
+| `contracts/facility-registry/src/lib.rs:553` | `while idx < end {` | `MAX_PERIOD_LIMIT` | <=64 periods per call |
+| `contracts/facility-registry/src/lib.rs:820` | `for byte in FACILITY_ID_DOMAIN {` | `FACILITY_ID_DOMAIN` | fixed compile-time prefix |
+| `contracts/facility-registry/src/lib.rs:840` | `for byte in FACILITY_ID_DOMAIN {` | `FACILITY_ID_DOMAIN` | fixed compile-time prefix |
+| `contracts/facility-registry/src/lib.rs:854` | `while i < bytes.len() {` | `ACCEPTED(caller)` | caller-supplied string, in-memory copy paid for by the caller |
+| `contracts/incentive-pool/src/lib.rs:1340` | `for (index, item) in items.iter().enumerate() {` | `MAX_BATCH_APPROVALS` | <=16 items, length checked on entry |
+| `contracts/multisig-account/src/lib.rs:321` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:360` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:403` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:466` | `for signer in legacy_signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:475` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:479` | `for current in sorted.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:594` | `for entry in keys.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured context-policy key list |
+| `contracts/multisig-account/src/lib.rs:633` | `for (index, signer) in policy.signers.iter().enumerate() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set |
+| `contracts/multisig-account/src/lib.rs:658` | `for (i, signer) in policy.signers.iter().enumerate() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set |
+| `contracts/multisig-account/src/lib.rs:704` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set |
+| `contracts/multisig-account/src/lib.rs:791` | `for (contract, function) in keys.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured context-policy key list |
+| `contracts/multisig-account/src/lib.rs:814` | `for requirement in current.role_requirements.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured role requirements |
+| `contracts/multisig-account/src/lib.rs:817` | `for other in candidate.role_requirements.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured role requirements |
+| `contracts/multisig-account/src/lib.rs:841` | `for signer in current.signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:852` | `for public_key in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:906` | `for signer in legacy_signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:916` | `for signer in old_signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:933` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:994` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1001` | `for requirement in role_requirements.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1023` | `for (index, signer) in signers.iter().enumerate() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1036` | `for previous in signers.iter().take(index) {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1048` | `for (index, requirement) in role_requirements.iter().enumerate() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1056` | `.any(\|previous\| previous.role == requirement.role)` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1062` | `for signer in signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1086` | `for (index, signer) in signers.iter().enumerate() {` | `MAX_SIGNERS` | bounded by the policy signer cap |
+| `contracts/multisig-account/src/lib.rs:1096` | `for requirement in role_requirements.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured role requirements |
+| `contracts/multisig-account/src/lib.rs:1099` | `for (index, signer) in signers.iter().enumerate() {` | `MAX_SIGNERS` | bounded by the policy signer cap |
+| `contracts/multisig-account/src/lib.rs:1135` | `for mask in 0..total_masks {` | `MAX_SIGNERS` | 2^MAX_SIGNERS bounded exhaustive search |
+| `contracts/multisig-account/src/lib.rs:1183` | `for public_key in legacy_signers.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1231` | `for feature in FEATURES {` | `FEATURES` | fixed compile-time array |
+| `contracts/multisig-account/src/lib.rs:1371` | `for context in auth_contexts.iter() {` | `ACCEPTED(admin)` | iterates the transaction's auth contexts |
+| `contracts/multisig-account/src/lib.rs:1398` | `for signature in signatures.iter() {` | `ACCEPTED(admin)` | iterates the supplied signatures |
+| `contracts/multisig-account/src/lib.rs:1411` | `for index in 0..signatures.len() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1463` | `for config in signer_configs.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1472` | `for requirement in policy.role_requirements.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1475` | `for signer in signer_configs.iter() {` | `ACCEPTED(admin)` | iterates the admin-configured signer set; no on-chain size cap, oversized sets fail deterministically at the CPU limit |
+| `contracts/multisig-account/src/lib.rs:1489` | `for signature in signatures.iter() {` | `ACCEPTED(caller)` | one verification per supplied signature; oversized sets fail at the CPU limit |
 
-35 loops; 21 accepted without a constant bound.
+70 loops; 40 accepted without a constant bound.
