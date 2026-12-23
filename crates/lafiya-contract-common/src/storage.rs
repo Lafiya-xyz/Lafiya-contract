@@ -239,13 +239,7 @@ pub mod validate {
     /// Convenience wrapper that builds a `String` from a byte slice for tests
     /// and callers that already hold raw bytes.
     pub fn string_from_bytes(env: &Env, bytes: &[u8]) -> String {
-        let mut out = Bytes::new(env);
-        let mut i = 0usize;
-        while i < bytes.len() {
-            out.push_back(bytes[i]);
-            i += 1;
-        }
-        String::from_bytes(env, &out)
+        String::from_bytes(env, bytes)
     }
 
     #[cfg(test)]

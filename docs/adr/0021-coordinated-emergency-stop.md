@@ -24,6 +24,14 @@ The `attester-registry` contract will expose a public `is_paused()` query. The `
 
 The check will be optimized by introducing a new helper `is_attester_active(attester: Address) -> bool` that combines both the `is_attester` authorization check and the pause state check into a single operation, reducing gas costs and ensuring atomicity of the decision.
 
+### Facility registry (issue #838)
+
+`facility-registry` has the same `pause` / `unpause` / `is_paused` surface, but its pause
+is admin-only (it has no Guardian role). Pausing it freezes enrolment, reactivation and
+new affiliations; it does **not** stop attestations under existing affiliations. To stop
+attestations, pause `attester-registry` or `attestation-registry`. A full stop covers all
+three: see the [emergency stop runbook](../runbooks/emergency-stop.md).
+
 ### Implementation requirements:
 - `attester-registry::is_paused() -> bool`: Public query, no authorization required
 - `attestation-registry::is_attester_active(attester)`: Combines `is_attester(attester)` + "both pause flags are not set"

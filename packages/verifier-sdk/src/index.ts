@@ -22,6 +22,13 @@ export { VERDICTS, VERDICT_DESCRIPTIONS, verdictOf, type Reason, type Verdict } 
 export { encodeQrPayload, parseQrPayload, QrPayloadError, type QrPayload } from "./qr.js";
 export { commitV1, encodePayload, toHex, type FieldValue } from "./commitment.js";
 export { bytesToHex, hexToBytes } from "./bytes.js";
+export {
+  FacilityCodeError,
+  hashExternalCode,
+  normalizeFacilityCode,
+  normalizeIssuingAuthority,
+  normalizeJurisdiction,
+} from "./facility-code.js";
 export { loadTrustAnchors, TrustError, type NetworkTrust, type TrustAnchors, type TrustSource } from "./trust.js";
 export {
   OfflineChainReader,

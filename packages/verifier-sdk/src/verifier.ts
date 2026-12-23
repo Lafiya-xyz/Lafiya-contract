@@ -165,27 +165,18 @@ function facilityTrustReason(
   const deactivatedAt = facility.deactivatedAt;
   // A deactivation without a reason/timestamp is treated conservatively as
   // untrusted for all attestations.
-  if (reason === undefined || deactivatedAt === undefined) {
+  if (reason == null || deactivatedAt == null) {
     return {
       code: "facility_untrusted",
       message: `facility ${facility.facilityId} is deactivated`,
     };
   }
-  if (reason === "fraud") {
-    // Fraud taints every attestation from the deactivation timestamp onward.
-    if (attestedAt >= deactivatedAt) {
-      return {
-        code: "facility_untrusted",
-        message: `facility ${facility.facilityId} was deactivated for fraud at ${deactivatedAt}`,
-      };
-    }
-    return null;
-  }
-  // closed / licence_lapsed: attestations made before deactivation stay valid.
-  if (attestedAt >= deactivatedAt) {
+  // Mirrors the Rust model: only fraud taints attestations, and only those
+  // made at or before the deactivation. The contract refuses later ones.
+  if (reason === "fraud" && attestedAt <= deactivatedAt) {
     return {
       code: "facility_untrusted",
-      message: `facility ${facility.facilityId} was deactivated (${reason}) at ${deactivatedAt}`,
+      message: `facility ${facility.facilityId} was deactivated for fraud at ${deactivatedAt}`,
     };
   }
   return null;

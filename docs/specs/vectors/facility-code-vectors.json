@@ -1,0 +1,138 @@
+{
+  "spec": "docs/specs/facility-identifiers.md",
+  "domain": "lafiya.facility.v1",
+  "valid": [
+    {
+      "name": "canonical",
+      "jurisdiction": "NG-LA",
+      "code": "LA-001",
+      "normalized_jurisdiction": "NG-LA",
+      "normalized_code": "LA-001",
+      "external_code_hash": "a5bb2dceef8b426907f288ad78efc7e50bf9719e076280acda47d5a96fb5e90f"
+    },
+    {
+      "name": "lowercase",
+      "jurisdiction": "ng-la",
+      "code": "la-001",
+      "normalized_jurisdiction": "NG-LA",
+      "normalized_code": "LA-001",
+      "external_code_hash": "a5bb2dceef8b426907f288ad78efc7e50bf9719e076280acda47d5a96fb5e90f"
+    },
+    {
+      "name": "whitespace",
+      "jurisdiction": "NG-LA",
+      "code": " LA -\t001 ",
+      "normalized_jurisdiction": "NG-LA",
+      "normalized_code": "LA-001",
+      "external_code_hash": "a5bb2dceef8b426907f288ad78efc7e50bf9719e076280acda47d5a96fb5e90f"
+    },
+    {
+      "name": "country prefix",
+      "jurisdiction": "NG-LA",
+      "code": "NG-LA-001",
+      "normalized_jurisdiction": "NG-LA",
+      "normalized_code": "LA-001",
+      "external_code_hash": "a5bb2dceef8b426907f288ad78efc7e50bf9719e076280acda47d5a96fb5e90f"
+    },
+    {
+      "name": "country-only jurisdiction, same hash",
+      "jurisdiction": "NG",
+      "code": "LA-001",
+      "normalized_jurisdiction": "NG",
+      "normalized_code": "LA-001",
+      "external_code_hash": "a5bb2dceef8b426907f288ad78efc7e50bf9719e076280acda47d5a96fb5e90f"
+    },
+    {
+      "name": "full-width characters fold under NFKC",
+      "jurisdiction": "NG",
+      "code": "\uff2c\uff21\uff0d\uff10\uff10\uff11",
+      "normalized_jurisdiction": "NG",
+      "normalized_code": "LA-001",
+      "external_code_hash": "a5bb2dceef8b426907f288ad78efc7e50bf9719e076280acda47d5a96fb5e90f"
+    },
+    {
+      "name": "no-break space folds to a space",
+      "jurisdiction": "NG",
+      "code": "LA-\u00a0001",
+      "normalized_jurisdiction": "NG",
+      "normalized_code": "LA-001",
+      "external_code_hash": "a5bb2dceef8b426907f288ad78efc7e50bf9719e076280acda47d5a96fb5e90f"
+    },
+    {
+      "name": "leading zeros are significant",
+      "jurisdiction": "NG",
+      "code": "LA-1",
+      "normalized_jurisdiction": "NG",
+      "normalized_code": "LA-1",
+      "external_code_hash": "cffb5c7678cec0465c35f2caf5fd84c0000e48191c90848b0642a1be61bdd8d9"
+    },
+    {
+      "name": "numeric HFR-style code",
+      "jurisdiction": "NG",
+      "code": "25/07/1/1/1/0001",
+      "normalized_jurisdiction": "NG",
+      "normalized_code": "25/07/1/1/1/0001",
+      "external_code_hash": "c3baf5597d3ae404688314816295b61eaf76ac05aa8450650922eda3c2719196"
+    },
+    {
+      "name": "another country, different hash",
+      "jurisdiction": "GH",
+      "code": "LA-001",
+      "normalized_jurisdiction": "GH",
+      "normalized_code": "LA-001",
+      "external_code_hash": "bd314d816ca2d2fb3789740c56977ce42a52c5442610007aeaa2c9bbaf47e57e"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "empty",
+      "jurisdiction": "NG",
+      "code": ""
+    },
+    {
+      "name": "prefix only",
+      "jurisdiction": "NG",
+      "code": "NG-"
+    },
+    {
+      "name": "non-ASCII letter",
+      "jurisdiction": "NG",
+      "code": "CLINIQU\u00c9"
+    },
+    {
+      "name": "sharp s must not become SS",
+      "jurisdiction": "NG",
+      "code": "STRA\u00dfE"
+    },
+    {
+      "name": "Cyrillic homoglyph",
+      "jurisdiction": "NG",
+      "code": "L\u0410-001"
+    },
+    {
+      "name": "double separator",
+      "jurisdiction": "NG",
+      "code": "LA--001"
+    },
+    {
+      "name": "trailing separator",
+      "jurisdiction": "NG",
+      "code": "LA-001-"
+    },
+    {
+      "name": "unsupported punctuation",
+      "jurisdiction": "NG",
+      "code": "LA_001"
+    },
+    {
+      "name": "over 64 characters",
+      "jurisdiction": "NG",
+      "code": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "name": "bad jurisdiction",
+      "jurisdiction": "NGA",
+      "code": "LA-001"
+    }
+  ]
+}

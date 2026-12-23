@@ -49,6 +49,20 @@ pub const MAX_TTL_HORIZON: u32 = MAX_TTL_HORIZON_SECONDS.as_u32();
 /// Requests below this are rejected rather than silently shortened.
 pub const MIN_TTL_HORIZON: u32 = INSTANCE_BUMP_AMOUNT;
 
+/// Extension threshold for config entries moved out of the hot instance entry.
+/// They change rarely, so they are kept alive for the full allowed horizon.
+pub const CONFIG_LIFETIME_THRESHOLD: u32 = MAX_TTL_HORIZON;
+
+/// Bump amount used when extending a moved config entry.
+pub const CONFIG_BUMP_AMOUNT: u32 = MAX_TTL_HORIZON;
+
+/// How long a superseded status-list epoch stays readable, so in-flight
+/// verifications that already read `root(epoch)` can fetch its segments.
+pub const STATUS_LIST_EPOCH_RETENTION: u32 = 2_592_000;
+
+/// Minimum retention horizon accepted for a superseded status-list epoch.
+pub const MIN_STATUS_LIST_EPOCH_RETENTION: u32 = 604_800;
+
 /// Convert a validity window in [`Seconds`] into the number of [`Ledgers`]
 /// that must be retained so the entry outlives its validity even if the
 /// ledger closes up to 50% faster than the declared assumption.
@@ -157,14 +171,14 @@ pub fn bounded_extend_to(current_remaining: u32, extend_to: u32) -> u32 {
 
 /// Extend a persistent storage entry's TTL to a bounded horizon.
 ///
-/// `extend_to` is clamped via [`bounded_extend_to`] so the entry can never be
-/// shortened and never exceeds `MAX_TTL_HORIZON`. Returns the horizon applied.
+/// `extend_to` is capped at `MAX_TTL_HORIZON`. The host only ever lengthens a
+/// TTL, so an entry already living longer is left alone. Returns the horizon
+/// requested; contracts cannot read an entry's remaining TTL.
 pub fn extend_persistent_ttl<K>(env: &Env, key: &K, extend_to: u32) -> u32
 where
     K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
 {
-    let current = env.storage().persistent().get_ttl(key);
-    let target = bounded_extend_to(current, extend_to);
+    let target = bounded_extend_to(0, extend_to);
     env.storage().persistent().extend_ttl(key, target, target);
     target
 }
@@ -186,19 +200,17 @@ where
 /// Extend a persistent entry's TTL on read, only when it is close to expiry.
 ///
 /// Reads of cold keys should not pay for a TTL bump on every access. This
-/// helper inspects the entry's remaining TTL and only extends it when it has
-/// fallen below [`INSTANCE_LIFETIME_THRESHOLD`], bumping it to
-/// [`MAX_TTL_HORIZON`]. Returns the horizon applied, or `0` when no extension
-/// was needed.
+/// helper asks the host to extend the entry to [`MAX_TTL_HORIZON`] only when
+/// its remaining TTL has fallen below [`INSTANCE_LIFETIME_THRESHOLD`]. Returns
+/// the horizon requested.
 pub fn extend_cold_persistent_ttl_on_read<K>(env: &Env, key: &K) -> u32
 where
     K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
 {
-    let current = env.storage().persistent().get_ttl(key);
-    if current >= INSTANCE_LIFETIME_THRESHOLD {
-        return 0;
-    }
-    extend_cold_persistent_ttl(env, key)
+    env.storage()
+        .persistent()
+        .extend_ttl(key, INSTANCE_LIFETIME_THRESHOLD, MAX_TTL_HORIZON);
+    MAX_TTL_HORIZON
 }
 
 /// Extend a persistent entry's TTL on write, unconditionally.
@@ -222,7 +234,7 @@ where
 pub fn rent_per_entry_stroops(horizon: u32) -> u64 {
     // Approximate rent per ledger for a small persistent entry, in stroops.
     const RENT_PER_LEDGER_STROOPS: u64 = 1;
-    let ledgers = Seconds::new(horizon).to_ledgers(TTL_CLOSE_TIME);
+    let ledgers = Seconds::new(u64::from(horizon)).to_ledgers(TTL_CLOSE_TIME);
     (ledgers.as_u64()).saturating_mul(RENT_PER_LEDGER_STROOPS)
 }
 

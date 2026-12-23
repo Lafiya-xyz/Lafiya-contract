@@ -75,6 +75,26 @@ in `annotations` and includes cases proving they leave the verdict unchanged.
 | `facility_affiliated_at_attestation` | `facility-registry.was_affiliated_at` | Evaluated at the attestation timestamp, so later disaffiliation does not hide it. |
 | `facility_active` | `facility-registry.is_facility_active` | Show a warning when a named facility is deactivated. |
 
+### 2.2 Facility scope (issue #840)
+
+- **Affiliation is judged at attestation time.** `attest_with_scope` calls
+  `get_effective_affiliation` in the same transaction and stores the `facility_id` with
+  the attestation. That stored scope is the proof of affiliation. Verifiers **MUST NOT**
+  use the current affiliation (`is_affiliated`, `get_effective_affiliation`) to judge an
+  existing attestation, so an attester changing facility never changes its verdict.
+- `was_affiliated_at` is supporting evidence only. Periods exclude their end time, so it
+  returns `false` for an attestation made in the same ledger as the disaffiliation, even
+  though the stored scope is valid.
+- **Deactivating a facility:**
+
+| `deactivation_reason` | Attestations made at or before `deactivated_at` | New attestations |
+|---|---|---|
+| `closed`, `licence_lapsed` | Verdict unchanged; show the `facility_active` warning. | Refused by the contract. |
+| `fraud` | `FacilityUntrusted` | Refused by the contract. |
+
+- Reactivating a facility clears the reason and timestamp, so `FacilityUntrusted` no longer
+  applies. Reactivate a facility deactivated for fraud only if the finding was wrong.
+
 Tier and class are enforced when the attestation is made (`attest_with_scope`), so a
 later capability-matrix change does not invalidate existing attestations; verifiers show
 the attester's *current* tier and never re-derive class eligibility.
@@ -91,14 +111,15 @@ When several conditions hold, the verdict is the first match in this order:
 5. `Indeterminate` (attester status read failed): every verdict below depends on attester state.
 6. `AttesterCompromised`: the attestation itself may be forged, which is worse than being stale.
 7. `AttesterRemoved`
-8. `Expired`: stale data is a stronger reason to reject than a temporary suspension.
-9. `AttesterSuspended`: suspension may be lifted; it is reported but ranks below permanent conditions.
-10. `Superseded`: the record was valid but a newer one exists.
-11. `Disputed`: the data is present and not otherwise invalid, but the patient contests it.
+8. `FacilityUntrusted`: the named facility was deactivated for fraud (section 2.2).
+9. `Expired`: stale data is a stronger reason to reject than a temporary suspension.
+10. `AttesterSuspended`: suspension may be lifted; it is reported but ranks below permanent conditions.
+11. `Superseded`: the record was valid but a newer one exists.
+12. `Disputed`: the data is present and not otherwise invalid, but the patient contests it.
     It ranks below `Superseded` because a superseding record resolves the dispute.
-12. `QuorumNotMet`: the record exists and is individually valid but lacks the required
+13. `QuorumNotMet`: the record exists and is individually valid but lacks the required
     number of distinct attesters.
-13. `Verified`
+14. `Verified`
 
 ## 4. Degraded modes
 

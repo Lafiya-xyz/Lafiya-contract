@@ -12,8 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **facility-registry: operational parity (#838).** `pause`/`unpause`/`is_paused`,
+  two-step admin transfer with expiry and cancellation, `upgrade`, `migrate`,
+  `get_interface` and `set_attester_registry`. `scripts/admin.sh` gains `facility`
+  commands and `emergency-stop`; see `docs/runbooks/emergency-stop.md`.
+- **facility-registry: normalized facility codes (#841).** `enroll_facility` rejects
+  codes that are not normalized (`NotNormalized`) or already enrolled
+  (`FacilityAlreadyEnrolled`). Spec in `docs/specs/facility-identifiers.md`, with
+  matching helpers in `lafiya-cli` and the verifier SDK.
+
 ### Changed
 
+- **facility-registry: affiliation period cap (#839).** Documented as reject, never
+  compact. Re-affiliating at the timestamp a period ended reopens it.
+- **Facility fraud semantics (#840).** The Rust model, verifier SDK and bindings now agree
+  that a fraud deactivation taints attestations made at or before it. Previously the
+  model tainted only later ones, which the contract already refuses.
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**
   `consent_attestation` rejects `attestation_expires_at > now +
   max_attestation_age` with `InvalidAttestationExpiry`. `attest` stores
