@@ -71,6 +71,15 @@ impl SecretResolver {
 
     /// Resolve `value` if it is a `secret://` reference, otherwise return it unchanged.
     pub fn resolve(&self, value: &str) -> Result<String, ConfigError> {
+        self.resolve_using(value, &|name| std::env::var(name).ok())
+    }
+
+    /// Resolve a reference using the caller's environment lookup.
+    pub fn resolve_using(
+        &self,
+        value: &str,
+        env: &impl Fn(&str) -> Option<String>,
+    ) -> Result<String, ConfigError> {
         let Some(reference) = value.strip_prefix(SECRET_SCHEME) else {
             return Ok(value.to_string());
         };
@@ -79,6 +88,11 @@ impl SecretResolver {
                 reference: value.to_string(),
             }
         })?;
+        if scheme == "env" {
+            return env(path).ok_or_else(|| ConfigError::SecretNotFound {
+                reference: value.to_string(),
+            });
+        }
         let provider = self
             .providers
             .get(scheme)
@@ -538,7 +552,7 @@ pub fn resolve_network(
                             location: location.clone(),
                             key: format!("{network}.{key}"),
                         })?;
-                    let resolved = secrets.resolve(value)?;
+                    let resolved = secrets.resolve_using(value, &env)?;
                     if value.starts_with(SECRET_SCHEME) {
                         secret_keys.push(key);
                     }
@@ -552,7 +566,7 @@ pub fn resolve_network(
     for key in OVERRIDE_KEYS {
         let var = env_var_name(network, key);
         if let Some(value) = env(&var) {
-            let resolved = secrets.resolve(&value)?;
+            let resolved = secrets.resolve_using(&value, &env)?;
             if value.starts_with(SECRET_SCHEME) {
                 secret_keys.push(key);
             }
@@ -566,7 +580,7 @@ pub fn resolve_network(
             .iter()
             .find(|k| **k == key)
             .ok_or_else(|| unknown_key("--set", key.clone(), key, OVERRIDE_KEYS))?;
-        let resolved = secrets.resolve(value)?;
+        let resolved = secrets.resolve_using(value, &env)?;
         if value.starts_with(SECRET_SCHEME) {
             secret_keys.push(key);
         }

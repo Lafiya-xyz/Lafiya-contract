@@ -144,6 +144,16 @@ enum Commands {
         #[command(subcommand)]
         sub: TxSub,
     },
+    /// Manage signing keys in the OS keyring or encrypted keystores
+    Keys {
+        #[command(subcommand)]
+        sub: KeysSub,
+    },
+    /// Multisig signer policy operations
+    Signer {
+        #[command(subcommand)]
+        sub: SignerSub,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -197,6 +207,29 @@ enum TxSub {
         #[arg(long)]
         source: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum KeysSub {
+    /// Import a 32-byte hex ed25519 secret into an OS keyring or encrypted file
+    Import {
+        /// Key name/account identifier
+        name: String,
+        /// Write an encrypted JSON keystore instead of using the OS keyring
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Export a key into an encrypted JSON keystore
+    Export {
+        /// Key name/account identifier
+        name: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// List key names stored in the local keystore directory
+    List,
+    /// Remove a named key from the OS keyring or local keystore directory
+    Rm { name: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1086,8 +1119,7 @@ fn main() -> anyhow::Result<()> {
                 out,
                 sign_with,
             } => {
-                let _span =
-                    tracing::info_span!("audit.export", network = %cli.network).entered();
+                let _span = tracing::info_span!("audit.export", network = %cli.network).entered();
                 validate_record_hash("record_hash", &record_hash)
                     .context("invalid record hash (expected a hex encoded 32-byte hash)")?;
                 let signer = match sign_with {
@@ -1111,8 +1143,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             AuditSub::Verify { bundle } => {
-                let _span =
-                    tracing::info_span!("audit.verify", network = %cli.network).entered();
+                let _span = tracing::info_span!("audit.verify", network = %cli.network).entered();
                 let raw = std::fs::read_to_string(&bundle)
                     .with_context(|| format!("reading bundle {bundle:?}"))?;
                 let report = audit::verify_bundle(&network_cfg, &raw)?;
@@ -1595,6 +1626,8 @@ fn main() -> anyhow::Result<()> {
                 );
             }
         }
+        Commands::Keys { sub } => handle_keys(sub)?,
+        Commands::Signer { sub } => handle_signer(sub, &cli.network, &network_cfg)?,
         Commands::Tx { sub } => match sub {
             TxSub::Prepare {
                 xdr,
@@ -1652,8 +1685,9 @@ fn main() -> anyhow::Result<()> {
                         "`tx sign` requires --offline; keys must never be reachable from the submitting host"
                     );
                 }
-                validate_source_account(&signer)
-                    .context("invalid --signer (expected a stellar identity name or G... address)")?;
+                validate_source_account(&signer).context(
+                    "invalid --signer (expected a stellar identity name or G... address)",
+                )?;
                 let raw = std::fs::read_to_string(&envelope)
                     .with_context(|| format!("reading envelope {envelope:?}"))?;
                 let ctx = auth_decode::DecodeContext {
@@ -1880,7 +1914,11 @@ fn build_attester_review(
 /// Deterministic 64-bit seed from on-chain identifiers (FNV-1a).
 fn stable_seed(contract_id: &str, attester: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in contract_id.bytes().chain(b"|".iter().copied()).chain(attester.bytes()) {
+    for byte in contract_id
+        .bytes()
+        .chain(b"|".iter().copied())
+        .chain(attester.bytes())
+    {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -1923,7 +1961,10 @@ fn render_attester_review(review: &AttesterReview) -> String {
     out.push_str("\nEvidence bundle:\n");
     out.push_str(&format!("  version: {}\n", review.bundle.version));
     out.push_str(&format!("  bundle_hash: {}\n", review.bundle.bundle_hash));
-    out.push_str(&format!("  event_ids: {}\n", review.bundle.event_ids.join(", ")));
+    out.push_str(&format!(
+        "  event_ids: {}\n",
+        review.bundle.event_ids.join(", ")
+    ));
     out.push_str(&format!(
         "  ledgers: {}\n",
         review
@@ -2774,12 +2815,7 @@ fn handle_facility(sub: FacilitySub, network: &str, cfg: &NetworkConfig) -> anyh
                 contract_id,
                 source.as_deref(),
                 "deactivate_facility",
-                &[
-                    "--facility_id",
-                    &facility_id,
-                    "--reason",
-                    reason_code,
-                ],
+                &["--facility_id", &facility_id, "--reason", reason_code],
             );
             facility_submit(
                 cfg,
@@ -2817,8 +2853,7 @@ fn handle_facility(sub: FacilitySub, network: &str, cfg: &NetworkConfig) -> anyh
             opts,
         } => {
             let facility_id = validate_facility_id(&facility_id)?;
-            validate_address("attester address", &attester)
-                .context("invalid attester address")?;
+            validate_address("attester address", &attester).context("invalid attester address")?;
             let source = validated_source(opts.source)?;
             let args = invoke_args(
                 cfg,
@@ -2843,8 +2878,7 @@ fn handle_facility(sub: FacilitySub, network: &str, cfg: &NetworkConfig) -> anyh
             opts,
         } => {
             let facility_id = validate_facility_id(&facility_id)?;
-            validate_address("attester address", &attester)
-                .context("invalid attester address")?;
+            validate_address("attester address", &attester).context("invalid attester address")?;
             let source = validated_source(opts.source)?;
             let args = invoke_args(
                 cfg,
@@ -3175,8 +3209,7 @@ fn handle_pool(sub: PoolSub, network: &str, cfg: &NetworkConfig) -> anyhow::Resu
             asset,
             opts,
         } => {
-            validate_address("attester address", &attester)
-                .context("invalid attester address")?;
+            validate_address("attester address", &attester).context("invalid attester address")?;
             validate_asset("asset", &asset)?;
             let stroops = parse_amount(&amount)?;
             precheck_positive(stroops)?;
@@ -3300,8 +3333,7 @@ fn handle_pool(sub: PoolSub, network: &str, cfg: &NetworkConfig) -> anyhow::Resu
             since,
             opts,
         } => {
-            validate_address("approver address", &approver)
-                .context("invalid approver address")?;
+            validate_address("approver address", &approver).context("invalid approver address")?;
             let source = validated_source(opts.source)?;
             let since_str = since.to_string();
             let args = invoke_args(
@@ -3326,10 +3358,7 @@ fn handle_pool(sub: PoolSub, network: &str, cfg: &NetworkConfig) -> anyhow::Resu
             let (fn_args, call_args): (Vec<String>, Vec<String>) = match &asset {
                 Some(a) => {
                     validate_asset("asset", a)?;
-                    (
-                        vec!["--asset".to_string(), a.clone()],
-                        vec![a.clone()],
-                    )
+                    (vec!["--asset".to_string(), a.clone()], vec![a.clone()])
                 }
                 None => (Vec::new(), Vec::new()),
             };
@@ -3370,8 +3399,7 @@ fn handle_pool(sub: PoolSub, network: &str, cfg: &NetworkConfig) -> anyhow::Resu
             pool_query(cfg, contract_id, "get_total_liabilities", &fn_args_ref)?;
         }
         PoolSub::AttesterTotal { attester, asset } => {
-            validate_address("attester address", &attester)
-                .context("invalid attester address")?;
+            validate_address("attester address", &attester).context("invalid attester address")?;
             let (asset_args, _) = asset_query_args(asset.as_deref())?;
             let mut fn_args: Vec<String> = vec!["--attester".to_string(), attester.clone()];
             fn_args.extend(asset_args);
@@ -3380,7 +3408,12 @@ fn handle_pool(sub: PoolSub, network: &str, cfg: &NetworkConfig) -> anyhow::Resu
         }
         PoolSub::WorkItem { work_item } => {
             let work_item_str = work_item.to_string();
-            pool_query(cfg, contract_id, "get_work_item", &["--work_item", &work_item_str])?;
+            pool_query(
+                cfg,
+                contract_id,
+                "get_work_item",
+                &["--work_item", &work_item_str],
+            )?;
         }
         PoolSub::Asset { sub } => match sub {
             PoolAssetSub::Add { asset, opts } => {
@@ -3458,7 +3491,15 @@ fn handle_pool(sub: PoolSub, network: &str, cfg: &NetworkConfig) -> anyhow::Resu
         PoolSub::Pause { opts } => {
             let source = validated_source(opts.source)?;
             let args = invoke_args(cfg, contract_id, source.as_deref(), "pause", &[]);
-            submit_with_preview(cfg, contract_id, "pause", &[], source.as_deref(), args, &opts)?;
+            submit_with_preview(
+                cfg,
+                contract_id,
+                "pause",
+                &[],
+                source.as_deref(),
+                args,
+                &opts,
+            )?;
         }
         PoolSub::Unpause { opts } => {
             let source = validated_source(opts.source)?;
@@ -3490,7 +3531,9 @@ fn validate_signer_key(label: &str, raw: &str) -> anyhow::Result<String> {
         anyhow::bail!("{label} must not be empty; expected `<scheme>:<key>`");
     }
     let (scheme, body) = key.split_once(':').ok_or_else(|| {
-        anyhow::anyhow!("{label} must be `<scheme>:<key>` (scheme: ed25519 or passkey), got `{key}`")
+        anyhow::anyhow!(
+            "{label} must be `<scheme>:<key>` (scheme: ed25519 or passkey), got `{key}`"
+        )
     })?;
     let body = body.trim();
     if body.is_empty() {
@@ -3513,11 +3556,122 @@ fn validate_signer_key(label: &str, raw: &str) -> anyhow::Result<String> {
                 );
             }
         }
-        other => anyhow::bail!(
-            "{label} has unsupported scheme `{other}`; expected ed25519 or passkey"
-        ),
+        other => {
+            anyhow::bail!("{label} has unsupported scheme `{other}`; expected ed25519 or passkey")
+        }
     }
     Ok(key.to_string())
+}
+
+fn prompt_passphrase(confirm: bool) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    let passphrase = zeroize::Zeroizing::new(rpassword::prompt_password("Keystore passphrase: ")?);
+    if confirm {
+        let again = zeroize::Zeroizing::new(rpassword::prompt_password("Confirm passphrase: ")?);
+        if passphrase != again {
+            anyhow::bail!("passphrases do not match");
+        }
+    }
+    if passphrase.is_empty() {
+        anyhow::bail!("passphrase must not be empty");
+    }
+    Ok(passphrase)
+}
+
+fn key_directory() -> anyhow::Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .ok_or_else(|| anyhow::anyhow!("could not determine the user home directory"))?;
+    Ok(home.join(".lafiya").join("keys"))
+}
+
+fn handle_keys(sub: KeysSub) -> anyhow::Result<()> {
+    match sub {
+        KeysSub::Import { name, out } => {
+            let name = name.trim();
+            if name.is_empty() {
+                anyhow::bail!("key name must not be empty");
+            }
+            let secret_hex = zeroize::Zeroizing::new(rpassword::prompt_password(
+                "Ed25519 secret key (64 hex characters): ",
+            )?);
+            let mut secret_bytes = zeroize::Zeroizing::new(
+                hex::decode(secret_hex.trim())
+                    .map_err(|e| anyhow::anyhow!("invalid secret key hex: {e}"))?,
+            );
+            if secret_bytes.len() != 32 {
+                anyhow::bail!("ed25519 secret key must contain exactly 32 bytes");
+            }
+            let secret = signer::SecretKey::new(std::mem::take(&mut *secret_bytes));
+
+            if let Some(path) = out {
+                let passphrase = prompt_passphrase(true)?;
+                let keystore = signer::EncryptedKeystore::encrypt(secret.expose(), &passphrase)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                keystore.write(&path).map_err(|e| anyhow::anyhow!(e))?;
+                println!("{}", path.display());
+            } else {
+                signer::KeyringSigner::new("lafiya-cli", name)
+                    .import_secret(secret.expose())
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                println!("Imported key '{name}' into the OS keyring");
+            }
+        }
+        KeysSub::Export { name, out } => {
+            let passphrase = prompt_passphrase(true)?;
+            // Export is performed from the keyring entry itself; load the private bytes.
+            let entry = keyring::Entry::new("lafiya-cli", name.trim())
+                .map_err(|e| anyhow::anyhow!("OS keyring unavailable: {e}"))?;
+            let secret_hex = zeroize::Zeroizing::new(
+                entry
+                    .get_password()
+                    .map_err(|e| anyhow::anyhow!("could not read key '{}': {e}", name.trim()))?,
+            );
+            let bytes = hex::decode(&*secret_hex)
+                .map_err(|e| anyhow::anyhow!("invalid keyring secret: {e}"))?;
+            let bytes = zeroize::Zeroizing::new(bytes);
+            signer::EncryptedKeystore::encrypt(&bytes, &passphrase)
+                .and_then(|keystore| keystore.write(&out).map(|_| keystore))
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!("{}", out.display());
+        }
+        KeysSub::List => {
+            let dir = key_directory()?;
+            if dir.exists() {
+                let mut names = Vec::new();
+                for entry in std::fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    if entry.path().is_file() {
+                        if let Some(name) = entry.path().file_stem().and_then(|n| n.to_str()) {
+                            names.push(name.to_string());
+                        }
+                    }
+                }
+                names.sort();
+                for name in names {
+                    println!("{name}");
+                }
+            }
+        }
+        KeysSub::Rm { name } => {
+            let name = name.trim();
+            let dir = key_directory()?;
+            let path = dir.join(format!("{name}.json"));
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
+            match signer::KeyringSigner::new("lafiya-cli", name).remove_secret() {
+                Ok(()) => {}
+                Err(e) => {
+                    if !path.exists() {
+                        eprintln!("warning: could not remove keyring entry: {e}");
+                    }
+                }
+            }
+            println!("Removed key '{name}'");
+        }
+    }
+    Ok(())
 }
 
 fn handle_signer(sub: SignerSub, network: &str, cfg: &NetworkConfig) -> anyhow::Result<()> {
@@ -3536,7 +3690,9 @@ fn handle_signer(sub: SignerSub, network: &str, cfg: &NetworkConfig) -> anyhow::
             let old = validate_signer_key("--old", &old)?;
             let new = validate_signer_key("--new", &new)?;
             if old == new {
-                anyhow::bail!("--old and --new must differ; refusing to replace a signer with itself");
+                anyhow::bail!(
+                    "--old and --new must differ; refusing to replace a signer with itself"
+                );
             }
             let source = validated_source(opts.source)?;
 
@@ -4022,7 +4178,10 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Attestation {
-                sub: AttestationSub::Restore { record, extend_to, .. },
+                sub:
+                    AttestationSub::Restore {
+                        record, extend_to, ..
+                    },
             } => {
                 assert_eq!(record, PathBuf::from("record.json"));
                 assert_eq!(extend_to, 12345);
@@ -4044,9 +4203,9 @@ mod tests {
 
     // ── signer replace ────────────────────────────────────────────────────────
 
-    const ED25519_KEY: &str =
-        "ed25519:GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ";
-    const PASSKEY_KEY: &str = "passkey:02b1c2d3e4f5061728394a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f9a0";
+    const ED25519_KEY: &str = "ed25519:GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ";
+    const PASSKEY_KEY: &str =
+        "passkey:02b1c2d3e4f5061728394a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f9a0";
 
     #[test]
     fn validate_signer_key_accepts_ed25519_and_passkey() {
@@ -4097,14 +4256,8 @@ mod tests {
 
     #[test]
     fn signer_replace_missing_old_names_the_argument() {
-        let err = Cli::try_parse_from([
-            "lafiya-cli",
-            "signer",
-            "replace",
-            "--new",
-            PASSKEY_KEY,
-        ])
-        .expect_err("expected a missing required argument error");
+        let err = Cli::try_parse_from(["lafiya-cli", "signer", "replace", "--new", PASSKEY_KEY])
+            .expect_err("expected a missing required argument error");
         let message = err.to_string();
         assert!(
             message.to_uppercase().contains("OLD"),
@@ -4153,7 +4306,9 @@ mod tests {
         let cli = Cli::try_parse_from(["lafiya-cli", "rehearse", "pool"]).unwrap();
         match cli.command {
             Commands::Rehearse {
-                sub: RehearseSub::Pool { report, yes, keep, .. },
+                sub: RehearseSub::Pool {
+                    report, yes, keep, ..
+                },
             } => {
                 assert!(report.is_none());
                 assert!(!yes);
@@ -4197,14 +4352,9 @@ mod tests {
 
     #[test]
     fn facility_deactivate_requires_reason() {
-        let err = Cli::try_parse_from([
-            "lafiya-cli",
-            "facility",
-            "deactivate",
-            "--facility-id",
-            "1",
-        ])
-        .expect_err("expected a missing required argument error");
+        let err =
+            Cli::try_parse_from(["lafiya-cli", "facility", "deactivate", "--facility-id", "1"])
+                .expect_err("expected a missing required argument error");
         let message = err.to_string();
         assert!(
             message.to_uppercase().contains("REASON"),
@@ -4284,14 +4434,9 @@ mod tests {
 
     #[test]
     fn facility_affiliate_requires_attester() {
-        let err = Cli::try_parse_from([
-            "lafiya-cli",
-            "facility",
-            "affiliate",
-            "--facility-id",
-            "1",
-        ])
-        .expect_err("expected a missing required argument error");
+        let err =
+            Cli::try_parse_from(["lafiya-cli", "facility", "affiliate", "--facility-id", "1"])
+                .expect_err("expected a missing required argument error");
         let message = err.to_string();
         assert!(
             message.to_uppercase().contains("ATTESTER"),
@@ -4331,8 +4476,7 @@ mod tests {
 
     #[test]
     fn audit_verify_parses_bundle_path() {
-        let cli =
-            Cli::try_parse_from(["lafiya-cli", "audit", "verify", "bundle.json"]).unwrap();
+        let cli = Cli::try_parse_from(["lafiya-cli", "audit", "verify", "bundle.json"]).unwrap();
         match cli.command {
             Commands::Audit {
                 sub: AuditSub::Verify { bundle },
