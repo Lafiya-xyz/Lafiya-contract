@@ -51,3 +51,4 @@ Terms used throughout these ADRs — *attester*, *CHW*, *record hash* / *record 
 | [ADR-0016](0016-registry-re-genesis-state-migration.md) | Registry re-genesis state migration | Proposed |
 | [ADR-0017](0017-attester-enumeration-strategy.md) | Derive the attester directory from events plus a mutation cursor, not on-chain enumeration storage | Proposed |
 | [ADR-0018](0018-incentive-pool-work-item-lifecycle.md) | Incentive-pool approval expiry, cancellation tombstones, checked counters and balance-delta custody checks | Proposed |
+| [ADR-0026](0026-dispute-slot-griefing.md) | One open dispute per signing key and record; clearing frees the slot | Proposed |

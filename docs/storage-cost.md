@@ -312,8 +312,14 @@ the threat analysis of index correlation.
 
 ## Batch leaf revocation
 
-Revoking a leaf writes at most one persistent entry per 128-leaf segment
-(`BatchLeafRevoked`, a `u128` bitmap). Additional revocations in the same
-segment rewrite that entry instead of adding one, so the cost per revoked leaf
-is at most one entry and approaches 1/128 of an entry for dense revocation.
+Revoking a leaf writes one persistent entry per 256-leaf chunk
+(`BatchRevocationChunk`, a `BytesN<32>` bitmap). Additional revocations in the
+same chunk rewrite that entry instead of adding one.
+
+| Revoked leaves in a 1024-leaf batch | One entry per leaf | Schema 4 (`u128` per 128) | Schema 5 (256-bit chunks) |
+|---|---:|---:|---:|
+| 1 | 1 | 1 | 1 |
+| 1024 (all) | 1024 | 8 | 4 |
+
+These are entry counts derived from the layout, not measured fees.
 Whole-batch revocation is one boolean entry.

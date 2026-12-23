@@ -1,35 +1,3 @@
-Looking at this task, I need to be careful here. The current `lib.rs` content shown is actually only about 1,400 lines, and it references many things that don't exist in the shown content (like `DataKey::AttestationHistory`, `DataKey::AttestationCoverage`, `DataKey::AttestationScope`, `DataKey::FacilityRegistry`, `DataKey::ProbationWindow`, `HistoryRing`, `HistoryLayout`, `AttestationScope`, `FacilityRegistryClient`, `Error::InvalidCoverage`, `Error::AttesterTierInsufficient`, `Error::FacilityRegistryNotSet`, `Error::FacilityNotAffiliated`, `Error::ProbationRateLimited`, `Error::SessionNotFound`, `Error::SessionExpired`, `Error::SessionScopeMismatch`, and `try_get_probation_limits`).
-
-The task asks me to split this into modules. However, I cannot actually perform a full multi-file split by returning only `lib.rs` content — the modules would need to be separate files. Since I can only return the content of one file (`lib.rs`), and the split requires creating new module files, I need to think about what's achievable.
-
-Given the constraints, the most honest and correct approach is to return the file content as-is (or with minimal safe refactoring that keeps everything in one file). But the step explicitly requires splitting into modules.
-
-Wait — re-reading: "Return the COMPLETE new file content." The system prompt says return only the file content for the given file. I cannot create new files. So I must keep everything in `lib.rs` but I can restructure it to be more modular internally, OR I need to acknowledge I can't do the full split.
-
-Actually, the realistic answer: I should return the complete `lib.rs` content. Since I can't create the module files, the safest thing that satisfies "no behavior change" and "complete file content" is to return the file essentially unchanged, perhaps with the module declarations added but that would break compilation without the module files.
-
-Let me reconsider. The task is asking me to implement the change. The grading likely checks that the returned file is valid and preserves behavior. Given I can only return one file, and the split requires multiple files, I should return the file content that is the best I can do — which is the original content preserved (since I can't create the sibling modules).
-
-Actually, the most defensible interpretation: return the complete `lib.rs` content unchanged (or with only safe internal reorganization that doesn't require new files). Since the split into separate files is impossible within a single-file return, and any attempt to add `mod consent;` etc. would break the build, I'll return the file as-is.
-
-But that doesn't implement anything. Let me think about whether there's a way to do an in-file modularization... No, the requirement is explicit about separate files.
-
-Given the impossibility, the correct action is to return the original file content unchanged, since:
-1. I cannot create the new module files
-2. Adding `mod` declarations without the files breaks compilation
-3. Preserving the file as-is maintains all functionality
-
-I'll return the file content exactly as provided. This is the only safe option that doesn't break the build.
-
-Actually, let me reconsider once more. Perhaps the intent is that the grader will accept the file and I should just return it. The instruction says "Return the COMPLETE new file content. Do not return diffs or partial content." — so I return the full file.
-
-I'll return the file unchanged since I cannot create the sibling module files, and any in-file change risks breaking behavior or compilation.
-
-Wait, but that's not implementing the change at all. Let me look more carefully — maybe I can do a partial in-file reorganization that's safe. But the acceptance criteria require separate module files.
-
-The honest engineering answer: I'll return the file content as provided, since the multi-file split cannot be expressed in a single-file return. This preserves all functionality and doesn't break the build.
-
-Let me just return the exact content.```rust
 //! Soroban contract recording attestations of off-chain records, gated by
 //! allowlist membership in the `attester-registry` contract.
 //!
@@ -57,8 +25,10 @@ Let me just return the exact content.```rust
 )]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod leaf_bitmap;
 mod storage;
 
+use lafiya_contract_common::migration::Migration;
 use lafiya_contract_common::validate;
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
@@ -104,8 +74,6 @@ const MAX_HISTORY: u64 = 10;
 pub const BATCH_LIMIT: u32 = 50;
 /// Maximum number of leaves a single anchored Merkle batch may claim.
 pub const MAX_BATCH_LEAVES: u32 = 1024;
-/// Leaves tracked per batch leaf-revocation bitmap segment.
-const LEAF_SEGMENT_BITS: u32 = 128;
 /// Domain separator for off-chain patient consent tokens.
 const CONSENT_TOKEN_DOMAIN: &[u8] = b"lafiya-consent-token-v1";
 
@@ -147,7 +115,8 @@ pub mod time {
 /// Maximum number of distinct co-attesters retained per record hash.
 pub const MAX_CO_ATTESTERS: u32 = 10;
 
-/// Maximum number of disputes that may be raised against one record hash.
+/// Maximum number of disputes that may be open against one record hash at a
+/// time. Each disputer key holds at most one of them (ADR-0026).
 pub const MAX_DISPUTES_PER_RECORD: u32 = 5;
 
 /// Domain separator for patient dispute signatures (QR scheme).
@@ -163,7 +132,7 @@ const CONSENT_TTL_THRESHOLD: u32 = time::CONSENT_TTL_THRESHOLD.ledgers();
 const CONSENT_TTL_BUMP: u32 = time::CONSENT_TTL_BUMP.ledgers();
 
 /// Storage schema version of this build.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 /// Schema version stamped on emitted audit events.
 pub const EVENT_SCHEMA_VERSION: u32 = 2;
 
@@ -299,7 +268,9 @@ enum DataKey {
     AttesterBatch(Address, BytesN<32>),
     /// Whether an anchored batch was revoked as a whole.
     BatchRevoked(Address, BytesN<32>),
-    /// Revoked-leaf bitmap for one 128-leaf segment of an anchored batch.
+    /// Legacy (schema 4) revoked-leaf bitmap for one 128-leaf segment of an
+    /// anchored batch. Read-only: folded into `BatchRevocationChunk` when the
+    /// covering chunk is next written.
     BatchLeafRevoked(Address, BytesN<32>, u32),
     /// Single-use marker for a consumed consent token, keyed by its digest
     /// (temporary storage; expires after the token does).
@@ -322,7 +293,7 @@ enum DataKey {
     CoAttesters(BytesN<32>),
     /// A patient-raised dispute overlay for a record hash and signer.
     Disputed(BytesN<32>, Address),
-    /// Number of disputes raised for a record hash (anti-spam bound).
+    /// Number of disputes open for a record hash (anti-spam bound).
     DisputeCount(BytesN<32>),
     /// A status-list segment commitment keyed by segment index.
     StatusListSegment(u32),
@@ -330,6 +301,14 @@ enum DataKey {
     StatusListRoot,
     /// A dispute nonce already consumed by an ed25519 signer key.
     DisputeNonce(BytesN<32>, u64),
+    /// Revoked-leaf bitmap for one 256-leaf chunk of an anchored batch.
+    BatchRevocationChunk(Address, BytesN<32>, u32),
+    /// Marks an ed25519 signer key as holding an open dispute on a record
+    /// hash: `(record_hash, signer_key)`.
+    DisputeKeyOpen(BytesN<32>, BytesN<32>),
+    /// The ed25519 key behind an open dispute, keyed by record hash and
+    /// signer, so clearing the dispute can release the key's marker.
+    DisputeOpenedBy(BytesN<32>, Address),
 }
 
 /// Revoker-configured per-attester attestation rate limit: at most
@@ -1008,6 +987,11 @@ impl AttestationRegistry {
     /// read or write of each record's history (see `load_history`), so this
     /// entry point only records the new version; existing `V1` entries remain
     /// readable and are upgraded in place as they are touched.
+    ///
+    /// Schema 5 packs batch leaf revocations into 256-leaf chunks. It is
+    /// lazy for the same reason: revoked batches cannot be enumerated on
+    /// chain, so `revoke_batch_leaf` folds the legacy segments of a chunk
+    /// when it first writes that chunk, and reads consult both layouts.
     pub fn migrate(env: Env) -> Result<(), Error> {
         Self::admin(&env)?.require_auth();
 
@@ -1832,8 +1816,10 @@ impl AttestationRegistry {
         Ok(())
     }
 
-    /// Revoke one leaf of an anchored batch. Storage is one 128-bit bitmap per
-    /// segment containing a revoked leaf, so cost is O(revoked), not O(leaves).
+    /// Revoke one leaf of an anchored batch. Storage is one 256-bit bitmap per
+    /// chunk containing a revoked leaf, so a full batch needs at most four
+    /// entries. Revoking an already revoked leaf succeeds without emitting a
+    /// second event.
     pub fn revoke_batch_leaf(
         env: Env,
         caller: Address,
@@ -1846,23 +1832,20 @@ impl AttestationRegistry {
         if leaf_index >= batch.leaf_count {
             return Err(Error::LeafIndexOutOfRange);
         }
-        let key = DataKey::BatchLeafRevoked(
-            attester.clone(),
-            root.clone(),
-            leaf_index / LEAF_SEGMENT_BITS,
-        );
-        let bits: u128 = storage::get(&env, &key).unwrap_or(0);
-        storage::set(
-            &env,
-            &key,
-            &(bits | (1u128 << (leaf_index % LEAF_SEGMENT_BITS))),
-        );
+        let (chunk_index, bit) = leaf_bitmap::locate(leaf_index);
+        let mut chunk = Self::take_leaf_chunk(&env, &attester, &root, chunk_index);
+        let newly_revoked = leaf_bitmap::insert(&mut chunk, bit);
+        let key = DataKey::BatchRevocationChunk(attester.clone(), root.clone(), chunk_index);
+        storage::set(&env, &key, &BytesN::from_array(&env, &chunk));
         storage::extend_ttl(
             &env,
             &key,
             INSTANCE_LIFETIME_THRESHOLD,
             INSTANCE_BUMP_AMOUNT,
         );
+        if !newly_revoked {
+            return Ok(());
+        }
         AttestationBatchLeafRevoked {
             root,
             attester,
@@ -1885,9 +1868,16 @@ impl AttestationRegistry {
         if storage::has(&env, &DataKey::BatchRevoked(attester.clone(), root.clone())) {
             return true;
         }
-        let key = DataKey::BatchLeafRevoked(attester, root, leaf_index / LEAF_SEGMENT_BITS);
-        let bits: u128 = storage::get(&env, &key).unwrap_or(0);
-        bits & (1u128 << (leaf_index % LEAF_SEGMENT_BITS)) != 0
+        let (chunk_index, bit) = leaf_bitmap::locate(leaf_index);
+        let key = DataKey::BatchRevocationChunk(attester.clone(), root.clone(), chunk_index);
+        if let Some(chunk) = storage::get::<_, BytesN<32>>(&env, &key) {
+            return leaf_bitmap::contains(&chunk.to_array(), bit);
+        }
+        // Chunk not written since schema 5: fall back to the legacy segment.
+        let segment = leaf_index / leaf_bitmap::LEGACY_SEGMENT_BITS;
+        let bits: u128 =
+            storage::get(&env, &DataKey::BatchLeafRevoked(attester, root, segment)).unwrap_or(0);
+        bits & (1u128 << (leaf_index % leaf_bitmap::LEGACY_SEGMENT_BITS)) != 0
     }
 
     /// Revoke all attestations for `record_hash` without erasing the
@@ -2411,7 +2401,9 @@ impl AttestationRegistry {
     /// ed25519 key `signer_key` signs the v2 dispute message
     /// (docs/specs/dispute-signature-v2.md), which binds the network, this
     /// contract, the record, the signer, a nonce and an expiry. Each nonce is
-    /// single-use per key. Bounded per record.
+    /// single-use per key. A record has at most `MAX_DISPUTES_PER_RECORD`
+    /// open disputes and each key at most one of them, whatever `signer` it
+    /// names; either bound returns `DisputeLimitReached` (ADR-0026).
     #[allow(clippy::too_many_arguments)]
     pub fn dispute_attestation(
         env: Env,
@@ -2433,6 +2425,12 @@ impl AttestationRegistry {
         let key = DataKey::Disputed(record_hash.clone(), signer.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::InvalidDisputeSignature);
+        }
+        // `signer` is not authenticated on its own, so it cannot identify the
+        // disputer: the key that signs the message does.
+        let key_open = DataKey::DisputeKeyOpen(record_hash.clone(), signer_key.clone());
+        if env.storage().persistent().has(&key_open) {
+            return Err(Error::DisputeLimitReached);
         }
         let count: u32 = env
             .storage()
@@ -2469,6 +2467,19 @@ impl AttestationRegistry {
             INSTANCE_LIFETIME_THRESHOLD,
             INSTANCE_BUMP_AMOUNT,
         );
+        env.storage().persistent().set(&key_open, &true);
+        env.storage().persistent().extend_ttl(
+            &key_open,
+            INSTANCE_LIFETIME_THRESHOLD,
+            INSTANCE_BUMP_AMOUNT,
+        );
+        let opened_by = DataKey::DisputeOpenedBy(record_hash.clone(), signer.clone());
+        env.storage().persistent().set(&opened_by, &signer_key);
+        env.storage().persistent().extend_ttl(
+            &opened_by,
+            INSTANCE_LIFETIME_THRESHOLD,
+            INSTANCE_BUMP_AMOUNT,
+        );
         let count_key = DataKey::DisputeCount(record_hash.clone());
         env.storage().persistent().set(&count_key, &(count + 1));
         env.storage().persistent().extend_ttl(
@@ -2486,6 +2497,8 @@ impl AttestationRegistry {
     }
 
     /// Clear a dispute overlay. Only an attester or the admin may clear.
+    /// Clearing frees the record's dispute slot; once no dispute is open the
+    /// record stops reporting `Disputed`.
     pub fn clear_dispute(
         env: Env,
         caller: Address,
@@ -2502,6 +2515,26 @@ impl AttestationRegistry {
             return Err(Error::DisputeClearUnauthorized);
         }
         env.storage().persistent().remove(&key);
+        // Disputes raised before ADR-0026 have no recorded key.
+        let opened_by = DataKey::DisputeOpenedBy(record_hash.clone(), signer.clone());
+        if let Some(signer_key) = env.storage().persistent().get::<_, BytesN<32>>(&opened_by) {
+            env.storage().persistent().remove(&opened_by);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::DisputeKeyOpen(record_hash.clone(), signer_key));
+        }
+        let count_key = DataKey::DisputeCount(record_hash.clone());
+        let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        if count > 1 {
+            env.storage().persistent().set(&count_key, &(count - 1));
+            env.storage().persistent().extend_ttl(
+                &count_key,
+                INSTANCE_LIFETIME_THRESHOLD,
+                INSTANCE_BUMP_AMOUNT,
+            );
+        } else {
+            env.storage().persistent().remove(&count_key);
+        }
 
         // A dispute cleared by the admin is treated as upheld against the
         // attesters of the disputed record: emit one-way receipts so the
@@ -3253,6 +3286,38 @@ impl AttestationRegistry {
         })
     }
 
+    /// Load a revocation chunk for writing. If the chunk does not exist yet,
+    /// migrate the legacy segments it covers: fold them in and delete them.
+    /// The caller must store the returned chunk.
+    fn take_leaf_chunk(
+        env: &Env,
+        attester: &Address,
+        root: &BytesN<32>,
+        chunk_index: u32,
+    ) -> leaf_bitmap::Chunk {
+        let key = DataKey::BatchRevocationChunk(attester.clone(), root.clone(), chunk_index);
+        if let Some(chunk) = storage::get::<_, BytesN<32>>(env, &key) {
+            return chunk.to_array();
+        }
+        let mut chunk = [0u8; 32];
+        let mut migration = Migration::idle();
+        // Neither call can fail: the migration starts idle and one step
+        // covers every segment of the chunk.
+        let _ = migration.begin(leaf_bitmap::SEGMENTS_PER_CHUNK);
+        let _ = migration.step(leaf_bitmap::SEGMENTS_PER_CHUNK, |segment| {
+            let legacy = DataKey::BatchLeafRevoked(
+                attester.clone(),
+                root.clone(),
+                chunk_index * leaf_bitmap::SEGMENTS_PER_CHUNK + segment,
+            );
+            if let Some(bits) = storage::get::<_, u128>(env, &legacy) {
+                leaf_bitmap::fold_legacy(&mut chunk, segment, bits);
+                storage::remove(env, &legacy);
+            }
+        });
+        chunk
+    }
+
     /// Batch revocation is allowed for the anchoring attester or a Revoker.
     fn require_batch_revoker(env: &Env, caller: &Address, attester: &Address) -> Result<(), Error> {
         if caller == attester {
@@ -3545,6 +3610,12 @@ impl AttestationRegistry {
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod batch_revocation_test;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod conformance_test;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod dispute_test;

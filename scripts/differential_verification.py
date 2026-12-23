@@ -49,16 +49,16 @@ DEFAULT_SEEDS = "1,2,3,4,5"
 def input_domains(table: dict[str, Any]) -> dict[str, list[Any]]:
     """Values each input can take, derived from the model itself.
 
-    Booleans take both values; enum (string) inputs take every value that
-    appears in `default_input` or any case, so a new enum value is generated
-    as soon as one truth-table case uses it.
+    Booleans take both values; other inputs take the values in `domains` plus
+    any that appear in `default_input` or a case.
     """
     domains: dict[str, list[Any]] = {}
     for key, default in table["default_input"].items():
         if isinstance(default, bool):
             domains[key] = [False, True]
             continue
-        seen = {default} | {c["input"][key] for c in table["cases"] if key in c["input"]}
+        seen = {default, *table.get("domains", {}).get(key, [])}
+        seen |= {c["input"][key] for c in table["cases"] if key in c["input"]}
         domains[key] = sorted(seen)
     return domains
 
@@ -173,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-exhaustive",
         type=int,
-        default=1 << 16,
+        default=1 << 18,
         help="enumerate the whole input space while it has at most this many points",
     )
     parser.add_argument("--impl", action="append", help="name=command (repeatable)")
