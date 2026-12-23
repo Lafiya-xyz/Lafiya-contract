@@ -6,10 +6,15 @@ use std::time::Duration;
 use sqlx::PgPool;
 use stellar_xdr::{ScAddress, ScVal};
 
+use crate::commitment::{SetCommitment, SET_EVENTS};
 use crate::decode::{address, bytes_hex, map_field, symbol};
 use crate::metrics::Metrics;
 use crate::rpc::{RpcClient, RpcError};
-use crate::store::Store;
+use crate::store::{checkpoint, Store};
+
+/// How long a commitment check waits for ingestion to reach the chain ledger
+/// it was read at.
+const COMMITMENT_INGEST_WAIT_SECS: u32 = 30;
 
 /// `get_attester_status` result (`None` when not allowlisted).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +199,11 @@ impl Reconciler {
             .execute(&mut *tx)
             .await?;
 
+        sqlx::query("DELETE FROM attester_set_commitments WHERE ledger > $1")
+            .bind(ancestor)
+            .execute(&mut *tx)
+            .await?;
+
         // Reset the ingest cursor so re-ingest resumes at the ancestor + 1.
         sqlx::query(
             "UPDATE ingest_cursor SET last_ledger = $1, last_cursor = NULL
@@ -274,14 +284,134 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Wait until every ledger up to `ledger` has been ingested.
+    async fn wait_for_ingest(&self, ledger: u32) -> anyhow::Result<()> {
+        for _ in 0..COMMITMENT_INGEST_WAIT_SECS {
+            if checkpoint(&self.pool)
+                .await?
+                .is_some_and(|c| c.ledger >= ledger)
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        anyhow::bail!("attester-set commitment not verified: ledger {ledger} not ingested yet")
+    }
+
+    /// Recompute the attester-set commitment from ingested events and compare
+    /// it with the contract's. Returns whether they match; a mismatch means an
+    /// event was missed, duplicated, reordered, or altered.
+    pub async fn verify_set_commitment(&self) -> anyhow::Result<bool> {
+        let (value, ledger) = self
+            .rpc
+            .read_contract_at(
+                &self.attester_registry,
+                "get_attester_set_commitment",
+                vec![],
+            )
+            .await?;
+        let chain = SetCommitment::parse(&value)
+            .ok_or_else(|| anyhow::anyhow!("malformed attester-set commitment: {value:?}"))?;
+        self.wait_for_ingest(ledger).await?;
+
+        let anchor: Option<(String, i64, i64)> = sqlx::query_as(
+            "SELECT commitment, mutation_seq, ledger
+             FROM attester_set_commitments WHERE contract_id = $1",
+        )
+        .bind(&self.attester_registry)
+        .fetch_optional(&self.pool)
+        .await?;
+        let (mut derived, after) = match anchor {
+            // This RPC node is behind the one that served the last check.
+            Some((.., verified)) if verified > i64::from(ledger) => return Ok(true),
+            Some((acc, seq, verified)) => {
+                let mut state = SetCommitment {
+                    mutation_seq: seq as u64,
+                    ..Default::default()
+                };
+                hex::decode_to_slice(&acc, &mut state.acc)?;
+                (state, Some(verified))
+            }
+            None => (SetCommitment::default(), None),
+        };
+
+        let names: Vec<String> = SET_EVENTS.iter().map(|n| n.to_string()).collect();
+        let mut events: Vec<(Vec<String>, String)> = sqlx::query_as(
+            "SELECT topics, value FROM raw_events
+             WHERE contract_id = $1 AND name = ANY($2) AND ledger > $3 AND ledger <= $4
+             ORDER BY id",
+        )
+        .bind(&self.attester_registry)
+        .bind(&names)
+        .bind(after.unwrap_or(-1))
+        .bind(i64::from(ledger))
+        .fetch_all(&self.pool)
+        .await?;
+        if after.is_none() {
+            // On an upgraded contract, events that predate the commitment were
+            // never folded: only the latest `mutation_seq` events count.
+            let extra = events.len().saturating_sub(chain.mutation_seq as usize);
+            events.drain(..extra);
+        }
+        for (topics, value) in &events {
+            derived
+                .fold(topics, value)
+                .map_err(|e| anyhow::anyhow!("attester-set event: {e}"))?;
+        }
+
+        self.metrics
+            .reconcile_checks_total
+            .with_label_values(&["attester_set"])
+            .inc();
+        if derived != chain {
+            self.metrics
+                .reconcile_mismatches_total
+                .with_label_values(&["attester_set"])
+                .inc();
+            tracing::error!(
+                ledger,
+                derived_seq = derived.mutation_seq,
+                chain_seq = chain.mutation_seq,
+                derived = %hex::encode(derived.acc),
+                chain = %hex::encode(chain.acc),
+                "attester-set commitment mismatch: events were missed or altered"
+            );
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO attester_set_commitments (contract_id, commitment, mutation_seq, ledger)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (contract_id) DO UPDATE SET
+                 commitment = EXCLUDED.commitment,
+                 mutation_seq = EXCLUDED.mutation_seq,
+                 ledger = EXCLUDED.ledger,
+                 verified_at = now()",
+        )
+        .bind(&self.attester_registry)
+        .bind(hex::encode(derived.acc))
+        .bind(derived.mutation_seq as i64)
+        .bind(i64::from(ledger))
+        .execute(&self.pool)
+        .await?;
+        Ok(true)
+    }
+
     /// Run one reconciliation cycle; returns the number of mismatches.
     pub async fn cycle(&self) -> anyhow::Result<u64> {
+        // Checked first and on every run, whatever the sampling below does. A
+        // failure to check is logged without blocking the other checks.
+        let mut mismatches = match self.verify_set_commitment().await {
+            Ok(matches) => u64::from(!matches),
+            Err(e) => {
+                tracing::warn!(error = %e, "attester-set commitment check failed");
+                0
+            }
+        };
         self.refresh_stale_info().await?;
         if self.metrics.lag_ledgers.get() > self.max_lag_ledgers {
             tracing::info!("ingestion lagging; skipping reconciliation sample");
-            return Ok(0);
+            return Ok(mismatches);
         }
-        let mut mismatches = 0;
 
         let attesters: Vec<DerivedAttester> = sqlx::query_as(
             "SELECT address, allowlisted, suspended, region, license_hash, info_stale

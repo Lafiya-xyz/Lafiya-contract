@@ -35,8 +35,8 @@ use lafiya_contract_common::validate;
 use soroban_sdk::token;
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, Address, BytesN, Env,
-    String, Symbol, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, BytesN, Env,
+    Event, String, Symbol, Vec,
 };
 
 const SCHEMA_VERSION: u32 = 6;
@@ -163,6 +163,17 @@ enum DataKey {
     IdentityCanonical(BytesN<32>),
     /// The address that rotated into this attester, if any.
     RotatedFrom(Address),
+    /// Current session generation of an attester; older sessions are invalid.
+    SessionGeneration(Address),
+    /// Ledger timestamp at which an attester key was rotated away.
+    AttesterRotatedAt(Address),
+    /// Ledger timestamp from which a pre-announced removal is effective.
+    ScheduledRemoval(Address),
+    /// Rolling commitment over attester-set events, with its mutation count.
+    AttesterSetCommitment,
+    /// Sum of all `RegionalRegistrarCount` values, kept so the quota
+    /// invariant can be checked in O(1).
+    RegionalAttesterTotal,
 }
 
 /// Operational capabilities managed by the owner.
@@ -802,13 +813,9 @@ impl AttesterRegistry {
         }
 
         let info: StoredAttesterInfo =
-            storage::get(&env, &DataKey::Attester(previous_attester.clone()))
-                .filter(|info: &StoredAttesterInfo| !info.removed)
-                .ok_or(Error::AttesterNotFound)?;
+            Self::enrolled(&env, &previous_attester).ok_or(Error::AttesterNotFound)?;
         let suspended = info.suspended;
         let (valid_from, valid_until) = Self::validity(&env, &previous_attester);
-        let registrar: Option<Address> =
-            storage::get(&env, &DataKey::RegionalAttester(previous_attester.clone()));
         let rotated_at = env.ledger().timestamp();
 
         // Migrate the licence index: the new key inherits the licence hash so
@@ -823,14 +830,15 @@ impl AttesterRegistry {
         let scheduled: Option<u64> =
             storage::get(&env, &DataKey::ScheduledRemoval(previous_attester.clone()));
 
-        Self::clear_regional_attester(&env, &previous_attester);
+        Self::transfer_regional_attester(&env, &previous_attester, &new_attester);
+        storage::remove(
+            &env,
+            &DataKey::ScheduledRemoval(previous_attester.clone()),
+        );
         storage::remove(&env, &DataKey::Attester(previous_attester.clone()));
         Self::set_validity(&env, &previous_attester, None, None);
         storage::set(&env, &DataKey::Attester(new_attester.clone()), &info);
         Self::set_validity(&env, &new_attester, valid_from, valid_until);
-        if let Some(registrar) = registrar {
-            Self::record_regional_attester(&env, &registrar, &new_attester);
-        }
         if let Some(at) = scheduled {
             storage::set(&env, &DataKey::ScheduledRemoval(new_attester.clone()), &at);
         }
@@ -858,18 +866,19 @@ impl AttesterRegistry {
             &DataKey::AttesterRotatedAt(previous_attester.clone()),
             &rotated_at,
         );
+        Self::bump_session_generation(&env, &previous_attester);
         Self::clear_attester_sessions(&env, &previous_attester);
         Self::record_status_change(&env, &previous_attester, false);
         Self::record_status_change(&env, &new_attester, !suspended);
         Self::emit_state_changed(&env, &previous_attester);
         Self::emit_state_changed(&env, &new_attester);
-        AttesterRotated {
+        let event = AttesterRotated {
             previous_attester,
             new_attester,
             rotated_at,
             seq: storage::next_event_seq(&env),
-        }
-        .publish(&env);
+        };
+        Self::publish_set_event(&env, &event);
         storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         Ok(())
     }
@@ -878,34 +887,16 @@ impl AttesterRegistry {
     /// while paused so a compromised key can be stopped without admin action.
     pub fn revoke_attester(env: Env, attester: Address) -> Result<(), Error> {
         attester.require_auth();
-        let existing =
-            storage::get::<_, StoredAttesterInfo>(&env, &DataKey::Attester(attester.clone()))
-                .filter(|info| !info.removed);
-        if let Some(mut info) = existing {
-            info.removed = true;
-            info.suspended = false;
-            info.suspension_reason = None;
-            info.suspended_since = None;
-            info.trust_revoked_after = Some(env.ledger().timestamp());
-            if let Some(license_hash) = info.license_hash.clone() {
-                Self::release_license(&env, &license_hash, &attester);
-            }
-            storage::set(&env, &DataKey::Attester(attester.clone()), &info);
-            Self::clear_regional_attester(&env, &attester);
-            Self::bump_session_generation(&env, &attester);
-            Self::clear_attester_sessions(&env, &attester);
+        if Self::finalize_removal(&env, &attester) {
             let count = Self::attester_count(&env);
-            if count > 0 {
-                storage::set(&env, &DataKey::AttesterCount, &(count - 1));
-            }
-            Self::record_status_change(&env, &attester, false);
+            storage::set(&env, &DataKey::AttesterCount, &count.saturating_sub(1));
         }
         Self::emit_state_changed(&env, &attester);
-        AttesterRevoked {
+        let event = AttesterRevoked {
             attester,
             seq: storage::next_event_seq(&env),
-        }
-        .publish(&env);
+        };
+        Self::publish_set_event(&env, &event);
         storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         Ok(())
     }
@@ -913,7 +904,15 @@ impl AttesterRegistry {
     /// Pre-announce that `attester` stops being active at `effective_at`
     /// (strictly in the future). Until then the attester stays active; from
     /// `effective_at` onward `is_attester` is false, so approvals pending in
-    /// the pool fail at that boundary. Replaces any earlier schedule.
+    /// the pool fail at that boundary. Replaces any earlier schedule that has
+    /// not taken effect yet.
+    ///
+    /// The removal is evaluated lazily from the ledger timestamp and takes
+    /// effect at `effective_at` whether or not the contract is paused (see
+    /// `docs/PAUSE-POLICY.md`). Once due it is final: it cannot be cancelled
+    /// or postponed, and every other mutation of the attester fails with
+    /// `AttesterNotFound`. The enrollment slot and regional quota are freed
+    /// when `remove_attester` or `revoke_attester` finalizes it.
     pub fn schedule_removal(
         env: Env,
         registrar: Address,
@@ -922,12 +921,7 @@ impl AttesterRegistry {
     ) -> Result<(), Error> {
         Self::require_role(&env, Role::Registrar, &registrar)?;
         Self::require_not_paused(&env)?;
-        let present = env
-            .storage()
-            .persistent()
-            .get::<_, StoredAttesterInfo>(&DataKey::Attester(attester.clone()))
-            .is_some_and(|info| !info.removed);
-        if !present {
+        if Self::enrolled(&env, &attester).is_none() {
             return Err(Error::AttesterNotFound);
         }
         if effective_at <= env.ledger().timestamp() {
@@ -936,11 +930,11 @@ impl AttesterRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::ScheduledRemoval(attester.clone()), &effective_at);
-        AttesterRemovalScheduled {
+        let event = AttesterRemovalScheduled {
             attester,
             effective_at,
-        }
-        .publish(&env);
+        };
+        Self::publish_set_event(&env, &event);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -964,7 +958,8 @@ impl AttesterRegistry {
             .is_some_and(|at| at > env.ledger().timestamp());
         if pending {
             env.storage().persistent().remove(&key);
-            AttesterRemovalCancelled { attester }.publish(&env);
+            let event = AttesterRemovalCancelled { attester };
+            Self::publish_set_event(&env, &event);
         }
         Ok(())
     }
@@ -1076,6 +1071,11 @@ impl AttesterRegistry {
     }
 
     /// Return the number of enrolled attesters attributed to `registrar`.
+    ///
+    /// The concurrent quota counts live enrollments, not lifetime ones: every
+    /// removal path frees a slot, and a rotation moves the slot to the new key
+    /// without consuming quota. A suspended attester, or one whose scheduled
+    /// removal is due but not finalized, still occupies its slot.
     pub fn get_regional_registrar_count(env: Env, registrar: Address) -> u32 {
         Self::regional_registrar_count(&env, &registrar)
     }
@@ -1267,13 +1267,13 @@ impl AttesterRegistry {
         }
         storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         Self::emit_state_changed(&env, &attester);
-        AttesterAdded {
+        let event = AttesterAdded {
             attester,
             contract_kind: Symbol::new(&env, "attester_registry"),
             schema_version: EVENT_SCHEMA_VERSION,
             seq: storage::next_event_seq(&env),
-        }
-        .publish(&env);
+        };
+        Self::publish_set_event(&env, &event);
         Ok(())
     }
 
@@ -1351,13 +1351,13 @@ impl AttesterRegistry {
         }
         storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         Self::emit_state_changed(&env, &attester);
-        AttesterAdded {
+        let event = AttesterAdded {
             attester,
             contract_kind: Symbol::new(&env, "attester_registry"),
             schema_version: EVENT_SCHEMA_VERSION,
             seq: storage::next_event_seq(&env),
-        }
-        .publish(&env);
+        };
+        Self::publish_set_event(&env, &event);
         Ok(())
     }
 
@@ -1384,9 +1384,8 @@ impl AttesterRegistry {
             Self::validate_ascii(region, validate::MAX_REGION_LEN)?;
         }
         Self::validate_validity_window(valid_from, valid_until)?;
-        let existing: StoredAttesterInfo = storage::get(&env, &DataKey::Attester(attester.clone()))
-            .filter(|info: &StoredAttesterInfo| !info.removed)
-            .ok_or(Error::AttesterNotFound)?;
+        let existing: StoredAttesterInfo =
+            Self::enrolled(&env, &attester).ok_or(Error::AttesterNotFound)?;
         if existing.license_hash != license_hash {
             if let Some(license_hash) = license_hash.clone() {
                 Self::bind_license(&env, &license_hash, &attester)?;
@@ -1407,13 +1406,13 @@ impl AttesterRegistry {
         Self::set_validity(&env, &attester, valid_from, valid_until);
         storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         Self::emit_state_changed(&env, &attester);
-        AttesterInfoUpdated {
+        let event = AttesterInfoUpdated {
             attester,
             contract_kind: Symbol::new(&env, "attester_registry"),
             schema_version: EVENT_SCHEMA_VERSION,
             seq: storage::next_event_seq(&env),
-        }
-        .publish(&env);
+        };
+        Self::publish_set_event(&env, &event);
         Ok(())
     }
 
@@ -1478,13 +1477,13 @@ impl AttesterRegistry {
                 }
                 count += 1;
                 Self::emit_state_changed(&env, &attester);
-                AttesterAdded {
+                let event = AttesterAdded {
                     attester: attester.clone(),
                     contract_kind: Symbol::new(&env, "attester_registry"),
                     schema_version: EVENT_SCHEMA_VERSION,
                     seq: storage::next_event_seq(&env),
-                }
-                .publish(&env);
+                };
+                Self::publish_set_event(&env, &event);
             }
         }
 
@@ -1529,33 +1528,16 @@ impl AttesterRegistry {
 
         // loop-bound: BATCH_LIMIT -- <=40 addresses (<=8 regional), one persistent write each
         for attester in attesters.iter() {
-            let key = DataKey::Attester(attester.clone());
-            if let Some(mut info) = storage::get::<_, StoredAttesterInfo>(&env, &key) {
-                if info.removed {
-                    continue;
-                }
-                info.removed = true;
-                info.suspended = false;
-                info.suspension_reason = None;
-                info.suspended_since = None;
-                info.trust_revoked_after = Some(env.ledger().timestamp());
-                if let Some(license_hash) = info.license_hash.clone() {
-                    Self::release_license(&env, &license_hash, &attester);
-                }
-                storage::set(&env, &key, &info);
-                Self::clear_regional_attester(&env, &attester);
-                Self::bump_session_generation(&env, &attester);
-                Self::clear_attester_sessions(&env, &attester);
+            if Self::finalize_removal(&env, &attester) {
                 count = count.saturating_sub(1);
-                Self::record_status_change(&env, &attester, false);
                 Self::emit_state_changed(&env, &attester);
-                AttesterRemoved {
+                let event = AttesterRemoved {
                     attester: attester.clone(),
                     contract_kind: Symbol::new(&env, "attester_registry"),
                     schema_version: EVENT_SCHEMA_VERSION,
                     seq: storage::next_event_seq(&env),
-                }
-                .publish(&env);
+                };
+                Self::publish_set_event(&env, &event);
             }
         }
 
@@ -1570,37 +1552,17 @@ impl AttesterRegistry {
     pub fn remove_attester(env: Env, registrar: Address, attester: Address) -> Result<(), Error> {
         Self::require_role(&env, Role::Registrar, &registrar)?;
         Self::require_not_paused(&env)?;
-        let mut info =
-            storage::get::<_, StoredAttesterInfo>(&env, &DataKey::Attester(attester.clone()));
-        let was_present = info.as_ref().map(|info| !info.removed).unwrap_or(false);
-        if let Some(ref mut info) = info {
-            info.removed = true;
-            info.suspended = false;
-            info.suspension_reason = None;
-            info.suspended_since = None;
-            info.trust_revoked_after = Some(env.ledger().timestamp());
-            if let Some(license_hash) = info.license_hash.clone() {
-                Self::release_license(&env, &license_hash, &attester);
-            }
-            storage::set(&env, &DataKey::Attester(attester.clone()), info);
-            Self::clear_regional_attester(&env, &attester);
-            Self::bump_session_generation(&env, &attester);
-            Self::clear_attester_sessions(&env, &attester);
-        }
-        if was_present {
+        if Self::finalize_removal(&env, &attester) {
             let count = Self::attester_count(&env);
-            if count > 0 {
-                storage::set(&env, &DataKey::AttesterCount, &(count - 1));
-            }
-            Self::record_status_change(&env, &attester, false);
+            storage::set(&env, &DataKey::AttesterCount, &count.saturating_sub(1));
             Self::emit_state_changed(&env, &attester);
-            AttesterRemoved {
+            let event = AttesterRemoved {
                 attester: attester.clone(),
                 contract_kind: Symbol::new(&env, "attester_registry"),
                 schema_version: EVENT_SCHEMA_VERSION,
                 seq: storage::next_event_seq(&env),
-            }
-            .publish(&env);
+            };
+            Self::publish_set_event(&env, &event);
         }
         storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         Ok(())
@@ -1628,6 +1590,19 @@ impl AttesterRegistry {
         Self::attester_count(&env)
     }
 
+    /// Rolling commitment over every attester-set event, and the number of
+    /// events folded into it.
+    ///
+    /// For each event, `acc = sha256(acc || topics_xdr || data_xdr)`, where
+    /// `topics_xdr` is the concatenated `ScVal` XDR of the topics in order,
+    /// `data_xdr` is the `ScVal` XDR of the data, and `acc` starts as 32 zero
+    /// bytes. On an instance upgraded to this build, folding starts at the
+    /// first event after the upgrade. See ADR 0017.
+    pub fn get_attester_set_commitment(env: Env) -> (BytesN<32>, u64) {
+        storage::get(&env, &DataKey::AttesterSetCommitment)
+            .unwrap_or_else(|| (BytesN::from_array(&env, &[0; 32]), 0))
+    }
+
     /// Bounded self-diagnostic for auditors and monitors: evaluates a fixed
     /// set of O(1) storage invariants and names any that fail. Read-only.
     pub fn check_invariants(env: Env) -> InvariantReport {
@@ -1651,11 +1626,15 @@ impl AttesterRegistry {
                 == storage::has(&env, &DataKey::PendingAdminExpiresAt),
             "pending_admin_inconsistent",
         );
+        check(
+            Self::regional_attester_total(&env) <= Self::attester_count(&env),
+            "regional_count_exceeds_total",
+        );
         let bond = Self::bond_reconcile(env.clone());
         check(bond.ok, "bond_accounting_drift");
         InvariantReport {
             ok: violations.is_empty(),
-            checked: 5,
+            checked: 6,
             violations,
         }
     }
@@ -1746,7 +1725,6 @@ impl AttesterRegistry {
                 enrolled_at: 0,
             })
     }
-=======
 
     /// Suspend an allowlisted attester. A global registrar may suspend any
     /// attester; a regional registrar may suspend only attesters in its region.
@@ -1768,9 +1746,8 @@ impl AttesterRegistry {
         Self::require_not_paused(&env)?;
         let reason_text = reason.to_string();
         Self::validate_ascii(&reason_text, validate::MAX_REASON_LEN)?;
-        let mut info: StoredAttesterInfo = storage::get(&env, &DataKey::Attester(attester.clone()))
-            .filter(|info: &StoredAttesterInfo| !info.removed)
-            .ok_or(Error::AttesterNotFound)?;
+        let mut info: StoredAttesterInfo =
+            Self::enrolled(&env, &attester).ok_or(Error::AttesterNotFound)?;
         if let Some(assignment) = regional_scope {
             if info.region.as_ref() != Some(&assignment.region) {
                 return Err(Error::RegionMismatch);
@@ -1789,15 +1766,15 @@ impl AttesterRegistry {
         Self::record_status_change(&env, &attester, false);
         probation::flag_if_active(&env, &attester, &reason);
         Self::emit_state_changed(&env, &attester);
-        AttesterSuspended {
+        let event = AttesterSuspended {
             attester,
             reason,
             since,
             contract_kind: Symbol::new(&env, "attester_registry"),
             schema_version: EVENT_SCHEMA_VERSION,
             seq: storage::next_event_seq(&env),
-        }
-        .publish(&env);
+        };
+        Self::publish_set_event(&env, &event);
         storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         Ok(())
     }
@@ -1810,22 +1787,21 @@ impl AttesterRegistry {
     ) -> Result<(), Error> {
         Self::require_role(&env, Role::Registrar, &registrar)?;
         Self::require_not_paused(&env)?;
-        let mut info: StoredAttesterInfo = storage::get(&env, &DataKey::Attester(attester.clone()))
-            .filter(|info: &StoredAttesterInfo| !info.removed)
-            .ok_or(Error::AttesterNotFound)?;
+        let mut info: StoredAttesterInfo =
+            Self::enrolled(&env, &attester).ok_or(Error::AttesterNotFound)?;
         info.suspended = false;
         info.suspension_reason = None;
         info.suspended_since = None;
         storage::set(&env, &DataKey::Attester(attester.clone()), &info);
         Self::record_status_change(&env, &attester, true);
         Self::emit_state_changed(&env, &attester);
-        AttesterReinstated {
+        let event = AttesterReinstated {
             attester,
             contract_kind: Symbol::new(&env, "attester_registry"),
             schema_version: EVENT_SCHEMA_VERSION,
             seq: storage::next_event_seq(&env),
-        }
-        .publish(&env);
+        };
+        Self::publish_set_event(&env, &event);
         storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         Ok(())
     }
@@ -1846,13 +1822,9 @@ impl AttesterRegistry {
     ) -> Result<(), Error> {
         attester.require_auth();
         Self::require_not_paused(&env)?;
-        let info: StoredAttesterInfo = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Attester(attester.clone()))
-            .filter(|info: &StoredAttesterInfo| !info.removed && !info.suspended)
-            .ok_or(Error::AttesterNotFound)?;
-        let _ = info;
+        if !Self::is_attester(env.clone(), attester.clone()) {
+            return Err(Error::AttesterNotFound);
+        }
         if scope != Symbol::new(&env, "attest") {
             return Err(Error::InvalidSessionScope);
         }
@@ -1974,18 +1946,37 @@ impl AttesterRegistry {
     /// with `AttesterNotFound` if the delegating attester is no longer active,
     /// and with `SessionNotFound` if the session's generation is stale.
     pub fn is_session_valid(env: Env, session_pk: BytesN<32>, scope: Symbol) -> Result<(), Error> {
-        Self::resolve_session(&env, &session_pk, &scope).map(|_| ())
+        Self::resolve_session(env, session_pk, scope).map(|_| ())
     }
 
-    /// Resolve `session_pk` to its live [`SessionKey`] record, enforcing expiry,
-    /// scope, generation, and attester activity. Shared by `is_session_valid`
-    /// and callers that need the resolved record.
+    /// Resolve `session_pk` to its live [`SessionKey`] record, which carries
+    /// the owning `attester` and the authorized `scope`.
+    ///
+    /// This is the single source of truth for session validity: it enforces
+    /// expiry, scope, session generation, and the full `is_attester` check
+    /// (suspension, removal, scheduled removal, validity window).
+    /// `is_session_valid` and `attestation-registry.attest_with_session` rely
+    /// on this call only and must not re-implement any part of it.
     pub fn resolve_session(
         env: Env,
         session_pk: BytesN<32>,
         scope: Symbol,
     ) -> Result<SessionKey, Error> {
-        Self::resolve_session(&env, &session_pk, &scope)
+        let session: SessionKey = storage::get(&env, &DataKey::SessionKey(session_pk))
+            .ok_or(Error::SessionNotFound)?;
+        if env.ledger().timestamp() >= session.expires_at {
+            return Err(Error::SessionExpired);
+        }
+        if session.scope != scope {
+            return Err(Error::SessionScopeMismatch);
+        }
+        if session.generation != Self::session_generation(&env, &session.attester) {
+            return Err(Error::SessionNotFound);
+        }
+        if !Self::is_attester(env, session.attester.clone()) {
+            return Err(Error::AttesterNotFound);
+        }
+        Ok(session)
     }
 
     /// Return the stored session key record for `session_pk`, if any.
@@ -2279,8 +2270,81 @@ impl AttesterRegistry {
         }
     }
 
+    /// The stored record of `attester` if it is enrolled and no scheduled
+    /// removal has taken effect.
+    fn enrolled(env: &Env, attester: &Address) -> Option<StoredAttesterInfo> {
+        storage::get(env, &DataKey::Attester(attester.clone()))
+            .filter(|info: &StoredAttesterInfo| !info.removed)
+            .filter(|_| !Self::removal_effective(env, attester, env.ledger().timestamp()))
+    }
+
+    /// Mark `attester` removed and release everything tied to its enrollment:
+    /// licence, regional quota slot, schedule and sessions. Shared by every
+    /// removal path; callers own `AttesterCount` and the event. Returns `false`
+    /// if the attester was not enrolled.
+    ///
+    /// If a scheduled removal is already due, the removal is recorded at its
+    /// due time, so `is_attester_at` answers the same before and after this.
+    fn finalize_removal(env: &Env, attester: &Address) -> bool {
+        let key = DataKey::Attester(attester.clone());
+        let Some(mut info) = storage::get::<_, StoredAttesterInfo>(env, &key)
+            .filter(|info: &StoredAttesterInfo| !info.removed)
+        else {
+            return false;
+        };
+        let now = env.ledger().timestamp();
+        let schedule_key = DataKey::ScheduledRemoval(attester.clone());
+        let removed_at = storage::get::<_, u64>(env, &schedule_key).map_or(now, |at| at.min(now));
+        info.removed = true;
+        info.suspended = false;
+        info.suspension_reason = None;
+        info.suspended_since = None;
+        info.trust_revoked_after = Some(removed_at);
+        if let Some(license_hash) = info.license_hash.clone() {
+            Self::release_license(env, &license_hash, attester);
+        }
+        storage::set(env, &key, &info);
+        storage::remove(env, &schedule_key);
+        Self::clear_regional_attester(env, attester);
+        Self::bump_session_generation(env, attester);
+        Self::clear_attester_sessions(env, attester);
+        Self::record_status_change_at(env, attester, false, removed_at);
+        true
+    }
+
+    /// Fold `event` into the attester-set commitment, then publish it. Every
+    /// event that changes the attester set must go through here.
+    fn publish_set_event(env: &Env, event: &impl Event) {
+        let (acc, seq) = Self::get_attester_set_commitment(env.clone());
+        let mut payload: Bytes = acc.into();
+        // loop-bound: event topics -- at most 4, fixed per event type
+        for topic in event.topics(env).iter() {
+            payload.append(&topic.to_xdr(env));
+        }
+        payload.append(&event.data(env).to_xdr(env));
+        let acc = env.crypto().sha256(&payload).to_bytes();
+        storage::set(env, &DataKey::AttesterSetCommitment, &(acc, seq + 1));
+        event.publish(env);
+    }
+
+    fn regional_attester_total(env: &Env) -> u32 {
+        storage::get(env, &DataKey::RegionalAttesterTotal).unwrap_or(0)
+    }
+
+    /// Move a regional enrollment to a rotated key. A rotation is not a new
+    /// enrollment, so no active, lifetime or windowed quota is consumed.
+    fn transfer_regional_attester(env: &Env, previous: &Address, new: &Address) {
+        let key = DataKey::RegionalAttester(previous.clone());
+        if let Some(registrar) = storage::get::<_, Address>(env, &key) {
+            storage::remove(env, &key);
+            storage::set(env, &DataKey::RegionalAttester(new.clone()), &registrar);
+        }
+    }
+
     fn record_regional_attester(env: &Env, registrar: &Address, attester: &Address) {
         storage::set(env, &DataKey::RegionalAttester(attester.clone()), registrar);
+        let total = Self::regional_attester_total(env);
+        storage::set(env, &DataKey::RegionalAttesterTotal, &(total + 1));
         let count_key = DataKey::RegionalRegistrarCount(registrar.clone());
         let count = Self::regional_registrar_count(env, registrar);
         storage::set(env, &count_key, &(count + 1));
@@ -2344,7 +2408,8 @@ impl AttesterRegistry {
         storage::get(env, &DataKey::RegionalRegistrarWindow(registrar.clone())).unwrap_or(0)
     }
 
-    /// Whether a scheduled removal for `attester` has taken effect by `timestamp`.
+    /// Whether a scheduled removal for `attester` has taken effect by
+    /// `timestamp`. Deliberately independent of the pause flag.
     fn removal_effective(env: &Env, attester: &Address, timestamp: u64) -> bool {
         env.storage()
             .persistent()
@@ -2391,12 +2456,12 @@ impl AttesterRegistry {
     }
 
     fn clear_regional_attester(env: &Env, attester: &Address) {
-        env.storage()
-            .persistent()
-            .remove(&DataKey::ScheduledRemoval(attester.clone()));
         let key = DataKey::RegionalAttester(attester.clone());
         if let Some(registrar) = storage::get::<_, Address>(env, &key) {
             storage::remove(env, &key);
+            // Saturating: enrollments that predate this key were never added.
+            let total = Self::regional_attester_total(env).saturating_sub(1);
+            storage::set(env, &DataKey::RegionalAttesterTotal, &total);
             let count = Self::regional_registrar_count(env, &registrar);
             if count > 0 {
                 let count_key = DataKey::RegionalRegistrarCount(registrar);
@@ -2430,39 +2495,6 @@ impl AttesterRegistry {
             &next,
         );
         next
-    }
-
-    /// Shared session validation: expiry, scope, generation, and attester
-    /// activity. Returns the resolved session record on success.
-    fn resolve_session(
-        env: &Env,
-        session_pk: &BytesN<32>,
-        scope: &Symbol,
-    ) -> Result<SessionKey, Error> {
-        let session: SessionKey = env
-            .storage()
-            .persistent()
-            .get(&DataKey::SessionKey(session_pk.clone()))
-            .ok_or(Error::SessionNotFound)?;
-        if env.ledger().timestamp() >= session.expires_at {
-            return Err(Error::SessionExpired);
-        }
-        if &session.scope != scope {
-            return Err(Error::SessionScopeMismatch);
-        }
-        if session.generation != Self::session_generation(env, &session.attester) {
-            return Err(Error::SessionNotFound);
-        }
-        let active = env
-            .storage()
-            .persistent()
-            .get::<_, StoredAttesterInfo>(&DataKey::Attester(session.attester.clone()))
-            .map(|info| !info.removed && !info.suspended)
-            .unwrap_or(false);
-        if !active {
-            return Err(Error::AttesterNotFound);
-        }
-        Ok(session)
     }
 
     fn remove_session(env: &Env, attester: &Address, session_pk: &BytesN<32>) {
@@ -2695,6 +2727,10 @@ impl AttesterRegistry {
     }
 
     fn record_status_change(env: &Env, attester: &Address, active: bool) {
+        Self::record_status_change_at(env, attester, active, env.ledger().timestamp());
+    }
+
+    fn record_status_change_at(env: &Env, attester: &Address, active: bool, timestamp: u64) {
         let count: u32 =
             storage::get(env, &DataKey::AttesterStatusChangeCount(attester.clone())).unwrap_or(0);
         let sequence = count + 1;
@@ -2702,7 +2738,7 @@ impl AttesterRegistry {
             env,
             &DataKey::AttesterStatusChange(attester.clone(), sequence),
             &AttesterStatusChange {
-                timestamp: env.ledger().timestamp(),
+                timestamp,
                 active,
             },
         );

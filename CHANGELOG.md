@@ -12,7 +12,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **attester-registry: attester-set commitment (#831).**
+  `get_attester_set_commitment` returns a hash chain over attester-set events
+  and its length; the indexer verifies it on every reconciliation run.
+
 ### Changed
+
+- **Session validity has one source of truth (#830).** `resolve_session`
+  applies the full `is_attester` check, and `attestation-registry` relies on it
+  alone. `attest_with_session` returns `SessionNotFound` (32), `SessionExpired`
+  (33) or `SessionScopeMismatch` (34).
+- **attester-registry: regional quota accounting (#832).** Quota counts live
+  enrollments; rotation no longer consumes lifetime or windowed quota.
+  `check_invariants` adds `regional_count_exceeds_total`.
+- **attester-registry: scheduled removal semantics (#833).** A due removal takes
+  effect whether or not the contract is paused, and is final. Changing an
+  attester's region no longer drops its schedule, and finalizing a due removal
+  no longer makes `is_attester_at` report the attester active after the due time.
 
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**
   `consent_attestation` rejects `attestation_expires_at > now +
