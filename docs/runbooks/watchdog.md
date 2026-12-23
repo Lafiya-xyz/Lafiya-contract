@@ -355,6 +355,22 @@ lafiya-watchdog --config watchdog.toml replay --events exported-events.jsonl
 RPC retains events for a limited window (about 7 days on public providers);
 older ranges need an archive RPC or an indexer export.
 
+## Fraud-scoring backtest
+
+Run the fraud rules over an exported historical event file and compare their
+flags with a labelled incident file:
+
+```bash
+lafiya-watchdog --config watchdog.toml backtest \
+  --events exported-events.jsonl \
+  --labels dashboard/fixtures/fraud-incidents.json \
+  --profiles dashboard/fixtures/attesters.json
+```
+
+The label file is either an object mapping attester addresses to `true`/`false`,
+or JSONL containing `attester` plus `fraud` or `labelled_fraud`. The command
+prints precision, recall, and the counted true/false positives and negatives.
+
 ## Testing against a local quickstart
 
 ```bash

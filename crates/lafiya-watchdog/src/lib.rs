@@ -15,6 +15,7 @@
 //!   guardian multisig signing. The watchdog never holds keys and never
 //!   executes a pause itself.
 
+pub mod backtest;
 pub mod config;
 pub mod heartbeat;
 pub mod privilege;
@@ -28,6 +29,7 @@ pub use heartbeat::{Heartbeat, HeartbeatConfig};
 pub use privilege::{PrivilegeGraph, NEW_ADMIN_PATH};
 pub use proposal::{PauseProposal, ProposalPolicy};
 pub use state::{AlertFingerprint, PersistentState, RuleWindowState, StateStore};
+pub use backtest::{backtest, BacktestReport};
 
 pub use rules::{
     ApprovalBurstRule, ClaimByReaddedAttesterRule, LargeWithdrawalRule, PoolInvariantDriftRule,
