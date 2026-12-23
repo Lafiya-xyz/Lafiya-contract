@@ -541,6 +541,8 @@ jobs:
         run: python3 scripts/conformance/gen_catalog.py --check
       - name: Check ADR numbering
         run: python3 scripts/check_adr_numbering.py
+      - name: Check invariant traceability (audit/invariants.md)
+        run: python3 scripts/check_invariant_traceability.py
       - name: Mainnet readiness gate
         run: |
           python3 scripts/check_mainnet_readiness.py
@@ -576,6 +578,30 @@ jobs:
           path: target/fraud-scoring/report.json
           retention-days: 7
 
+  # Formal verification of the incentive-pool accounting arithmetic (issue
+  # #868). Kani proves no-overflow, non-negativity and conservation properties
+  # for all inputs within the harness bounds; results are summarized in
+  # formal-verification/invariants.md. Kani requires a nightly toolchain, so
+  # this job is allowed to be slow and runs only when Rust paths change.
+  kani:
+    name: Kani (incentive-pool accounting)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Kani
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/model-checking/kani/release/kani-latest-x86_64-unknown-linux-gnu.tar.gz \
+            -o /tmp/kani.tar.gz
+          mkdir -p "$HOME/.kani"
+          tar -xzf /tmp/kani.tar.gz -C "$HOME/.kani"
+          echo "$HOME/.kani/kani-$(ls "$HOME/.kani" | head -1)/bin" >> "$GITHUB_PATH"
+      - name: Run incentive-pool Kani harnesses
+        run: cargo kani -p incentive-pool --locked
+
   # QR physical-robustness harness. Regenerates the seeded degradation corpus
   # and fails if the committed data under docs/specs/ is stale.
   qr-robustness:
@@ -603,7 +629,7 @@ jobs:
   ci-success:
     name: ci-success
     if: always()
-    needs: [shell-lint, changes, workspace-lint, msrv, fmt, clippy, build-tests, test, test-report, crates-build, crates-clippy, crates-test, cli-cross-platform, crates-deny, bindings-drift, build-wasm, docs-checks]
+    needs: [shell-lint, changes, workspace-lint, msrv, fmt, clippy, build-tests, test, test-report, crates-build, crates-clippy, crates-test, cli-cross-platform, crates-deny, bindings-drift, build-wasm, docs-checks, kani]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate results

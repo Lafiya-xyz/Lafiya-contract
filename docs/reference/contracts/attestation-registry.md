@@ -215,6 +215,27 @@ fn get_attester_registry() -> Result<Address, Error>
 
 Return the configured attester-registry contract address.
 
+### `get_facility_registry`
+
+```rust
+fn get_facility_registry() -> Result<Address, Error>
+```
+
+Return the configured facility-registry contract address.
+
+### `refresh_dependencies`
+
+```rust
+fn refresh_dependencies() -> Result<(), Error>
+```
+
+Re-read the interface major versions of the configured `attester-registry`
+and `facility-registry` dependencies and store them. Requires the admin's
+authorization. Run this after upgrading a dependency to a compatible
+interface version; until it is called, calls that consult the dependency
+fail with `IncompatibleDependency` if the dependency's major version no
+longer matches the version recorded when it was set.
+
 ### `initialize`
 
 ```rust
@@ -277,8 +298,26 @@ fn set_attester_registry(new_registry: Address) -> Result<(), Error>
 ```
 
 Change the attester-registry contract this registry consults for
-allowlist checks. Requires the admin's authorization. Emits
-`AttesterRegistryRepointed` for indexer/audit visibility.
+allowlist checks. Requires the admin's authorization. Records the
+dependency's interface major version (from `get_interface`) alongside the
+address; subsequent calls that consult the dependency fail with
+`IncompatibleDependency` if its major version changes until
+`refresh_dependencies` is called. Emits `AttesterRegistryRepointed` for
+indexer/audit visibility.
+
+### `set_facility_registry`
+
+```rust
+fn set_facility_registry(new_registry: Address) -> Result<(), Error>
+```
+
+Change the facility-registry contract this registry consults for facility
+status checks. Requires the admin's authorization. Records the
+dependency's interface major version (from `get_interface`) alongside the
+address; subsequent calls that consult the dependency fail with
+`IncompatibleDependency` if its major version changes until
+`refresh_dependencies` is called. Emits `FacilityRegistryRepointed` for
+indexer/audit visibility.
 
 ### `unpause`
 
@@ -372,6 +411,7 @@ Activated Merkle root over the segment hashes of an epoch.
 | 12 | `StatusListIncomplete` | The status-list root cannot be activated because a referenced segment for the epoch is missing. |
 | 13 | `StatusListRootMismatch` | The recomputed Merkle root over the epoch's segment hashes does not match the supplied root. |
 | 14 | `RevocationNotMonotonic` | A publish attempted to clear a bit that was set in the previous epoch without using `unrevoke_status_list_bit`. |
+| 15 | `IncompatibleDependency` | A configured dependency (`attester-registry` or `facility-registry`) reports an interface major version that does not match the version recorded when it was set. Re-run `refresh_dependencies` after a compatible upgrade, or repoint the dependency with `set_attester_registry` / `set_facility_registry`. |
 
 ## Events
 
@@ -387,6 +427,7 @@ Activated Merkle root over the segment hashes of an epoch.
 | `StatusListRootSet` | `"status_list_root_set"`, `epoch: u64` | `root: BytesN<32>` | Emitted when an epoch's status-list root is activated. |
 | `StatusListBitUnrevoked` | `"status_list_bit_unrevoked"`, `epoch: u64`, `segment_index: u32`, `bit_index: u32` |  | Emitted when a revocation bit is explicitly cleared via `unrevoke_status_list_bit`. |
 | `AttesterRegistryRepointed` | `"attester_registry_repointed"`, `previous: Address`, `new: Address` |  | Emitted when the `attester-registry` contract this registry consults is repointed. |
+| `FacilityRegistryRepointed` | `"facility_registry_repointed"`, `previous: Address`, `new: Address` |  | Emitted when the `facility-registry` contract this registry consults is repointed. |
 | `FacilityDeactivated` | `"facility_deactivated"`, `facility: Address` | `reason: DeactivationReason`, `deactivated_at: u64` | Emitted when a facility is deactivated, recording the reason code and timestamp. |
 | `FacilityReactivated` | `"facility_reactivated"`, `facility: Address` | `reactivated_at: u64` | Emitted when a facility is reactivated. |
 | `Paused` | `"paused"`, `by: Address` |  | Emitted when state-changing operations are paused. |
@@ -401,7 +442,7 @@ are unchanged by this layout.
 
 | Module | Responsibility |
 | --- | --- |
-| `admin.rs` | Admin transfer, pause/unpause, registry repointing. |
+| `admin.rs` | Admin transfer, pause/unpause, registry repointing, dependency interface-version refresh. |
 | `attest.rs` | Single attestations, history, TTL extension. |
 | `consent.rs` | Consent records and patient-scoped consent checks. |
 | `batch.rs` | Batched attestation submission. |

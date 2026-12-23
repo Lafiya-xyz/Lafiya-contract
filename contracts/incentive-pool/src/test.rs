@@ -1354,3 +1354,269 @@ fn check_invariants_detects_role_inconsistency() {
     let report = client.check_invariants();
     assert_violation(&report, InvariantViolation::RoleInconsistent);
 }
+
+// ─────────────── Invariant traceability (KI-9 / #869) ───────────────
+//
+// Each test below names the invariant ID from `audit/invariants.md` that it
+// covers. `scripts/check_invariant_traceability.py` fails CI if an invariant
+// ID has no test referencing it.
+
+/// INV-IP-01: total paid never exceeds total deposited.
+#[test]
+fn inv_ip_01_paid_never_exceeds_deposited() {
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+
+    client.fund(&(3 * ONE_UNIT));
+    for i in 0..3u8 {
+        let id = BytesN::from_array(&env, &[i; 32]);
+        client.approve_work_item(&id, &attester, &ONE_UNIT);
+        client.claim(&id);
+        assert!(client.get_total_paid() <= client.get_total_deposited());
+    }
+    assert_eq!(client.get_total_paid(), 3 * ONE_UNIT);
+    assert_eq!(client.get_total_deposited(), 3 * ONE_UNIT);
+}
+
+/// INV-IP-02: the pool's token balance always covers reserved vesting
+/// liabilities plus outstanding approved-but-unclaimed payouts.
+#[test]
+fn inv_ip_02_token_balance_covers_liabilities() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, attester_registry, _admin, _approver, token, _ta) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+
+    client.fund(&(10 * ONE_UNIT));
+    let grant_id =
+        client.create_vesting_grant(&attester, &(4 * ONE_UNIT), &1_000, &1_000, &10_000);
+    let id = BytesN::from_array(&env, &[1u8; 32]);
+    client.approve_work_item(&id, &attester, &ONE_UNIT);
+
+    env.ledger().with_mut(|l| l.timestamp = 6_000);
+    client.claim_vested(&grant_id);
+
+    let token_client = soroban_sdk::token::Client::new(&env, &token);
+    let balance = token_client.balance(&client.address);
+    assert!(balance >= client.get_reserved_vesting());
+    assert!(balance >= client.get_total_deposited() - client.get_total_paid());
+}
+
+/// INV-IP-03: a work item can be claimed at most once.
+#[test]
+fn inv_ip_03_work_item_claimed_at_most_once() {
+    let (env, client, attester_registry, _admin, _approver, token, _ta) = setup();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+
+    client.fund(&(2 * ONE_UNIT));
+    let id = BytesN::from_array(&env, &[1u8; 32]);
+    client.approve_work_item(&id, &attester, &ONE_UNIT);
+    client.claim(&id);
+
+    assert_eq!(client.try_claim(&id), Err(Ok(Error::WorkItemAlreadyClaimed)));
+    let token_client = soroban_sdk::token::Client::new(&env, &token);
+    assert_eq!(token_client.balance(&attester), ONE_UNIT);
+    assert_eq!(client.get_total_paid(), ONE_UNIT);
+}
+
+/// INV-IP-04: a work item can be approved at most once.
+#[test]
+fn inv_ip_04_work_item_approved_at_most_once() {
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+
+    let id = BytesN::from_array(&env, &[1u8; 32]);
+    client.approve_work_item(&id, &attester, &ONE_UNIT);
+
+    assert_eq!(
+        client.try_approve_work_item(&id, &attester, &ONE_UNIT),
+        Err(Ok(Error::WorkItemAlreadyApproved))
+    );
+    assert_eq!(client.get_work_item(&id).unwrap().payout_amount, ONE_UNIT);
+}
+
+/// INV-IP-05: no single approval may exceed `max_per_claim`.
+#[test]
+fn inv_ip_05_approval_respects_per_claim_cap() {
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+
+    let id = BytesN::from_array(&env, &[1u8; 32]);
+    assert_eq!(
+        client.try_approve_work_item(&id, &attester, &(CLAIM_CAP + 1)),
+        Err(Ok(Error::PayoutCapExceeded))
+    );
+    assert!(!client.is_work_item_approved(&id));
+
+    client.approve_work_item(&id, &attester, &CLAIM_CAP);
+    assert_eq!(client.get_work_item(&id).unwrap().payout_amount, CLAIM_CAP);
+}
+
+/// INV-IP-06: an attester's cumulative claims never exceed `max_per_attester`.
+#[test]
+fn inv_ip_06_attester_cumulative_claims_respect_cap() {
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+
+    client.set_max_per_claim(&POOL_CAP);
+    client.fund(&(2 * POOL_CAP));
+
+    let id1 = BytesN::from_array(&env, &[1u8; 32]);
+    client.approve_work_item(&id1, &attester, &POOL_CAP);
+    client.claim(&id1);
+
+    let id2 = BytesN::from_array(&env, &[2u8; 32]);
+    client.approve_work_item(&id2, &attester, &ONE_UNIT);
+    assert_eq!(
+        client.try_claim(&id2),
+        Err(Ok(Error::AttesterClaimCapExceeded))
+    );
+    assert_eq!(client.get_attester_total_claimed(&attester), POOL_CAP);
+}
+
+/// INV-IP-07: only allowlisted attesters can be approved or paid.
+#[test]
+fn inv_ip_07_only_allowlisted_attesters_are_paid() {
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
+    let attester = Address::generate(&env);
+    let id = BytesN::from_array(&env, &[1u8; 32]);
+
+    assert_eq!(
+        client.try_approve_work_item(&id, &attester, &ONE_UNIT),
+        Err(Ok(Error::AttesterNotAllowlisted))
+    );
+
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    client.fund(&ONE_UNIT);
+    client.approve_work_item(&id, &attester, &ONE_UNIT);
+    attester_registry.suspend_attester(&attester_registry.get_admin(), &attester);
+
+    assert_eq!(
+        client.try_claim(&id),
+        Err(Ok(Error::AttesterNotAllowlisted))
+    );
+    assert_eq!(client.get_total_paid(), 0);
+}
+
+/// INV-IP-08: while paused, every state-mutating entry point is rejected.
+#[test]
+fn inv_ip_08_paused_blocks_all_mutations() {
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+
+    client.fund(&(2 * ONE_UNIT));
+    let id = BytesN::from_array(&env, &[1u8; 32]);
+    client.approve_work_item(&id, &attester, &ONE_UNIT);
+    client.pause();
+
+    let recipient = Address::generate(&env);
+    assert_eq!(client.try_fund(&ONE_UNIT), Err(Ok(Error::ContractPaused)));
+    assert_eq!(
+        client.try_withdraw(&recipient, &ONE_UNIT),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(
+        client.try_approve_work_item(&BytesN::from_array(&env, &[2u8; 32]), &attester, &ONE_UNIT),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(client.try_claim(&id), Err(Ok(Error::ContractPaused)));
+}
+
+/// INV-IP-09: reserved vesting is never withdrawable by the admin.
+#[test]
+fn inv_ip_09_reserved_vesting_is_not_withdrawable() {
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+
+    client.fund(&(10 * ONE_UNIT));
+    client.create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+
+    let recipient = Address::generate(&env);
+    assert_eq!(
+        client.try_withdraw(&recipient, &ONE_UNIT),
+        Err(Ok(Error::InsufficientPoolBalance))
+    );
+    assert_eq!(client.get_reserved_vesting(), 10 * ONE_UNIT);
+}
+
+/// INV-IP-10: a vesting grant is forfeitable at most once.
+#[test]
+fn inv_ip_10_vesting_grant_forfeited_at_most_once() {
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup_vesting();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+
+    client.fund(&(10 * ONE_UNIT));
+    let grant_id =
+        client.create_vesting_grant(&attester, &(10 * ONE_UNIT), &1_000, &1_000, &10_000);
+    client.forfeit_vesting_grant(&grant_id);
+
+    assert_eq!(
+        client.try_forfeit_vesting_grant(&grant_id),
+        Err(Ok(Error::VestingGrantAlreadyForfeited))
+    );
+    assert_eq!(client.get_reserved_vesting(), 0);
+}
+
+/// INV-IP-11: the applied payout schedule version never regresses.
+#[test]
+fn inv_ip_11_schedule_version_never_regresses() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+    let (work_type, rural) = (1u32, 2u32);
+
+    client.propose_payout_rate(&work_type, &rural, &ONE_UNIT);
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    let v1 = client.apply_payout_rate(&work_type, &rural);
+
+    client.propose_payout_rate(&work_type, &rural, &(2 * ONE_UNIT));
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    let v2 = client.apply_payout_rate(&work_type, &rural);
+
+    assert!(v2 > v1);
+    assert_eq!(client.get_schedule_version(), v2);
+}
+
+/// INV-IP-12: admin transfer requires the pending admin to accept.
+#[test]
+fn inv_ip_12_admin_transfer_requires_acceptance() {
+    let (env, client, _registry, admin, _approver, _token, _ta) = setup();
+    let new_admin = Address::generate(&env);
+
+    client.propose_admin(&new_admin);
+    // Proposal alone does not move the admin role.
+    assert_eq!(client.get_admin(), admin);
+
+    client.accept_admin();
+    assert_eq!(client.get_admin(), new_admin);
+    assert_eq!(client.try_accept_admin(), Err(Ok(Error::NoPendingTransfer)));
+}
+
+/// INV-IP-13: a healthy pool reports no invariant violations.
+#[test]
+fn inv_ip_13_check_invariants_clean_on_healthy_pool() {
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+
+    client.fund(&(10 * ONE_UNIT));
+    let id = BytesN::from_array(&env, &[1u8; 32]);
+    client.approve_work_item(&id, &attester, &ONE_UNIT);
+    client.claim(&id);
+
+    let report = client.check_invariants();
+    assert!(
+        report.violations.is_empty(),
+        "unexpected violations: {:?}",
+        report.violations
+    );
+}

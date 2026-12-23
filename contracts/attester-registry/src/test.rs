@@ -2122,3 +2122,323 @@ fn update_attester_info_rejects_oversized_license_metadata() {
         Err(Ok(Error::InputTooLong))
     );
 }
+
+// ---------------------------------------------------------------------------
+// Gap invariants (KI-9): each test below names the invariant ID it covers so
+// `scripts/check_invariant_traceability.py` can verify traceability against
+// `audit/invariants.md`.
+// ---------------------------------------------------------------------------
+
+/// INV-AR-01: the stored attester count always equals the number of live
+/// (non-removed) attester records.
+#[test]
+fn inv_ar_01_attester_count_matches_live_records() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    client.add_attester(&admin, &a);
+    client.add_attester(&admin, &b);
+    assert_eq!(client.get_attester_count(), 2);
+
+    // Re-adding an existing attester must not double count.
+    client.add_attester(&admin, &a);
+    assert_eq!(client.get_attester_count(), 2);
+
+    client.remove_attester(&admin, &a);
+    assert_eq!(client.get_attester_count(), 1);
+
+    // Removing an already-removed attester must not underflow the count.
+    client.remove_attester(&admin, &a);
+    assert_eq!(client.get_attester_count(), 1);
+
+    client.revoke_attester(&b);
+    assert_eq!(client.get_attester_count(), 0);
+}
+
+/// INV-AR-02: a suspended attester is never reported as an active attester,
+/// and reinstatement restores active status.
+#[test]
+fn inv_ar_02_suspended_attester_is_never_active() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    assert!(client.is_attester(&attester));
+
+    client.suspend_attester(&admin, &attester);
+    assert!(!client.is_attester(&attester));
+    assert!(!client.is_attester_for_region(&attester, &String::from_str(&env, "NG-LA")));
+    assert_eq!(
+        client.get_attester_status(&attester).unwrap().status,
+        AttesterStatusKind::Suspended
+    );
+
+    client.reinstate_attester(&admin, &attester);
+    assert!(client.is_attester(&attester));
+    assert_eq!(
+        client.get_attester_status(&attester).unwrap().status,
+        AttesterStatusKind::Active
+    );
+}
+
+/// INV-AR-03: a removed or revoked attester leaves no readable status and is
+/// never reported as an attester.
+#[test]
+fn inv_ar_03_removed_attester_has_no_status() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let removed = Address::generate(&env);
+    client.add_attester(&admin, &removed);
+    client.remove_attester(&admin, &removed);
+    assert!(!client.is_attester(&removed));
+    assert_eq!(client.get_attester_status(&removed), None);
+    assert_eq!(client.get_attester_info(&removed), None);
+
+    let revoked = Address::generate(&env);
+    client.add_attester(&admin, &revoked);
+    client.revoke_attester(&revoked);
+    assert!(!client.is_attester(&revoked));
+    assert_eq!(client.get_attester_status(&revoked), None);
+    assert_eq!(client.get_attester_info(&revoked), None);
+}
+
+/// INV-AR-04: the attester count never exceeds the configured maximum, and
+/// lowering the cap never evicts existing attesters.
+#[test]
+fn inv_ar_04_attester_count_never_exceeds_cap() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    client.set_max_attesters(&2);
+
+    client.add_attester(&admin, &Address::generate(&env));
+    client.add_attester(&admin, &Address::generate(&env));
+    assert_eq!(client.get_attester_count(), 2);
+    assert_eq!(
+        client.try_add_attester(&admin, &Address::generate(&env)),
+        Err(Ok(Error::AllowlistFull))
+    );
+    assert_eq!(client.get_attester_count(), 2);
+
+    // Lowering the cap below the current count must not evict anyone.
+    client.set_max_attesters(&1);
+    assert_eq!(client.get_attester_count(), 2);
+    assert_eq!(
+        client.try_add_attester(&admin, &Address::generate(&env)),
+        Err(Ok(Error::AllowlistFull))
+    );
+}
+
+/// INV-AR-05: a regional registrar's quota counter always equals the number of
+/// live attesters it enrolled in its region.
+#[test]
+fn inv_ar_05_regional_registrar_count_tracks_enrollments() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let registrar = Address::generate(&env);
+    client.set_regional_registrar(&registrar, &String::from_str(&env, "NG-LA"), &2);
+
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    client.add_attester(&registrar, &first);
+    assert_eq!(client.get_regional_registrar_count(&registrar), 1);
+    client.add_attester(&registrar, &second);
+    assert_eq!(client.get_regional_registrar_count(&registrar), 2);
+
+    // Quota is enforced at the boundary.
+    assert_eq!(
+        client.try_add_attester(&registrar, &Address::generate(&env)),
+        Err(Ok(Error::RegionalQuotaExceeded))
+    );
+
+    client.remove_attester(&admin, &first);
+    assert_eq!(client.get_regional_registrar_count(&registrar), 1);
+    client.remove_attester(&admin, &second);
+    assert_eq!(client.get_regional_registrar_count(&registrar), 0);
+}
+
+/// INV-AR-06: session keys are only valid for an active attester, within their
+/// expiry, and for the scope they were delegated with.
+#[test]
+fn inv_ar_06_session_keys_require_active_attester_and_matching_scope() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    let session_pk = BytesN::from_array(&env, &[11u8; 32]);
+    let scope = Symbol::new(&env, "attest");
+    let expires_at = env.ledger().timestamp() + 100;
+    client.delegate_session_key(&attester, &session_pk, &expires_at, &scope);
+
+    assert_eq!(client.is_session_valid(&attester, &session_pk, &scope), Ok(()));
+    assert_eq!(
+        client.is_session_valid(&attester, &session_pk, &Symbol::new(&env, "revoke")),
+        Err(Ok(Error::SessionScopeMismatch))
+    );
+
+    // Expiry invalidates the session.
+    env.ledger().set_timestamp(expires_at + 1);
+    assert_eq!(
+        client.is_session_valid(&attester, &session_pk, &scope),
+        Err(Ok(Error::SessionExpired))
+    );
+
+    // Suspension invalidates every session regardless of expiry.
+    env.ledger().set_timestamp(0);
+    let fresh_pk = BytesN::from_array(&env, &[12u8; 32]);
+    client.delegate_session_key(&attester, &fresh_pk, &expires_at, &scope);
+    client.suspend_attester(&admin, &attester);
+    assert_eq!(
+        client.is_session_valid(&attester, &fresh_pk, &scope),
+        Err(Ok(Error::SessionNotFound))
+    );
+}
+
+/// INV-AR-07: the number of session keys per attester never exceeds
+/// `MAX_SESSIONS_PER_ATTESTER`.
+#[test]
+fn inv_ar_07_session_count_is_bounded() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    let scope = Symbol::new(&env, "attest");
+    let expires_at = env.ledger().timestamp() + 1_000;
+
+    for i in 0..MAX_SESSIONS_PER_ATTESTER {
+        let session_pk = BytesN::from_array(&env, &[i as u8; 32]);
+        client.delegate_session_key(&attester, &session_pk, &expires_at, &scope);
+    }
+
+    let overflow_pk = BytesN::from_array(&env, &[0xeeu8; 32]);
+    assert_eq!(
+        client.try_delegate_session_key(&attester, &overflow_pk, &expires_at, &scope),
+        Err(Ok(Error::SessionLimitReached))
+    );
+    assert_eq!(
+        client.is_session_valid(&attester, &overflow_pk, &scope),
+        Err(Ok(Error::SessionNotFound))
+    );
+}
+
+/// INV-AR-08: the contract's token balance always covers outstanding bonds
+/// plus unswept slashed funds.
+#[test]
+fn inv_ar_08_token_balance_covers_bonds_and_unswept_slashes() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &1_000);
+    client.slash(&admin, &attester, &250);
+
+    let report = client.bond_reconcile();
+    assert_eq!(report.total_bonds, 750);
+    assert_eq!(report.slashed_unswept, 250);
+    assert_eq!(report.token_balance, 1_000);
+    assert_eq!(
+        report.token_balance,
+        report.total_bonds + report.slashed_unswept
+    );
+    assert!(!report.drift_detected);
+    assert_eq!(client.check_invariants(), Ok(()));
+}
+
+/// INV-AR-09: an attester's bond never exceeds the total bonded balance and
+/// unbonding never returns more than was bonded.
+#[test]
+fn inv_ar_09_bond_balance_is_conserved() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &500);
+    assert_eq!(client.get_bond(&attester), 500);
+
+    client.unbond(&attester, &200);
+    assert_eq!(client.get_bond(&attester), 300);
+    assert_eq!(client.bond_reconcile().total_bonds, 300);
+
+    // Unbonding more than the outstanding bond must not succeed.
+    assert!(client.try_unbond(&attester, &1_000).is_err());
+    assert_eq!(client.get_bond(&attester), 300);
+    assert_eq!(client.bond_reconcile().total_bonds, 300);
+}
+
+/// INV-AR-10: the event sequence number is strictly monotonic across every
+/// mutating entry point.
+#[test]
+fn inv_ar_10_event_sequence_is_monotonic() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    let first = last_seq(&env, &client.address);
+
+    client.suspend_attester(&admin, &attester);
+    let second = last_seq(&env, &client.address);
+    assert!(second > first);
+
+    client.reinstate_attester(&admin, &attester);
+    let third = last_seq(&env, &client.address);
+    assert!(third > second);
+
+    client.remove_attester(&admin, &attester);
+    let fourth = last_seq(&env, &client.address);
+    assert!(fourth > third);
+}
+
+/// INV-AR-11: the admin address is only changed through the two-step
+/// propose/accept handshake, and the pending proposal is cleared on accept.
+#[test]
+fn inv_ar_11_admin_transfer_requires_acceptance() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+
+    let new_admin = Address::generate(&env);
+    client.propose_admin(&new_admin);
+    // Proposing alone must not change the admin.
+    assert_eq!(client.get_admin(), admin);
+
+    client.accept_admin();
+    assert_eq!(client.get_admin(), new_admin);
+
+    // The pending proposal is consumed; a second accept must fail.
+    assert_eq!(client.try_accept_admin(), Err(Ok(Error::NoPendingTransfer)));
+}
+
+/// INV-AR-12: `check_invariants` succeeds on a healthy registry and reports a
+/// violation once the accounting invariant is broken out-of-band.
+#[test]
+fn inv_ar_12_check_invariants_detects_drift() {
+    let (env, client, admin) = setup();
+    initialize_for_tests(&client, &admin);
+    let token_id = setup_bond_token(&env, &admin);
+    client.set_bond_token(&admin, &token_id);
+
+    let attester = Address::generate(&env);
+    client.add_attester(&admin, &attester);
+    client.bond(&attester, &600);
+
+    assert_eq!(client.check_invariants(), Ok(()));
+
+    let token = lafiya_test_utils::TestTokenClient::new(&env, &token_id);
+    token.transfer(&client.address, &Address::generate(&env), &100);
+    assert_eq!(
+        client.check_invariants(),
+        Err(Ok(Error::InvariantViolation))
+    );
+}

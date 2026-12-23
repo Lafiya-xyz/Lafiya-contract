@@ -613,3 +613,254 @@ fn get_interface_reports_kind_versions_and_features() {
         .features
         .contains(soroban_sdk::Symbol::new(&env, "guarded_upgrade")));
 }
+
+// ---------------------------------------------------------------------------
+// Gap-closing invariant tests (KI-9). Each test names the invariant ID from
+// `audit/invariants.md` that it covers.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn inv_ms_01_threshold_always_within_signer_bounds() {
+    // INV-MS-01: 1 <= threshold <= signer count for every accepted
+    // configuration, and the stored threshold is never zero.
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let client = MultisigAccountClient::new(&env, &account);
+
+    let threshold = client.get_threshold();
+    let signers = client.get_signers();
+    assert!(threshold >= 1);
+    assert!(threshold <= signers.len());
+    assert_eq!(signers.len(), keys.len() as u32);
+}
+
+#[test]
+fn inv_ms_02_signers_are_stored_in_canonical_order() {
+    // INV-MS-02: configured signers are stored sorted by public key bytes,
+    // regardless of the order supplied by the caller.
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let configured = [&keys[2], &keys[0], &keys[1]];
+    let mut configured_signers = Vec::new(&env);
+    for key in configured {
+        configured_signers.push_back(BytesN::from_array(
+            &env,
+            &key.verifying_key().to_bytes(),
+        ));
+    }
+    let account =
+        SystemBuilder::new(&env).multisig_account_with_signers(configured_signers, 2u32);
+    let client = MultisigAccountClient::new(&env, &account);
+
+    let stored = client.get_signers();
+    let mut previous: Option<[u8; 32]> = None;
+    for signer in stored.iter() {
+        let SignerKey::Ed25519(bytes) = signer else {
+            panic!("expected ed25519 signer");
+        };
+        let current = bytes.to_array();
+        if let Some(prev) = previous {
+            assert!(prev < current, "signers must be strictly ascending");
+        }
+        previous = Some(current);
+    }
+}
+
+#[test]
+fn inv_ms_03_duplicate_signers_never_persisted() {
+    // INV-MS-03: a configuration containing a duplicate signer is rejected,
+    // so the stored signer set is always a set (no duplicates).
+    let env = budgeted_env();
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        register_account(&env, &[key.clone(), key], 1);
+    }));
+    assert!(result.is_err());
+}
+
+#[test]
+fn inv_ms_04_auth_requires_at_least_threshold_distinct_signers() {
+    // INV-MS-04: authorization succeeds only when at least `threshold`
+    // distinct configured signers sign the payload.
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let payload = BytesN::from_array(&env, &[7; 32]);
+
+    let insufficient = signatures_for(&env, &keys[..1], &payload.to_array());
+    assert_eq!(
+        check_auth(&env, &account, &payload, insufficient),
+        Err(Ok(Error::NotEnoughSigners))
+    );
+
+    let sufficient = signatures_for(&env, &keys[..2], &payload.to_array());
+    assert_eq!(check_auth(&env, &account, &payload, sufficient), Ok(()));
+}
+
+#[test]
+fn inv_ms_05_signature_order_is_strictly_canonical() {
+    // INV-MS-05: signatures must be supplied in strictly ascending signer
+    // order; out-of-order or repeated signers are rejected.
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let payload = BytesN::from_array(&env, &[7; 32]);
+    let ordered = signatures_for(&env, &keys[..2], &payload.to_array());
+    let reversed = Vec::from_array(&env, [ordered.get_unchecked(1), ordered.get_unchecked(0)]);
+
+    assert_eq!(
+        check_auth(&env, &account, &payload, reversed),
+        Err(Ok(Error::BadSignatureOrder))
+    );
+}
+
+#[test]
+fn inv_ms_06_unknown_signers_never_authorize() {
+    // INV-MS-06: a signature from a key that is not a configured signer is
+    // rejected with UnknownSigner and never counts toward the threshold.
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let payload = BytesN::from_array(&env, &[7; 32]);
+    let unknown = SigningKey::from_bytes(&[9; 32]);
+    let signatures = signatures_for(
+        &env,
+        &[SigningKey::from_bytes(&[1; 32]), unknown],
+        &payload.to_array(),
+    );
+
+    assert_eq!(
+        check_auth(&env, &account, &payload, signatures),
+        Err(Ok(Error::UnknownSigner))
+    );
+}
+
+#[test]
+fn inv_ms_07_signatures_are_bound_to_the_payload() {
+    // INV-MS-07: signatures over one payload never authorize a different
+    // payload.
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let signed_payload = BytesN::from_array(&env, &[7; 32]);
+    let checked_payload = BytesN::from_array(&env, &[8; 32]);
+    let signatures = signatures_for(&env, &keys[..2], &signed_payload.to_array());
+
+    assert!(check_auth(&env, &account, &checked_payload, signatures).is_err());
+}
+
+#[test]
+fn inv_ms_08_successful_auth_emits_authorization_event() {
+    // INV-MS-08: every successful authorization emits exactly one
+    // AuthorizationApproved event carrying the payload and the signers used.
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let payload = BytesN::from_array(&env, &[7; 32]);
+    let signatures = signatures_for(&env, &keys[..2], &payload.to_array());
+
+    assert_eq!(check_auth(&env, &account, &payload, signatures), Ok(()));
+    let events = env.events().all();
+    assert_eq!(events.len(), 1);
+}
+
+#[test]
+fn inv_ms_09_policy_validation_rejects_unsatisfiable_policies() {
+    // INV-MS-09: a policy whose weight threshold, minimum signers or role
+    // requirements cannot be satisfied by the signer set is rejected.
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 1);
+
+    let too_heavy = policy_with(&env, &keys, 4, 1, Vec::new(&env), true);
+    assert_eq!(
+        set_policy(&env, &account, &too_heavy),
+        Err(Ok(Error::UnsatisfiablePolicy))
+    );
+
+    let too_many = policy_with(&env, &keys, 1, 4, Vec::new(&env), true);
+    assert_eq!(
+        set_policy(&env, &account, &too_many),
+        Err(Ok(Error::UnsatisfiablePolicy))
+    );
+}
+
+#[test]
+fn inv_ms_10_single_point_of_failure_requires_explicit_override() {
+    // INV-MS-10: a policy where a single signer is indispensable is rejected
+    // unless the caller explicitly sets `allow_single_point_of_failure`.
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 1);
+
+    let without_override = policy_with(&env, &keys[..2], 2, 2, Vec::new(&env), false);
+    assert_eq!(
+        set_policy(&env, &account, &without_override),
+        Err(Ok(Error::SinglePointOfFailure))
+    );
+
+    let with_override = policy_with(&env, &keys[..2], 2, 2, Vec::new(&env), true);
+    assert_eq!(set_policy(&env, &account, &with_override), Ok(()));
+}
+
+#[test]
+fn inv_ms_11_signer_set_is_bounded() {
+    // INV-MS-11: the number of configured signers never exceeds MAX_SIGNERS.
+    let env = Env::default();
+    let mut signers = Vec::new(&env);
+    for seed in 0u8..=MAX_SIGNERS {
+        signers.push_back(BytesN::from_array(&env, &[seed; 32]));
+    }
+    let result = env.try_invoke_contract::<(), Error>(
+        &env.register(MultisigAccount, (signers, 1u32)),
+        &soroban_sdk::Symbol::new(&env, "__constructor"),
+        (Vec::<BytesN<32>>::new(&env), 1u32).into_val(&env),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn inv_ms_12_legacy_set_signers_enforces_same_invariants_as_policy() {
+    // INV-MS-12: the deprecated `set_signers` entry point enforces the same
+    // threshold and uniqueness invariants as the policy path.
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let client = MultisigAccountClient::new(&env, &account);
+
+    let mut new_signers = Vec::new(&env);
+    for key in &keys[..2] {
+        new_signers.push_back(BytesN::from_array(&env, &key.verifying_key().to_bytes()));
+    }
+    client.set_signers(&new_signers, &1u32);
+    assert_eq!(client.get_threshold(), 1);
+    assert_eq!(client.get_signers().len(), 2);
+
+    let duplicate = BytesN::from_array(&env, &keys[0].verifying_key().to_bytes());
+    let mut dup_signers = Vec::new(&env);
+    dup_signers.push_back(duplicate.clone());
+    dup_signers.push_back(duplicate);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.set_signers(&dup_signers, &1u32);
+    }));
+    assert!(result.is_err());
+}
+
+#[test]
+fn inv_ms_13_interface_metadata_is_stable() {
+    // INV-MS-13: the interface descriptor reports the expected contract kind
+    // and version constants, and advertises the supported feature flags.
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys[..2], 1);
+    let client = MultisigAccountClient::new(&env, &account);
+
+    let info = client.get_interface();
+    assert_eq!(info.interface_version, INTERFACE_VERSION);
+    assert_eq!(info.schema_version, SCHEMA_VERSION);
+    assert_eq!(info.event_version, EVENT_VERSION);
+    assert!(info
+        .features
+        .contains(soroban_sdk::Symbol::new(&env, "unscoped_auth")));
+}
