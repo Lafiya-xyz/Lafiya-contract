@@ -2121,3 +2121,102 @@ fn bounded_inputs_at_the_limit_are_accepted() {
     );
     assert!(client.get_attestation(&record_hash).is_some());
 }
+
+// ── Quorum policy changes are prospective (#826) ──
+
+/// `attest` and `co_attest` both have to pin the policy.
+#[derive(Clone, Copy)]
+enum Via {
+    Attest,
+    CoAttest,
+}
+
+/// A record in class `critical`, given one co-attester while the policy
+/// requires `required`.
+fn quorum_record(
+    env: &Env,
+    client: &AttestationRegistryClient<'_>,
+    attester: &Address,
+    n: u8,
+    required: u32,
+    via: Via,
+) -> BytesN<32> {
+    let class = Symbol::new(env, "critical");
+    let record_hash = hash(env, n);
+    client.set_quorum_policy(&class, &required);
+    client.set_record_class(&record_hash, &class);
+    if let Via::Attest = via {
+        attest_with_consent(env, client, attester, &record_hash);
+        // The snapshot already exists, so this must not replace it.
+        client.set_quorum_policy(&class, &(required + 5));
+    }
+    client.co_attest(attester, &record_hash);
+    record_hash
+}
+
+#[test]
+fn raising_quorum_does_not_downgrade_a_verified_record() {
+    for (n, via) in [(200, Via::Attest), (201, Via::CoAttest)] {
+        let (env, client, attester_registry, admin) = setup();
+        let attester = enroll(&env, &attester_registry, &admin);
+        let class = Symbol::new(&env, "critical");
+        let record_hash = quorum_record(&env, &client, &attester, n, 1, via);
+        let before = client.get_quorum_status(&record_hash);
+        assert!(before.satisfied);
+        assert_eq!((before.required, before.policy_version), (1, 1));
+
+        client.set_quorum_policy(&class, &3);
+        assert_eq!(client.get_quorum_status(&record_hash), before);
+
+        let snapshot = client.reevaluate_record(&record_hash);
+        let after = client.get_quorum_status(&record_hash);
+        assert!(!after.satisfied);
+        assert_eq!(after.required, 3);
+        assert!(after.policy_version > before.policy_version);
+        assert_eq!(after.policy_version, snapshot.policy_version);
+    }
+}
+
+#[test]
+fn lowering_or_removing_quorum_does_not_upgrade_an_unverified_record() {
+    for (n, via) in [(202, Via::Attest), (203, Via::CoAttest)] {
+        let (env, client, attester_registry, admin) = setup();
+        let attester = enroll(&env, &attester_registry, &admin);
+        let class = Symbol::new(&env, "critical");
+        let record_hash = quorum_record(&env, &client, &attester, n, 2, via);
+        let before = client.get_quorum_status(&record_hash);
+        assert!(!before.satisfied);
+
+        for required in [1, 0] {
+            client.set_quorum_policy(&class, &required);
+            assert_eq!(client.get_quorum_status(&record_hash), before);
+        }
+        client.reevaluate_record(&record_hash);
+        assert!(client.get_quorum_status(&record_hash).satisfied);
+    }
+}
+
+#[test]
+fn policy_change_applies_to_records_attested_later() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let old = quorum_record(&env, &client, &attester, 204, 1, Via::CoAttest);
+    let new = quorum_record(&env, &client, &attester, 205, 2, Via::CoAttest);
+    assert!(client.get_quorum_status(&old).satisfied);
+    let status = client.get_quorum_status(&new);
+    assert!(!status.satisfied);
+    assert_eq!((status.required, status.policy_version), (2, 2));
+}
+
+#[test]
+fn record_class_is_locked_once_attested() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    for (n, via) in [(206, Via::Attest), (207, Via::CoAttest)] {
+        let record_hash = quorum_record(&env, &client, &attester, n, 1, via);
+        assert_eq!(
+            client.try_set_record_class(&record_hash, &Symbol::new(&env, "routine")),
+            Err(Ok(Error::RecordClassLocked))
+        );
+    }
+}

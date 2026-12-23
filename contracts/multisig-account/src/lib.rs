@@ -1485,6 +1485,7 @@ impl CustomAccountInterface for MultisigAccount {
         // Pass 2: the expensive cryptographic verification, run once the
         // policy is known to be satisfiable.
         let payload: Bytes = signature_payload.clone().into();
+        // loop-bound: ACCEPTED(caller) -- one verification per supplied signature; oversized sets fail at the CPU limit
         for signature in signatures.iter() {
             match &signature.public_key {
                 SignerKey::Ed25519(public_key) => {

@@ -57,15 +57,69 @@ cooldown can still finish.
    counting as the first. At quorum the case becomes `Challengeable` and the window
    (`challenge_window`) starts.
 3. During the window the attester may `appeal_slash`, freezing the case. The **admin**
-   (a multisig in production, see ADR-0007) rules with `resolve_appeal`: upheld makes the
-   case executable immediately; rejected cancels it and unlocks the bond.
-4. Otherwise anyone may `execute_slash` once the window has elapsed.
+   (a multisig in production, see ADR-0007) rules with `resolve_appeal`: if the slash is
+   upheld it becomes executable once the window has ended; if the appeal succeeds the case
+   is cancelled and the bond unlocked.
+4. Anyone may `execute_slash` once the window has ended, unless an appeal is still open.
 5. The admin may `cancel_slash` any unexecuted case (for example on new exculpatory
    evidence).
 
 The window is the only appeal gate: after it closes unappealed, the slash is final. At most
 `MAX_OPEN_CASES = 5` cases may be open per attester, which bounds rotation work and
 prevents locking-by-spam from exhausting an attester's bond with duplicate cases.
+
+### Slash state machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: propose_slash (amount locked)
+    [*] --> Challengeable: propose_slash (quorum = 1)
+    Pending --> Challengeable: approve_slash reaches quorum
+    Challengeable --> Appealed: appeal_slash (before window ends)
+    Challengeable --> Executed: execute_slash (window ended)
+    Appealed --> Upheld: resolve_appeal(uphold = true)
+    Appealed --> Cancelled: resolve_appeal(uphold = false)
+    Upheld --> Executed: execute_slash (window ended)
+    Pending --> Cancelled: cancel_slash
+    Challengeable --> Cancelled: cancel_slash
+    Appealed --> Cancelled: cancel_slash
+    Upheld --> Cancelled: cancel_slash
+    Executed --> [*]
+    Cancelled --> [*]
+```
+
+| State | Funds | Can execute? |
+| --- | --- | --- |
+| `Pending` | locked | no |
+| `Challengeable` | locked | only once `window_ends_at` has passed |
+| `Appealed` | locked | never, even after the window ends |
+| `Upheld` | locked | only once `window_ends_at` has passed |
+| `Executed` | forfeited, held until `sweep_slashed` | final |
+| `Cancelled` | returned to the attester's unlocked bond | final |
+
+`window_ends_at` is fixed when quorum is reached, so changing `challenge_window` never
+shortens a running window. An appeal has no deadline for the admin: funds stay locked
+until a ruling, which favors a late decision over an irreversible one.
+
+### Accounting invariant
+
+For every attester, and for the sum over all attesters:
+
+    bonded + pending_slash + slashed == deposited
+
+`bonded` is the unlocked bond, `pending_slash` the amount locked by open cases, `slashed`
+the lifetime amount forfeited, and `deposited` everything received less everything
+withdrawn. Proposing moves funds from `bonded` to `pending_slash`; executing moves them to
+`slashed`; cancelling or a successful appeal moves them back.
+
+- `check_invariants` verifies the aggregate in O(1), that it matches the total of all
+  bonds, and that the contract's token balance covers it (`bond_accounting_drift`). A
+  surplus is allowed, because anyone can send tokens to the contract.
+- `check_bond_accounting(attester)` verifies one attester, and
+  `get_bond_accounting(attester)` returns the figures. `check_invariants` cannot loop over
+  attesters without an unbounded read.
+
+The bond token cannot be changed while the contract holds bonds or unswept slashes.
 
 ### Key rotation
 

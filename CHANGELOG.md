@@ -12,6 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **attestation-registry: quorum policy changes are prospective again (#826).**
+  `attest` snapshots the quorum policy like `co_attest`, so `set_quorum_policy` no
+  longer flips records that were attested directly. `set_record_class` again fails with
+  `RecordClassLocked` (31, as in `catalog/errors.json`) once a record is attested;
+  `InvalidInput`, which had taken that code, is now 32. Semantics in ADR-0013 section 6.
+- **attester-registry: `is_attester_at` keeps past answers stable (#827).** Removing
+  an attester after its scheduled removal took effect no longer marks it active for the
+  time in between. A key that was rotated away can be enrolled again, and a schedule from
+  an earlier enrollment no longer ends a later one. Rotation keeps the old key's validity
+  window. Once a scheduled removal has taken effect, `schedule_removal`,
+  `suspend_attester`, `reinstate_attester` and `rotate_attester` return
+  `AttesterNotFound`.
+- **attester-registry: slashes always wait for the challenge window (#828).** An
+  upheld appeal is executable only once the window has ended. `check_invariants` now
+  checks the real bond accounting. New views `get_bond_accounting` and
+  `check_bond_accounting`; the bond token cannot change while funds are escrowed.
+- **attester-registry: one constant-cost `try_promote` (#829).** The duplicate in
+  `lib.rs` is gone. `check_loop_bounds.py` now scans every contract module.
+
 ### Changed
 
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**

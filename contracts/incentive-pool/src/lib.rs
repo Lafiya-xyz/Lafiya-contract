@@ -1336,6 +1336,7 @@ impl IncentivePool {
         let mut ctx = ApprovalCtx::load(&env)?;
         let mut seen: Map<BytesN<32>, ()> = Map::new(&env);
         let mut ids = Vec::new(&env);
+        // loop-bound: MAX_BATCH_APPROVALS -- <=16 items, length checked on entry
         for (index, item) in items.iter().enumerate() {
             let fail = |e: Error| {
                 soroban_sdk::Error::from_contract_error(

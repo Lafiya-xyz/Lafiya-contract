@@ -902,7 +902,9 @@ pub enum Error {
     /// The supplied status-list segment is malformed or stale.
     InvalidStatusListSegment = 30,
     /// A `String` or `Bytes` argument failed the shared bounded validator.
-    InvalidInput = 31,
+    InvalidInput = 32,
+    /// The record already has an attestation, so its class can no longer change.
+    RecordClassLocked = 31,
 }
 
 // Source-provenance metadata (SEP-46 `contractmetav0`, keys per SEP-55
@@ -1546,6 +1548,7 @@ impl AttestationRegistry {
     /// active attestation declares coverage (unknown).
     pub fn get_record_coverage(env: Env, record_hash: BytesN<32>) -> Option<FieldCoverage> {
         let mut bitmap = 0u32;
+        // loop-bound: MAX_HISTORY -- <=10 history entries, one status read each
         for attestation in Self::get_attestation_history(env.clone(), record_hash.clone()).iter() {
             if Self::get_attester_attestation_status(
                 env.clone(),
@@ -1956,6 +1959,7 @@ impl AttestationRegistry {
         // One-way receipt: let the registry count revocations per attester
         // for objective probation-exit criteria. A registry that predates
         // receipts (or fails the call) is ignored.
+        // loop-bound: MAX_HISTORY -- <=10 distinct attesters taken from the history ring, one call each
         for attester in revoked_attesters.iter() {
             Self::emit_revocation_receipt(&env, &attester);
         }
@@ -2298,6 +2302,9 @@ impl AttestationRegistry {
         Self::admin(&env)?.require_auth();
         validate::bounded_ascii(&record_class.to_string(), validate::MAX_SYMBOL_LEN)
             .map_err(|_| Error::InvalidInput)?;
+        if Self::has_any_attestation(&env, &record_hash) {
+            return Err(Error::RecordClassLocked);
+        }
         env.storage()
             .persistent()
             .set(&DataKey::RecordClass(record_hash), &record_class);
@@ -2345,6 +2352,11 @@ impl AttestationRegistry {
     /// Return the quorum status for `record_hash`: distinct active
     /// co-attester count, required count, and policy satisfaction. Only
     /// public counts are exposed.
+    ///
+    /// `required` and `policy_version` come from the snapshot taken at the
+    /// record's first attestation, so later policy changes do not alter the
+    /// verdict until `reevaluate_record` is called (ADR-0013 section 6). A
+    /// record with no attestation yet reports the current policy.
     pub fn get_quorum_status(env: Env, record_hash: BytesN<32>) -> QuorumStatus {
         let set: Vec<Address> = env
             .storage()
@@ -2397,6 +2409,7 @@ impl AttestationRegistry {
         let limit = max.min(MAX_LINEAGE_DEPTH);
         let mut lineage = Vec::new(&env);
         let mut current = Some(record_hash);
+        // loop-bound: MAX_LINEAGE_DEPTH -- <=64 hops, checked first in the body
         while let Some(hash) = current {
             if lineage.len() >= limit || lineage.contains(&hash) {
                 break;
@@ -2679,6 +2692,7 @@ impl AttestationRegistry {
             .get(&DataKey::AttestationSequence(record_hash.clone()))
             .unwrap_or(0);
         let cap = MAX_HISTORY as u32;
+        // loop-bound: MAX_HISTORY -- <=10 ring entries, in-memory
         for i in 0..ring.len {
             let idx = (ring.head + i) % cap;
             if let Some(attestation) = ring.entries.get(idx) {
@@ -3044,6 +3058,7 @@ impl AttestationRegistry {
         let mut ring = Self::empty_ring(env);
         let len = entries.len();
         let start = len.saturating_sub(MAX_HISTORY as u32);
+        // loop-bound: MAX_HISTORY -- <=10 newest entries, in-memory
         for i in start..len {
             if let Some(attestation) = entries.get(i) {
                 Self::ring_push(&mut ring, attestation);
@@ -3054,6 +3069,7 @@ impl AttestationRegistry {
 
     fn empty_ring(env: &Env) -> HistoryRing {
         let mut entries = Vec::new(env);
+        // loop-bound: MAX_HISTORY -- 10 placeholder entries, in-memory
         for _ in 0..MAX_HISTORY {
             entries.push_back(Attestation {
                 attester: env.current_contract_address(),
@@ -3086,6 +3102,7 @@ impl AttestationRegistry {
     fn ring_to_vec(env: &Env, ring: &HistoryRing) -> Vec<Attestation> {
         let mut out = Vec::new(env);
         let cap = MAX_HISTORY as u32;
+        // loop-bound: MAX_HISTORY -- <=10 ring entries, in-memory
         for i in 0..ring.len {
             let idx = (ring.head + i) % cap;
             if let Some(attestation) = ring.entries.get(idx) {
@@ -3334,6 +3351,7 @@ impl AttestationRegistry {
             }
             ConsentSource::Token(expires_at) => expires_at,
         };
+        Self::snapshot_quorum_if_absent(env, &record_hash);
         env.storage()
             .persistent()
             .remove(&DataKey::AttestationCoverage(
@@ -3444,6 +3462,7 @@ impl AttestationRegistry {
         if let Some(existing_sequence) = existing_sequence {
             let cap = MAX_HISTORY as u32;
             let mut replaced = false;
+            // loop-bound: MAX_HISTORY -- <=10 ring entries, in-memory
             for i in 0..ring.len {
                 let idx = (ring.head + i) % cap;
                 if let Some(entry) = ring.entries.get(idx) {
