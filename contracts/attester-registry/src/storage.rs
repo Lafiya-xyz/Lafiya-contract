@@ -34,7 +34,9 @@ impl StorageKey for DataKey {
             | DataKey::RegionalRegistrar(..)
             | DataKey::ProbationPolicy
             | DataKey::SlashedUnswept
-            | DataKey::BondReconcile => Durability::Instance,
+            | DataKey::BondReconcile
+            | DataKey::TierMatrix
+            | DataKey::PendingTierMatrix => Durability::Instance,
             DataKey::Attester(..)
             | DataKey::Suspended(..)
             | DataKey::AttesterRotation(..)
@@ -47,7 +49,8 @@ impl StorageKey for DataKey {
             | DataKey::AttesterCounters(..)
             | DataKey::AttesterIdentity(..)
             | DataKey::IdentityCanonical(..)
-            | DataKey::RotatedFrom(..) => Durability::Persistent,
+            | DataKey::RotatedFrom(..)
+            | DataKey::AttesterTier(..) => Durability::Persistent,
         }
     }
 }
@@ -128,6 +131,9 @@ mod tests {
             DataKey::AttesterValidity(Address::generate(env)),
             DataKey::RegionalRegistrarCount(Address::generate(env)),
             DataKey::RegionalAttester(Address::generate(env)),
+            DataKey::AttesterTier(Address::generate(env)),
+            DataKey::TierMatrix,
+            DataKey::PendingTierMatrix,
             DataKey::ProbationPolicy,
             DataKey::AttesterCounters(Address::generate(env)),
             DataKey::SlashedUnswept,

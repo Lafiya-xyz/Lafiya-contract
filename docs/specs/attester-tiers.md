@@ -33,12 +33,33 @@ moves with the attester on rotation.
 
 ## Enforcement
 
-`attestation-registry.attest_with_scope(attester, patient, record_hash, class, facility_id)`
-calls `attester-registry.is_class_allowed(attester, class)` (allowlisted **and** tier at or
-above the matrix minimum) and fails with `AttesterTierInsufficient` otherwise. The class
-is stored with the attestation and readable via `get_attestation_scope`. The older
-`attest`, `attest_versioned`, `attest_version` and `batch_attest` carry no class and are not
-tier-gated, which is what keeps existing attesters working.
+`attestation-registry` calls `attester-registry.is_class_allowed(attester, class)`
+(allowlisted **and** tier at or above the matrix minimum) and fails with
+`ScopeNotPermitted` otherwise:
+
+| Entry point | What is checked |
+|---|---|
+| `attest_with_scope` | The request's `class`, if given |
+| `batch_attest_with_scope` | Every request's `class`; one refusal fails the whole batch |
+| `attest_with_coverage` | The class of every coverage bit that is set (table below) |
+
+The class is stored with the attestation and readable via `get_attestation_scope`. The
+older `attest`, `attest_versioned`, `attest_version` and `batch_attest` carry no class and
+are not tier-gated, which is what keeps existing attesters working.
+
+### Coverage bit mapping (version 1)
+
+Each `FieldCoverage` bit maps to one class (`COVERAGE_CLASSES_V1`). The minimum tier is
+whatever the matrix says for that class. The last column is a suggested starting point for
+that matrix, not a default: until a matrix is applied, every bit requires only `Chw`.
+
+| Bit | Category | Class | Suggested minimum |
+|---|---|---|---|
+| 0 | Blood group | `blood_group` | `Nurse` |
+| 1 | Genotype | `genotype` | `Nurse` |
+| 2 | Allergies | `allergies` | `Chw` |
+| 3 | Medications | `medication` | `Physician` |
+| 4 | Conditions | `conditions` | `Physician` |
 
 Enforcement happens at attestation time only. Tightening the matrix later does not
 invalidate existing attestations.

@@ -8,6 +8,7 @@
 //! invoked, so malformed input fails fast with an actionable message.
 
 mod attester_import;
+mod attester_import_backend;
 mod audit;
 mod auth_decode;
 mod logging;
@@ -796,6 +797,11 @@ enum AttesterSub {
         #[arg(long, value_enum, default_value = "text")]
         format: ReviewFormat,
     },
+    /// Bulk-import attesters from a CSV or JSON file (requires a registrar)
+    ///
+    /// Only rows missing from the chain, or differing from it, are submitted.
+    /// Example: `lafiya-cli attester import chws.csv --registrar G... --source ops --yes`
+    Import(attester_import_backend::ImportArgs),
     /// Set the soft cap on the number of allowlisted attesters (requires admin)
     SetMaxAttesters {
         /// Maximum number of attesters
@@ -1253,6 +1259,9 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     eprintln!("stellar CLI not found - showing command only. Install with: cargo install --locked stellar-cli");
                 }
+            }
+            AttesterSub::Import(args) => {
+                attester_import_backend::run(args, &cli.network, &network_cfg)?;
             }
             AttesterSub::Add { address, source } => {
                 let contract_id = network_cfg
@@ -2329,6 +2338,7 @@ fn handle_attester(sub: AttesterSub, network: &str, cfg: &NetworkConfig) -> anyh
                 eprintln!("stellar CLI not found — showing command only. Install with: cargo install --locked stellar-cli");
             }
         }
+        AttesterSub::Import(args) => attester_import_backend::run(args, network, cfg)?,
         AttesterSub::Add { address, source } => {
             validate_address("attester address", &address).context("invalid attester address")?;
             let source = validated_source(source)?;

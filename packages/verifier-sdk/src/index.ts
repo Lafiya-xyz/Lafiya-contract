@@ -32,6 +32,18 @@ export {
 } from "./chain.js";
 export { BindingsChainReader } from "./rpc.js";
 export {
+  BindingsDidReader,
+  didAddress,
+  resolveDid,
+  type DidAttesterStatus,
+  type DidChainReader,
+  type DidChainState,
+  type DidDocument,
+  type DidResolutionErrorCode,
+  type DidResolutionResult,
+  type ResolveDidOptions,
+} from "./did.js";
+export {
   StatusListClient,
   StatusListError,
   verifyInclusion,
