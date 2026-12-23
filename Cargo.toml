@@ -17,7 +17,6 @@ members = [
     "crates/lafiya-fraud-scoring",
     "crates/lafiya-indexer",
     "crates/lafiya-qr",
-    "crates/lafiya-events",
 ]
 # Every directory with a Cargo.toml under crates/, contracts/ or xtask/ must be
 # listed in `members` or here, with a justification. Enforced by

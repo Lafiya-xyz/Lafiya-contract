@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **CLI key custody backends (#538).** Added OS-keyring and versioned
+  passphrase-protected JSON keystore support, plus `lafiya-cli keys
+  import|export|list|rm`, ed25519 signing, and key custody threat-model docs.
+
 ### Changed
 
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**

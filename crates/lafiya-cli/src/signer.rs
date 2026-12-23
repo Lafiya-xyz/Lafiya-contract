@@ -36,6 +36,13 @@ use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    XChaCha20Poly1305, XNonce,
+};
+use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
+use rand_core::RngCore;
+use scrypt::{scrypt, Params};
 use zeroize::Zeroizing;
 
 /// A 64-byte ed25519 signature.
@@ -107,10 +114,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_fixed<const N: usize>(
-    field: Option<&str>,
-    name: &str,
-) -> Result<[u8; N], SignerError> {
+fn decode_fixed<const N: usize>(field: Option<&str>, name: &str) -> Result<[u8; N], SignerError> {
     let field = field.ok_or_else(|| SignerError::BundleDecodeError {
         detail: format!("missing {name}"),
     })?;
@@ -181,12 +185,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
             ]);
         }
         for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7)
-                ^ w[i - 15].rotate_right(18)
-                ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17)
-                ^ w[i - 2].rotate_right(19)
-                ^ (w[i - 2] >> 10);
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16]
                 .wrapping_add(s0)
                 .wrapping_add(w[i - 7])
@@ -253,7 +253,10 @@ pub enum SignerError {
     /// The `stellar` binary was not found (only relevant for [`ViaStellarCli`]).
     StellarCliNotFound,
     /// The `stellar` binary exited with an error.
-    StellarCliFailed { exit_code: Option<i32>, stderr: String },
+    StellarCliFailed {
+        exit_code: Option<i32>,
+        stderr: String,
+    },
     /// The OS keyring backend is unavailable or returned an error.
     KeyringUnavailable { detail: String },
     /// The encrypted key file has permissions that are too permissive.
@@ -294,11 +297,7 @@ impl fmt::Display for SignerError {
                  or remove --via-stellar-cli to use native signing"
             ),
             SignerError::StellarCliFailed { exit_code, stderr } => {
-                write!(
-                    f,
-                    "stellar CLI failed (exit {:?}): {}",
-                    exit_code, stderr
-                )
+                write!(f, "stellar CLI failed (exit {:?}): {}", exit_code, stderr)
             }
             SignerError::KeyringUnavailable { detail } => {
                 write!(f, "OS keyring unavailable: {detail}")
@@ -667,9 +666,7 @@ impl MainnetGuard {
             let typed = prompt_typed_network_name()?;
             if !typed.trim().eq_ignore_ascii_case("mainnet") {
                 return Err(SignerError::MainnetConfirmationRequired {
-                    detail: format!(
-                        "typed confirmation '{typed}' did not match 'mainnet'"
-                    ),
+                    detail: format!("typed confirmation '{typed}' did not match 'mainnet'"),
                 });
             }
         }
@@ -691,10 +688,7 @@ impl MainnetGuard {
     /// `rpc_passphrase` is the passphrase obtained from the RPC endpoint
     /// (e.g. via `getNetwork`).  A mismatch is a hard error so a mainnet
     /// profile can never sign against a testnet endpoint (or vice versa).
-    pub fn verify_passphrase(
-        configured: &str,
-        rpc_passphrase: &str,
-    ) -> Result<(), SignerError> {
+    pub fn verify_passphrase(configured: &str, rpc_passphrase: &str) -> Result<(), SignerError> {
         if configured.trim() == rpc_passphrase.trim() {
             Ok(())
         } else {
@@ -711,11 +705,11 @@ fn prompt_typed_network_name() -> Result<String, SignerError> {
     eprint!("Type the network name to confirm (mainnet): ");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| SignerError::MainnetConfirmationRequired {
+    std::io::stdin().read_line(&mut line).map_err(|e| {
+        SignerError::MainnetConfirmationRequired {
             detail: format!("could not read confirmation from stdin: {e}"),
-        })?;
+        }
+    })?;
     Ok(line.trim().to_string())
 }
 
@@ -789,6 +783,255 @@ impl Signer for LocalSigner {
 }
 
 // ---------------------------------------------------------------------------
+// Versioned encrypted keystore
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ScryptParameters {
+    pub n: u32,
+    pub r: u32,
+    pub p: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct EncryptedKeystore {
+    pub format: String,
+    pub version: u32,
+    pub kdf: String,
+    pub kdf_parameters: ScryptParameters,
+    pub salt: String,
+    pub cipher: String,
+    pub nonce: String,
+    pub ciphertext: String,
+}
+
+impl EncryptedKeystore {
+    pub fn encrypt(secret: &[u8], passphrase: &str) -> Result<Self, SignerError> {
+        if secret.len() != 32 {
+            return Err(SignerError::SigningFailed {
+                detail: "ed25519 secret key must contain exactly 32 bytes".to_string(),
+            });
+        }
+
+        let params = ScryptParameters {
+            n: 16384,
+            r: 8,
+            p: 1,
+        };
+        let mut salt = [0u8; 32];
+        let mut nonce = [0u8; 24];
+        rand_core::OsRng.fill_bytes(&mut salt);
+        rand_core::OsRng.fill_bytes(&mut nonce);
+
+        let mut key = Zeroizing::new([0u8; 32]);
+        let scrypt_params = Params::new(params.n.trailing_zeros() as u8, params.r, params.p, 32)
+            .map_err(|e| SignerError::DecryptionFailed {
+                detail: e.to_string(),
+            })?;
+        scrypt(passphrase.as_bytes(), &salt, &scrypt_params, key.as_mut()).map_err(|e| {
+            SignerError::DecryptionFailed {
+                detail: e.to_string(),
+            }
+        })?;
+
+        let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|e| {
+            SignerError::DecryptionFailed {
+                detail: e.to_string(),
+            }
+        })?;
+        let ciphertext = cipher
+            .encrypt(XNonce::from_slice(&nonce), secret)
+            .map_err(|e| SignerError::DecryptionFailed {
+                detail: e.to_string(),
+            })?;
+
+        Ok(Self {
+            format: "lafiya-keystore".to_string(),
+            version: 1,
+            kdf: "scrypt".to_string(),
+            kdf_parameters: params,
+            salt: hex_encode(&salt),
+            cipher: "xchacha20-poly1305".to_string(),
+            nonce: hex_encode(&nonce),
+            ciphertext: hex_encode(&ciphertext),
+        })
+    }
+
+    pub fn decrypt(&self, passphrase: &str) -> Result<SecretKey, SignerError> {
+        if self.format != "lafiya-keystore" || self.version != 1 {
+            return Err(SignerError::DecryptionFailed {
+                detail: format!(
+                    "unsupported keystore format or version: {}/{}",
+                    self.format, self.version
+                ),
+            });
+        }
+        if self.kdf != "scrypt" {
+            return Err(SignerError::DecryptionFailed {
+                detail: format!("unsupported KDF '{}'", self.kdf),
+            });
+        }
+        if self.cipher != "xchacha20-poly1305" {
+            return Err(SignerError::DecryptionFailed {
+                detail: format!("unsupported cipher '{}'", self.cipher),
+            });
+        }
+
+        let salt = decode_hex(&self.salt, 32, "salt")?;
+        let nonce = decode_hex_unbounded(&self.nonce, "nonce")?;
+        if nonce.len() != 24 {
+            return Err(SignerError::DecryptionFailed {
+                detail: "nonce must contain 24 bytes".to_string(),
+            });
+        }
+        let ciphertext = decode_hex_unbounded(&self.ciphertext, "ciphertext")?;
+        let p = &self.kdf_parameters;
+        if p.n == 0 || p.n > (1 << 20) || p.r == 0 || p.p == 0 {
+            return Err(SignerError::DecryptionFailed {
+                detail: "invalid KDF parameters".to_string(),
+            });
+        }
+        let scrypt_params = Params::new(p.n.trailing_zeros() as u8, p.r, p.p, 32).map_err(|e| {
+            SignerError::DecryptionFailed {
+                detail: e.to_string(),
+            }
+        })?;
+
+        let mut key = Zeroizing::new([0u8; 32]);
+        scrypt(passphrase.as_bytes(), &salt, &scrypt_params, key.as_mut()).map_err(|e| {
+            SignerError::DecryptionFailed {
+                detail: e.to_string(),
+            }
+        })?;
+        let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|e| {
+            SignerError::DecryptionFailed {
+                detail: e.to_string(),
+            }
+        })?;
+        let plaintext = cipher
+            .decrypt(XNonce::from_slice(&nonce), ciphertext.as_slice())
+            .map_err(|_| SignerError::DecryptionFailed {
+                detail: "wrong passphrase or corrupted keystore".to_string(),
+            })?;
+        if plaintext.len() != 32 {
+            return Err(SignerError::DecryptionFailed {
+                detail: "decrypted key has an invalid length".to_string(),
+            });
+        }
+        Ok(SecretKey::new(plaintext))
+    }
+
+    pub fn to_json(&self) -> Result<String, SignerError> {
+        serde_json::to_string_pretty(self).map_err(|e| SignerError::KeyReadError {
+            identity: "keystore".to_string(),
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, SignerError> {
+        serde_json::from_str(json).map_err(|e| SignerError::KeyReadError {
+            identity: "keystore".to_string(),
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn write(&self, path: &Path) -> Result<(), SignerError> {
+        let json = self.to_json()?;
+        std::fs::write(path, json).map_err(|e| SignerError::KeyReadError {
+            identity: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+                |e| SignerError::KeyReadError {
+                    identity: path.display().to_string(),
+                    detail: e.to_string(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn read(path: &Path) -> Result<Self, SignerError> {
+        let json = std::fs::read_to_string(path).map_err(|e| SignerError::KeyReadError {
+            identity: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        Self::from_json(&json)
+    }
+}
+
+fn decode_hex(field: &str, expected: usize, name: &str) -> Result<[u8; 32], SignerError> {
+    if expected != 32 {
+        let bytes = decode_hex_unbounded(field, name)?;
+        let mut out = [0u8; 32];
+        if bytes.len() != expected {
+            return Err(SignerError::DecryptionFailed {
+                detail: format!("{name} must contain {expected} bytes"),
+            });
+        }
+        out[..expected].copy_from_slice(&bytes);
+        return Ok(out);
+    }
+    let bytes = decode_hex_unbounded(field, name)?;
+    let mut out = [0u8; 32];
+    if bytes.len() != 32 {
+        return Err(SignerError::DecryptionFailed {
+            detail: format!("{name} must contain 32 bytes"),
+        });
+    }
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn decode_hex_unbounded(field: &str, name: &str) -> Result<Vec<u8>, SignerError> {
+    if field.len() % 2 != 0 {
+        return Err(SignerError::DecryptionFailed {
+            detail: format!("invalid {name} hex"),
+        });
+    }
+    let mut bytes = Vec::with_capacity(field.len() / 2);
+    for pair in field.as_bytes().chunks_exact(2) {
+        let hi = hex_val(pair[0]).map_err(|_| SignerError::DecryptionFailed {
+            detail: format!("invalid {name} hex"),
+        })?;
+        let lo = hex_val(pair[1]).map_err(|_| SignerError::DecryptionFailed {
+            detail: format!("invalid {name} hex"),
+        })?;
+        bytes.push((hi << 4) | lo);
+    }
+    Ok(bytes)
+}
+
+fn sign_with_secret(secret: &SecretKey, payload: &[u8; 32]) -> Result<SignResult, SignerError> {
+    let bytes: [u8; 32] = secret
+        .expose()
+        .try_into()
+        .map_err(|_| SignerError::SigningFailed {
+            detail: "ed25519 secret key must contain exactly 32 bytes".to_string(),
+        })?;
+    let signing_key = SigningKey::from_bytes(&bytes);
+    let signature = signing_key.sign(payload);
+    let public_key = signing_key.verifying_key().to_bytes();
+    Ok(SignResult {
+        public_key,
+        signature: signature.to_bytes(),
+    })
+}
+
+fn public_key_for_secret(secret: &SecretKey) -> Result<PublicKey, SignerError> {
+    let bytes: [u8; 32] = secret
+        .expose()
+        .try_into()
+        .map_err(|_| SignerError::SigningFailed {
+            detail: "ed25519 secret key must contain exactly 32 bytes".to_string(),
+        })?;
+    Ok(SigningKey::from_bytes(&bytes).verifying_key().to_bytes())
+}
+
+// ---------------------------------------------------------------------------
 // KeyringSigner
 // ---------------------------------------------------------------------------
 
@@ -813,39 +1056,68 @@ impl KeyringSigner {
         }
     }
 
-    /// Load the secret key from the OS keyring.
-    ///
-    /// The `keyring` crate is not yet a dependency; until it is added this
-    /// returns [`SignerError::KeyringUnavailable`] so callers fail closed
-    /// rather than silently falling back to a plaintext source.
+    /// Load a 32-byte raw secret key (hex encoded) from the OS keyring.
     fn load_secret(&self) -> Result<SecretKey, SignerError> {
-        // TODO(#538): wire up the `keyring` crate:
-        //   let entry = keyring::Entry::new(&self.service, &self.account)?;
-        //   let secret = entry.get_secret()?;
-        Err(SignerError::KeyringUnavailable {
-            detail: format!(
-                "keyring backend not compiled in; cannot load '{}/{}'",
-                self.service, self.account
-            ),
-        })
+        let entry = keyring::Entry::new(&self.service, &self.account).map_err(|e| {
+            SignerError::KeyringUnavailable {
+                detail: e.to_string(),
+            }
+        })?;
+        let secret_hex = entry
+            .get_password()
+            .map_err(|e| SignerError::KeyringUnavailable {
+                detail: e.to_string(),
+            })?;
+        let bytes = decode_hex_unbounded(&secret_hex, "keyring secret")?;
+        if bytes.len() != 32 {
+            return Err(SignerError::KeyringUnavailable {
+                detail: "keyring secret is not a 32-byte ed25519 key".to_string(),
+            });
+        }
+        Ok(SecretKey::new(bytes))
+    }
+
+    pub fn import_secret(&self, secret: &[u8]) -> Result<(), SignerError> {
+        if secret.len() != 32 {
+            return Err(SignerError::SigningFailed {
+                detail: "ed25519 secret key must contain exactly 32 bytes".to_string(),
+            });
+        }
+        let entry = keyring::Entry::new(&self.service, &self.account).map_err(|e| {
+            SignerError::KeyringUnavailable {
+                detail: e.to_string(),
+            }
+        })?;
+        entry
+            .set_password(&hex_encode(secret))
+            .map_err(|e| SignerError::KeyringUnavailable {
+                detail: e.to_string(),
+            })
+    }
+
+    pub fn remove_secret(&self) -> Result<(), SignerError> {
+        let entry = keyring::Entry::new(&self.service, &self.account).map_err(|e| {
+            SignerError::KeyringUnavailable {
+                detail: e.to_string(),
+            }
+        })?;
+        entry
+            .delete_credential()
+            .map_err(|e| SignerError::KeyringUnavailable {
+                detail: e.to_string(),
+            })
     }
 }
 
 impl Signer for KeyringSigner {
-    fn sign(&self, _payload: &[u8; 32]) -> Result<SignResult, SignerError> {
-        let _secret = self.load_secret()?;
-        // TODO(#538): ed25519-sign `_payload` with `_secret` once the
-        // signing primitive is wired in (tracked with #395).
-        Err(SignerError::SigningFailed {
-            detail: "keyring signing primitive not yet implemented".to_string(),
-        })
+    fn sign(&self, payload: &[u8; 32]) -> Result<SignResult, SignerError> {
+        let secret = self.load_secret()?;
+        sign_with_secret(&secret, payload)
     }
 
     fn public_key(&self) -> Result<PublicKey, SignerError> {
-        let _secret = self.load_secret()?;
-        Err(SignerError::SigningFailed {
-            detail: "keyring public-key derivation not yet implemented".to_string(),
-        })
+        let secret = self.load_secret()?;
+        public_key_for_secret(&secret)
     }
 }
 
@@ -884,11 +1156,9 @@ impl EncryptedFileSigner {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let meta = std::fs::metadata(&self.path).map_err(|e| {
-                SignerError::KeyReadError {
-                    identity: self.path.display().to_string(),
-                    detail: e.to_string(),
-                }
+            let meta = std::fs::metadata(&self.path).map_err(|e| SignerError::KeyReadError {
+                identity: self.path.display().to_string(),
+                detail: e.to_string(),
             })?;
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
@@ -905,42 +1175,23 @@ impl EncryptedFileSigner {
         Ok(())
     }
 
-    /// Read and decrypt the key file into a [`SecretKey`].
-    ///
-    /// The `age` crate is not yet a dependency; until it is added this
-    /// returns [`SignerError::DecryptionFailed`] after the permission check
-    /// so the failure mode is explicit.
+    /// Read and decrypt the versioned JSON keystore into a [`SecretKey`].
     fn load_secret(&self) -> Result<SecretKey, SignerError> {
         self.check_permissions()?;
-        let mut ciphertext = Vec::new();
-        std::fs::File::open(&self.path)
-            .and_then(|mut f| f.read_to_end(&mut ciphertext))
-            .map_err(|e| SignerError::KeyReadError {
-                identity: self.path.display().to_string(),
-                detail: e.to_string(),
-            })?;
-        // TODO(#538): decrypt `ciphertext` with `self.passphrase` using the
-        // `age` crate and return the plaintext key bytes.
-        let _ = &self.passphrase;
-        Err(SignerError::DecryptionFailed {
-            detail: "age decryption backend not compiled in".to_string(),
-        })
+        let keystore = EncryptedKeystore::read(&self.path)?;
+        keystore.decrypt(&self.passphrase)
     }
 }
 
 impl Signer for EncryptedFileSigner {
-    fn sign(&self, _payload: &[u8; 32]) -> Result<SignResult, SignerError> {
-        let _secret = self.load_secret()?;
-        Err(SignerError::SigningFailed {
-            detail: "encrypted-file signing primitive not yet implemented".to_string(),
-        })
+    fn sign(&self, payload: &[u8; 32]) -> Result<SignResult, SignerError> {
+        let secret = self.load_secret()?;
+        sign_with_secret(&secret, payload)
     }
 
     fn public_key(&self) -> Result<PublicKey, SignerError> {
-        let _secret = self.load_secret()?;
-        Err(SignerError::SigningFailed {
-            detail: "encrypted-file public-key derivation not yet implemented".to_string(),
-        })
+        let secret = self.load_secret()?;
+        public_key_for_secret(&secret)
     }
 }
 
@@ -960,9 +1211,7 @@ fn check_windows_acl(path: &Path) -> Result<(), SignerError> {
     use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE};
-    use windows_sys::Win32::Security::Authorization::{
-        GetNamedSecurityInfoW, SE_FILE_OBJECT,
-    };
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         AclSizeInformation, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACL,
         ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
@@ -1077,8 +1326,8 @@ fn check_windows_acl(path: &Path) -> Result<(), SignerError> {
 /// Convert a SID pointer to its string form (`S-1-5-...`).
 #[cfg(windows)]
 unsafe fn sid_to_string(sid: *const std::ffi::c_void) -> Option<String> {
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 
     let mut out: *mut u16 = std::ptr::null_mut();
     if ConvertSidToStringSidW(sid, &mut out) == 0 || out.is_null() {
@@ -1221,11 +1470,11 @@ impl ExternalProcessSigner {
 
         let mut line = String::new();
         if let Some(stdout) = child.stdout.take() {
-            BufReader::new(stdout)
-                .read_line(&mut line)
-                .map_err(|e| SignerError::ExternalSignerFailed {
+            BufReader::new(stdout).read_line(&mut line).map_err(|e| {
+                SignerError::ExternalSignerFailed {
                     detail: format!("read from external signer failed: {e}"),
-                })?;
+                }
+            })?;
         }
         let _ = child.wait();
         Ok(line)
@@ -1294,24 +1543,26 @@ fn json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 
 /// Parse an external-signer response into a [`SignResult`].
 fn parse_sign_response(response: &str) -> Result<SignResult, SignerError> {
-    let pk_hex = json_field(response, "public_key").ok_or_else(|| {
-        SignerError::ExternalSignerFailed {
+    let pk_hex =
+        json_field(response, "public_key").ok_or_else(|| SignerError::ExternalSignerFailed {
             detail: "response missing public_key".to_string(),
-        }
-    })?;
-    let sig_hex = json_field(response, "signature").ok_or_else(|| {
-        SignerError::ExternalSignerFailed {
+        })?;
+    let sig_hex =
+        json_field(response, "signature").ok_or_else(|| SignerError::ExternalSignerFailed {
             detail: "response missing signature".to_string(),
-        }
-    })?;
+        })?;
     let pk = hex_decode(pk_hex)?;
     let sig = hex_decode(sig_hex)?;
-    let public_key: PublicKey = pk.try_into().map_err(|_| SignerError::ExternalSignerFailed {
-        detail: "public_key is not 32 bytes".to_string(),
-    })?;
-    let signature: Signature = sig.try_into().map_err(|_| SignerError::ExternalSignerFailed {
-        detail: "signature is not 64 bytes".to_string(),
-    })?;
+    let public_key: PublicKey = pk
+        .try_into()
+        .map_err(|_| SignerError::ExternalSignerFailed {
+            detail: "public_key is not 32 bytes".to_string(),
+        })?;
+    let signature: Signature = sig
+        .try_into()
+        .map_err(|_| SignerError::ExternalSignerFailed {
+            detail: "signature is not 64 bytes".to_string(),
+        })?;
     Ok(SignResult {
         public_key,
         signature,
@@ -1381,11 +1632,11 @@ impl SignerKey {
 
     /// Parse a `kind:fingerprint` string as accepted on the command line.
     pub fn parse(s: &str) -> Result<Self, SignerError> {
-        let (kind, fingerprint) = s.split_once(':').ok_or_else(|| {
-            SignerError::ReplaceSignerRejected {
-                detail: format!("signer key '{s}' must be '<kind>:<fingerprint>'"),
-            }
-        })?;
+        let (kind, fingerprint) =
+            s.split_once(':')
+                .ok_or_else(|| SignerError::ReplaceSignerRejected {
+                    detail: format!("signer key '{s}' must be '<kind>:<fingerprint>'"),
+                })?;
         if fingerprint.trim().is_empty() {
             return Err(SignerError::ReplaceSignerRejected {
                 detail: "signer key fingerprint is empty".to_string(),
@@ -1656,7 +1907,6 @@ impl ReplaceSignerCeremony {
 // ---------------------------------------------------------------------------
 // ViaStellarCli (fallback)
 // ---------------------------------------------------------------------------
-=======
 
 /// Fallback signer that delegates to the `stellar` binary.
 ///
@@ -1702,6 +1952,33 @@ impl Signer for ViaStellarCli {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encrypted_keystore_round_trip_and_wrong_passphrase() {
+        let secret = [7u8; 32];
+        let keystore = EncryptedKeystore::encrypt(&secret, "correct horse battery staple").unwrap();
+        assert_eq!(keystore.format, "lafiya-keystore");
+        assert_eq!(keystore.version, 1);
+        assert_eq!(keystore.kdf, "scrypt");
+        assert_eq!(keystore.cipher, "xchacha20-poly1305");
+
+        let decrypted = keystore.decrypt("correct horse battery staple").unwrap();
+        assert_eq!(decrypted.expose(), &secret);
+        assert!(matches!(
+            keystore.decrypt("wrong passphrase"),
+            Err(SignerError::DecryptionFailed { .. })
+        ));
+
+        let json = keystore.to_json().unwrap();
+        let restored = EncryptedKeystore::from_json(&json).unwrap();
+        assert_eq!(
+            restored
+                .decrypt("correct horse battery staple")
+                .unwrap()
+                .expose(),
+            &secret
+        );
+    }
 
     #[test]
     fn local_signer_new_stores_identity() {
@@ -1785,10 +2062,7 @@ mod tests {
     fn passphrase_verification_rejects_mismatch() {
         let err =
             MainnetGuard::verify_passphrase(MAINNET_PASSPHRASE, TESTNET_PASSPHRASE).unwrap_err();
-        assert!(matches!(
-            err,
-            SignerError::NetworkPassphraseMismatch { .. }
-        ));
+        assert!(matches!(err, SignerError::NetworkPassphraseMismatch { .. }));
     }
 
     #[test]
@@ -2044,12 +2318,8 @@ mod tests {
         let policy = sample_policy();
         let old = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:aaaa");
         let new = SignerKey::new(SignerKeyKind::Ed25519, "ed25519:dddd");
-        let err = build_replace_signer(
-            &policy,
-            &old,
-            SignerConfig::inheriting(new).with_weight(0),
-        )
-        .unwrap_err();
+        let err = build_replace_signer(&policy, &old, SignerConfig::inheriting(new).with_weight(0))
+            .unwrap_err();
         assert!(matches!(err, SignerError::ReplaceSignerRejected { .. }));
     }
 
