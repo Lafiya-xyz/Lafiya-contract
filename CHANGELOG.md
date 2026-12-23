@@ -14,6 +14,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **attestation-registry: status-list roots are checked on-chain (#822).**
+  `set_status_list_root` fails with `StatusListRootMismatch` (46) unless the
+  root is the Merkle root of the published segments. Segment indices must be
+  contiguous and below 32, and root versions must increase. The verifier SDK
+  gains `verifyStatusList`, `proveInclusion` and `verifyInclusion`.
+- **attestation-registry: TTL audit (#823).** `docs/storage-cost.md` lists the
+  TTL of every key and a keeper policy. The watchdog's `attestation_expiring`
+  rule now reads `expiry_warning`: high below 7 days, critical below 1 day.
+- **attestation-registry: `lib.rs` split into modules (#824).** The contract
+  spec entries are unchanged.
+- **attestation-registry: consent-token review (#825).** Spec and vectors in
+  `docs/specs/consent-token-v1.md`. Token attestations are now capped at
+  `now + max_attestation_age`, like on-chain grants.
+- **attestation-registry: repaired declarations lost in earlier merges.** Error
+  codes 31 to 45 are now assigned; `set_record_class` again fails with
+  `RecordClassLocked` (31) once a record has attestations.
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**
   `consent_attestation` rejects `attestation_expires_at > now +
   max_attestation_age` with `InvalidAttestationExpiry`. `attest` stores

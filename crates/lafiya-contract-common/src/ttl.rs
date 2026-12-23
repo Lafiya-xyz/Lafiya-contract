@@ -45,6 +45,16 @@ pub const INSTANCE_BUMP_AMOUNT: u32 = INSTANCE_BUMP_AMOUNT_SECONDS.as_u32();
 /// reach, as a raw `u32` for Soroban storage APIs.
 pub const MAX_TTL_HORIZON: u32 = MAX_TTL_HORIZON_SECONDS.as_u32();
 
+/// TTL policy for rarely changing config entries: refreshed once fewer than
+/// 30 days of ledgers remain, up to 90 days.
+pub const CONFIG_LIFETIME_THRESHOLD: u32 = Ledgers::from_days(30).ledgers();
+pub const CONFIG_BUMP_AMOUNT: u32 = Ledgers::from_days(90).ledgers();
+
+/// Retention of superseded status-list epochs, and the minimum a caller may
+/// request.
+pub const STATUS_LIST_EPOCH_RETENTION: u32 = Ledgers::from_days(30).ledgers();
+pub const MIN_STATUS_LIST_EPOCH_RETENTION: u32 = Ledgers::from_days(7).ledgers();
+
 /// Minimum horizon (in ledger seconds) an extension request must reach.
 /// Requests below this are rejected rather than silently shortened.
 pub const MIN_TTL_HORIZON: u32 = INSTANCE_BUMP_AMOUNT;
@@ -163,8 +173,9 @@ pub fn extend_persistent_ttl<K>(env: &Env, key: &K, extend_to: u32) -> u32
 where
     K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
 {
-    let current = env.storage().persistent().get_ttl(key);
-    let target = bounded_extend_to(current, extend_to);
+    // The host never shortens a TTL, so the current value need not be read
+    // (and contracts cannot read it outside of tests).
+    let target = bounded_extend_to(0, extend_to);
     env.storage().persistent().extend_ttl(key, target, target);
     target
 }
@@ -188,17 +199,14 @@ where
 /// Reads of cold keys should not pay for a TTL bump on every access. This
 /// helper inspects the entry's remaining TTL and only extends it when it has
 /// fallen below [`INSTANCE_LIFETIME_THRESHOLD`], bumping it to
-/// [`MAX_TTL_HORIZON`]. Returns the horizon applied, or `0` when no extension
-/// was needed.
-pub fn extend_cold_persistent_ttl_on_read<K>(env: &Env, key: &K) -> u32
+/// [`MAX_TTL_HORIZON`]. The host performs the threshold check.
+pub fn extend_cold_persistent_ttl_on_read<K>(env: &Env, key: &K)
 where
     K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
 {
-    let current = env.storage().persistent().get_ttl(key);
-    if current >= INSTANCE_LIFETIME_THRESHOLD {
-        return 0;
-    }
-    extend_cold_persistent_ttl(env, key)
+    env.storage()
+        .persistent()
+        .extend_ttl(key, INSTANCE_LIFETIME_THRESHOLD, MAX_TTL_HORIZON);
 }
 
 /// Extend a persistent entry's TTL on write, unconditionally.
@@ -222,8 +230,8 @@ where
 pub fn rent_per_entry_stroops(horizon: u32) -> u64 {
     // Approximate rent per ledger for a small persistent entry, in stroops.
     const RENT_PER_LEDGER_STROOPS: u64 = 1;
-    let ledgers = Seconds::new(horizon).to_ledgers(TTL_CLOSE_TIME);
-    (ledgers.as_u64()).saturating_mul(RENT_PER_LEDGER_STROOPS)
+    let ledgers = Seconds::new(horizon as u64).to_ledgers(TTL_CLOSE_TIME);
+    (ledgers.ledgers() as u64).saturating_mul(RENT_PER_LEDGER_STROOPS)
 }
 
 /// Estimate the total rent (in stroops) for `count` persistent entries kept

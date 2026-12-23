@@ -121,63 +121,41 @@ active deactivation but does **not** clear a `fraud`-derived
 `facility_untrusted` marking on past attestations; those remain
 untrusted unless the underlying attestation is revoked.
 
-### `get_status_list_segment`
-
-```rust
-fn get_status_list_segment(epoch: u64, segment_index: u32) -> Option<StatusListSegment>
-```
-
-Return the versioned status-list segment (bitstring) for `segment_index`
-within `epoch` for compact bulk revocation checks by offline verifiers.
-Each segment carries a version and a commitment; verifiers validate
-inclusion against the epoch's signed root published out of band.
-Verifiers must read `get_status_list_root(epoch)` first and then read
-segments for that same epoch, so the pair is always consistent. Segments
-from old epochs stay readable until the retention TTL passes. Callable by
-anyone.
-
-### `get_status_list_root`
-
-```rust
-fn get_status_list_root(epoch: u64) -> Option<StatusListRoot>
-```
-
-Return the activated status-list root for `epoch`, if any. Verifiers read
-this first, then fetch the segments for the same epoch. Callable by
-anyone.
-
 ### `publish_status_list_segment`
 
 ```rust
-fn publish_status_list_segment(epoch: u64, segment_index: u32, bits: Bytes, segment_hash: BytesN<32>) -> Result<(), Error>
+fn publish_status_list_segment(index: u32, version: u32, commitment: BytesN<32>) -> Result<(), Error>
 ```
 
-Publish a status-list segment for `epoch`. Requires the admin's
-authorization. Revocation is monotonic across epochs: a bit that is set
-in the previous epoch cannot be cleared here, except through the explicit
-`unrevoke_status_list_bit` path. Emits `StatusListUpdated`.
+Publish `sha256(be32(index) || segment_bytes)` for a segment. Requires the admin. Indices are
+contiguous from zero and below 32, and `version` must increase. Emits
+`StatusListSegmentPublished`.
+
+### `get_status_list_segment`
+
+```rust
+fn get_status_list_segment(index: u32) -> Option<StatusListSegment>
+```
+
+Return a published segment commitment. Callable by anyone.
 
 ### `set_status_list_root`
 
 ```rust
-fn set_status_list_root(epoch: u64, root: BytesN<32>) -> Result<(), Error>
+fn set_status_list_root(version: u32, root: BytesN<32>) -> Result<(), Error>
 ```
 
-Activate the status-list root for `epoch`. Requires the admin's
-authorization. Succeeds only if every segment referenced by the root is
-present for that epoch and the Merkle root over the segment hashes
-recomputes on-chain (bounded segment count). Emits `StatusListRootSet`.
+Publish the status-list root. Requires the admin. Fails with `StatusListRootMismatch` unless
+`root` is the Merkle root of the published segments; `version` must increase. See
+[status-list-integrity.md](../../specs/status-list-integrity.md).
 
-### `unrevoke_status_list_bit`
+### `get_status_list_root`
 
 ```rust
-fn unrevoke_status_list_bit(epoch: u64, segment_index: u32, bit_index: u32) -> Result<(), Error>
+fn get_status_list_root() -> Option<StatusListRoot>
 ```
 
-Explicitly clear a previously set revocation bit for `epoch`. Requires
-the admin's authorization. This is the only path that can clear a bit;
-all other publishes must keep revocation monotonic. Emits
-`StatusListBitUnrevoked`.
+Return the current root, if any. Callable by anyone.
 
 ### `get_admin`
 

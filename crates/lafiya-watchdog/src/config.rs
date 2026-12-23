@@ -119,12 +119,14 @@ impl Default for ExpiryWarning {
     }
 }
 
+/// 7 days at 5 s per ledger.
 fn default_expiry_warn_ledgers() -> u32 {
-    100_000
+    120_960
 }
 
+/// 1 day at 5 s per ledger.
 fn default_expiry_critical_ledgers() -> u32 {
-    20_000
+    17_280
 }
 
 fn default_expiry_scan() -> u32 {
