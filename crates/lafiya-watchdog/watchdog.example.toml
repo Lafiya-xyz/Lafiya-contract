@@ -42,6 +42,31 @@ max_count = 10
 window_ledgers = 100
 severity = "high"
 
+# Optional indexed-attestation fraud feed and regional thresholds.
+[fraud_scoring]
+enabled = false
+profiles = [{ attester = "GATTESTER", region = "lagos" }]
+max_plausible_hourly_attestations = 50
+burst_max_ledger_gap = 2
+burst_min_run_length = 20
+churn_max_repeats = 2
+region_mismatch_fraction_threshold = 0.2
+revocation_ratio_peer_multiplier = 3.0
+collusion_shared_record_threshold = 5
+high_severity_score = 3.0
+medium_severity_score = 1.0
+
+[fraud_scoring.regional_thresholds.lagos]
+max_plausible_hourly_attestations = 80
+burst_max_ledger_gap = 2
+burst_min_run_length = 20
+churn_max_repeats = 2
+region_mismatch_fraction_threshold = 0.2
+revocation_ratio_peer_multiplier = 3.0
+collusion_shared_record_threshold = 5
+high_severity_score = 3.0
+medium_severity_score = 1.0
+
 # Persistent state: rule windows and last-alert fingerprints survive restarts,
 # so a kill -9 does not re-alert or lose in-flight windows.
 [state]

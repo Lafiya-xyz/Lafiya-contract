@@ -6,6 +6,9 @@
 //! `live_quickstart_scenario` runs the same check against a live quickstart
 //! RPC; it is ignored by default. See docs/runbooks/watchdog.md.
 
+use lafiya_fraud_scoring::{
+    find_collusion_pairs, score_attesters, AttestationEvent, AttesterProfile, ScoringConfig,
+};
 use lafiya_watchdog::config::{Config, Heartbeat, RateRule, SinkConfig};
 use lafiya_watchdog::rules::{self, Engine, HealthMonitor};
 use lafiya_watchdog::{sinks, Event, Severity};
@@ -60,11 +63,19 @@ fn config(url: String) -> Config {
             severity: Severity::High,
         }),
         heartbeat: Heartbeat::default(),
+        expiry_warning: Default::default(),
+        disputes: Default::default(),
         sinks: vec![SinkConfig::Webhook {
             url,
             format: "generic".into(),
             min_severity: Some(Severity::Critical),
         }],
+        state: Default::default(),
+        escalation: Default::default(),
+        auto_response: Default::default(),
+        registrar_quota: Default::default(),
+        scheduled_removal: Default::default(),
+        fraud_scoring: Default::default(),
     }
 }
 
@@ -250,7 +261,9 @@ fn incentive_pool_invariant_violation_reaches_the_webhook() {
     ]);
     let alerts = engine.observe_invariants("CPOOL", &report, 42);
     assert!(
-        alerts.iter().any(|a| a.kind == rules::POOL_INVARIANT_VIOLATED),
+        alerts
+            .iter()
+            .any(|a| a.kind == rules::POOL_INVARIANT_VIOLATED),
         "missing {} in {:?}",
         rules::POOL_INVARIANT_VIOLATED,
         alerts.iter().map(|a| &a.kind).collect::<Vec<_>>()
@@ -305,4 +318,66 @@ fn live_quickstart_scenario() {
             "missing {kind} in {kinds:?}"
         );
     }
+}
+
+#[test]
+fn fraud_signals_scenario_covers_burst_region_volume_and_clique() {
+    fn hash(byte: u8) -> [u8; 32] {
+        [byte; 32]
+    }
+
+    let mut events = Vec::new();
+    for i in 0..51 {
+        events.push(AttestationEvent {
+            attester: "G-BURST".into(),
+            record_hash: hash((i % 10) as u8),
+            record_region: "outside".into(),
+            ledger: i,
+            timestamp_secs: i as u64,
+            revoked: false,
+        });
+    }
+    let profiles = vec![AttesterProfile {
+        attester: "G-BURST".into(),
+        region: "lagos".into(),
+    }];
+
+    let mut config = ScoringConfig::default();
+    config.burst_min_run_length = 20;
+    config.max_plausible_hourly_attestations = 50;
+    config.region_mismatch_fraction_threshold = 0.2;
+    let reports = score_attesters(&events, &profiles, &config);
+    let report = reports.iter().find(|r| r.attester == "G-BURST").unwrap();
+    assert!(report.reasons.iter().any(|r| r.starts_with("velocity:")));
+    assert!(report
+        .reasons
+        .iter()
+        .any(|r| r.starts_with("burst timing:")));
+    assert!(report
+        .reasons
+        .iter()
+        .any(|r| r.starts_with("region mismatch:")));
+
+    let mut clique_events = Vec::new();
+    for hash in (0u8..6).map(hash) {
+        clique_events.push(AttestationEvent {
+            attester: "G-A".into(),
+            record_hash: hash,
+            record_region: "lagos".into(),
+            ledger: 100,
+            timestamp_secs: 100,
+            revoked: false,
+        });
+        clique_events.push(AttestationEvent {
+            attester: "G-B".into(),
+            record_hash: hash,
+            record_region: "lagos".into(),
+            ledger: 101,
+            timestamp_secs: 101,
+            revoked: false,
+        });
+    }
+    let mut config = ScoringConfig::default();
+    config.collusion_shared_record_threshold = 5;
+    assert!(!find_collusion_pairs(&clique_events, &config).is_empty());
 }
