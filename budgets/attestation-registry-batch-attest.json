@@ -1,0 +1,152 @@
+{
+  "contract": "attestation-registry",
+  "function": "batch_attest",
+  "max_batch_size": 8,
+  "max_utilization_percent": 70,
+  "network_limits": {
+    "cpu_instructions": 400000000,
+    "memory_bytes": 41943040,
+    "write_entries": 200,
+    "ledger_entries": 400,
+    "write_bytes": 132096,
+    "events_size_bytes": 16384
+  },
+  "network_limits_source": "soroban-sdk 28.0.0 InvocationResourceLimits::mainnet(), snapshot of 2026-07-10. ledger_entries counts reads plus writes, as the host does.",
+  "method": "Release wasm run in the soroban-sdk 28 test host. main did not build when this was measured, so the contracts are from dd36b06 (the last commit that builds) with the entries and the receipt call that main's record_attestation adds per request ported by hand: AttestationCoverage, AttestationScope, AttestationHistory, record_attestation_receipt. Re-measure with lafiya-bench once main builds.",
+  "worst_case": {
+    "shape": "distinct attesters, rate limit on, every record linked to a previous version",
+    "by_batch_size": {
+      "1": {
+        "cpu_instructions": 3711118,
+        "memory_bytes": 2854861,
+        "write_entries": 13,
+        "ledger_entries": 37,
+        "write_bytes": 1488,
+        "events_size_bytes": 576
+      },
+      "2": {
+        "cpu_instructions": 7350569,
+        "memory_bytes": 3455685,
+        "write_entries": 26,
+        "ledger_entries": 70,
+        "write_bytes": 2976,
+        "events_size_bytes": 1152
+      },
+      "4": {
+        "cpu_instructions": 16143678,
+        "memory_bytes": 5078338,
+        "write_entries": 52,
+        "ledger_entries": 136,
+        "write_bytes": 5952,
+        "events_size_bytes": 2304
+      },
+      "8": {
+        "cpu_instructions": 39859979,
+        "memory_bytes": 10007664,
+        "write_entries": 104,
+        "ledger_entries": 268,
+        "write_bytes": 11904,
+        "events_size_bytes": 4608
+      },
+      "10": {
+        "cpu_instructions": 54662940,
+        "memory_bytes": 13314337,
+        "write_entries": 130,
+        "ledger_entries": 334,
+        "write_bytes": 14880,
+        "events_size_bytes": 5760
+      },
+      "12": {
+        "cpu_instructions": 71494840,
+        "memory_bytes": 17182350,
+        "write_entries": 156,
+        "ledger_entries": 400,
+        "write_bytes": 17856,
+        "events_size_bytes": 6912
+      },
+      "16": {
+        "cpu_instructions": 111018529,
+        "memory_bytes": 26602396,
+        "write_entries": 208,
+        "ledger_entries": 532,
+        "write_bytes": 23808,
+        "events_size_bytes": 9216
+      },
+      "32": {
+        "cpu_instructions": 347811346,
+        "memory_bytes": 86736180,
+        "write_entries": 416,
+        "ledger_entries": 1060,
+        "write_bytes": 47616,
+        "events_size_bytes": 18432
+      },
+      "64": {
+        "cpu_instructions": 1196929515,
+        "memory_bytes": 315683694,
+        "write_entries": 832,
+        "ledger_entries": 2116,
+        "write_bytes": 95232,
+        "events_size_bytes": 36864
+      }
+    }
+  },
+  "attester_memo": {
+    "shape": "single attester, unlinked records",
+    "by_batch_size": {
+      "1": {
+        "is_attester_per_request": {
+          "cpu_instructions": 2854649,
+          "memory_bytes": 2769638,
+          "write_entries": 10,
+          "ledger_entries": 28,
+          "write_bytes": 940,
+          "events_size_bytes": 400
+        },
+        "memoized": {
+          "cpu_instructions": 2854673,
+          "memory_bytes": 2769638,
+          "write_entries": 10,
+          "ledger_entries": 28,
+          "write_bytes": 940,
+          "events_size_bytes": 400
+        }
+      },
+      "8": {
+        "is_attester_per_request": {
+          "cpu_instructions": 21420830,
+          "memory_bytes": 6099034,
+          "write_entries": 73,
+          "ledger_entries": 161,
+          "write_bytes": 7016,
+          "events_size_bytes": 3200
+        },
+        "memoized": {
+          "cpu_instructions": 16781759,
+          "memory_bytes": 4986041,
+          "write_entries": 73,
+          "ledger_entries": 161,
+          "write_bytes": 7016,
+          "events_size_bytes": 3200
+        }
+      },
+      "32": {
+        "is_attester_per_request": {
+          "cpu_instructions": 122145873,
+          "memory_bytes": 27099802,
+          "write_entries": 289,
+          "ledger_entries": 617,
+          "write_bytes": 27848,
+          "events_size_bytes": 12800
+        },
+        "memoized": {
+          "cpu_instructions": 101443245,
+          "memory_bytes": 21766097,
+          "write_entries": 289,
+          "ledger_entries": 617,
+          "write_bytes": 27848,
+          "events_size_bytes": 12800
+        }
+      }
+    }
+  }
+}

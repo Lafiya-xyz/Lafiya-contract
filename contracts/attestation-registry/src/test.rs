@@ -177,6 +177,7 @@ fn set_attester_registry_by_admin_succeeds() {
         seq: last_seq(&env, &client.address),
         previous: attester_registry.address.clone(),
         new: new_registry.clone(),
+        interface_version: attester_registry::INTERFACE_VERSION,
         contract_kind: Symbol::new(&env, "attestation_registry"),
         schema_version: EVENT_SCHEMA_VERSION,
     };
@@ -200,7 +201,50 @@ fn set_attester_registry_rejects_incompatible_contract() {
         client.try_set_attester_registry(&non_contract),
         Err(Ok(Error::InvalidRegistryWiring))
     );
+    let token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let newer_major = env.register(incompatible_registry::NewerRegistry, ());
+    for candidate in [token, newer_major] {
+        assert_eq!(
+            client.try_set_attester_registry(&candidate),
+            Err(Ok(Error::InvalidRegistryWiring))
+        );
+    }
     assert_eq!(client.get_attester_registry(), attester_registry.address);
+}
+
+/// An attester-registry with the right kind and entry points, but a breaking
+/// interface version this build does not support.
+mod incompatible_registry {
+    use soroban_sdk::{contract, contractimpl, Address, Env, IntoVal, Map, String, Symbol, Val};
+
+    #[contract]
+    pub struct NewerRegistry;
+
+    #[contractimpl]
+    impl NewerRegistry {
+        pub fn get_interface(env: Env) -> Map<Symbol, Val> {
+            let mut info = Map::new(&env);
+            info.set(
+                Symbol::new(&env, "contract_kind"),
+                Symbol::new(&env, super::ATTESTER_REGISTRY_KIND).into_val(&env),
+            );
+            info.set(
+                Symbol::new(&env, "interface_version"),
+                (super::ATTESTER_REGISTRY_INTERFACE_VERSION + 1).into_val(&env),
+            );
+            info
+        }
+
+        pub fn is_attester(_env: Env, _attester: Address) -> bool {
+            false
+        }
+
+        pub fn is_attester_for_region(_env: Env, _attester: Address, _region: String) -> bool {
+            false
+        }
+    }
 }
 
 #[test]
@@ -514,6 +558,54 @@ fn attest_version_rejects_unknown_or_self_reference() {
     );
 }
 
+/// Pins `MAX_BATCH_SIZE` to `budgets/attestation-registry-batch-attest.json`:
+/// a full worst-case batch (distinct attesters, rate limit on, every record
+/// linked to a previous version) must stay below 70% of the network's
+/// ledger-entry and event-size limits. CPU and memory are tracked from wasm by
+/// `lafiya-bench`, since native test contracts under-report them.
+#[test]
+fn batch_attest_at_max_size_stays_within_budget() {
+    let budget: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../budgets/attestation-registry-batch-attest.json"
+    ))
+    .unwrap();
+    assert_eq!(budget["max_batch_size"], MAX_BATCH_SIZE);
+
+    let (env, client, attester_registry, admin) = setup();
+    client.set_attestation_rate_limit(&1_000, &1_000);
+    let mut requests = Vec::new(&env);
+    for i in 0..MAX_BATCH_SIZE as u8 {
+        let attester = enroll(&env, &attester_registry, &admin);
+        let previous = hash(&env, 100 + i);
+        attest_with_consent(&env, &client, &attester, &previous);
+        let patient = Address::generate(&env);
+        let record_hash = hash(&env, 200 + i);
+        let expires_at = env.ledger().timestamp() + 10_000;
+        client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+        requests.push_back(AttestationRequest {
+            attester,
+            patient,
+            record_hash,
+            previous_record_hash: Some(previous),
+        });
+    }
+    client.batch_attest(&requests);
+
+    let used = env.cost_estimate().resources();
+    let entries = used.disk_read_entries + used.memory_read_entries + used.write_entries;
+    for (name, used) in [
+        ("write_entries", used.write_entries),
+        ("ledger_entries", entries),
+        ("events_size_bytes", used.contract_events_size_bytes),
+    ] {
+        let limit = budget["network_limits"][name].as_u64().unwrap();
+        assert!(
+            u64::from(used) * 100 < limit * 70,
+            "{name}: {used} is over 70% of {limit}"
+        );
+    }
+}
+
 #[test]
 fn batch_attest_records_each_request_and_enforces_limit() {
     let (env, client, attester_registry, admin) = setup();
@@ -539,7 +631,7 @@ fn batch_attest_records_each_request_and_enforces_limit() {
     }
 
     let mut too_many = Vec::new(&env);
-    for i in 0..=BATCH_LIMIT {
+    for i in 0..=MAX_BATCH_SIZE {
         too_many.push_back(AttestationRequest {
             attester: attester.clone(),
             patient: Address::generate(&env),
