@@ -1,0 +1,32 @@
+# Sandbox scenario: redeploy attestation-registry, update router, and verify
+# that the verifier SDK resolves the new contract without any config change.
+name = "router-redeploy"
+description = "End-to-end ADR 0018 test: redeploy attestation-registry, update router, verifier follows automatically."
+
+[setup]
+deploy_router = true
+deploy_attestation_registry = true
+register_in_router = ["attestation_registry"]
+
+[[steps]]
+action = "verify_via_router"
+target = "attestation_registry"
+expect = "v1_contract_id"
+
+[[steps]]
+action = "redeploy_contract"
+target = "attestation-registry"
+alias = "attestation_registry_v2"
+
+[[steps]]
+action = "invoke"
+target = "router"
+function = "set"
+args = ["attestation_registry", "$attestation_registry_v2", 1]
+auth = "admin"
+expect = "ok"
+
+[[steps]]
+action = "verify_via_router"
+target = "attestation_registry"
+expect = "v2_contract_id"
