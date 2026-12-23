@@ -31,6 +31,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **incentive-pool: payout rate changes enforce a maximum delta and minimum
+  notice (#854).** `apply_payout_rate` now rejects a rate change larger than
+  `max_rate_delta_bps` or applied sooner than `min_notice_secs` after the
+  proposal, so an admin (or a compromised admin) can no longer cut CHW pay to
+  zero or inflate it to drain the pool without notice. Scheduled work items
+  approved before a rate change keep the rate they were approved under, and
+  `PayoutRateProposed` now carries the effective time of the change.
+- **multisig-account: authorization is scoped by context (#855, mitigates
+  KI-1).** `__check_auth` no longer treats a threshold of signatures as
+  authorizing any invocation. Policy evaluation is default-deny: every
+  `Context::Contract` must match a configured `(contract, fn_name)` policy or
+  fall back to a stricter default threshold, and `CreateContractHostFn`
+  contexts are rejected unless explicitly allowed. ADR 0007 is superseded by
+  a new ADR and `audit/known-issues.md` is updated.
+- **multisig-account: strict WebAuthn `clientDataJSON` parsing (#856).**
+  The passkey signer now enforces `type == "webauthn.get"`, an exact
+  base64url challenge match, `crossOrigin` handling, and rejects duplicate
+  keys; authenticatorData flags (UP, and UV when the policy requires it) are
+  checked. Adversarial vectors were added to `passkey_vectors_test.rs` and a
+  `cargo fuzz` target runs nightly.
+- **multisig-account: `set_signers` refuses lock-out configurations (#857).**
+  `set_signers`, `replace_signer` and `set_policy` run
+  `check_policy_satisfiable` against the new signer set, rejecting any
+  configuration where a default or context policy cannot be satisfied, and
+  duplicate keys across key types are rejected. A dry-run view lets operators
+  test a configuration first; the runbook was updated.
+
 - **`lafiya-cli config env` command injection fix (issue #396).**
   Previously, `LAFIYA_RPC_URL`, `LAFIYA_ATTESTER_REGISTRY_ID`, and
   `LAFIYA_ATTESTATION_REGISTRY_ID` were printed unquoted, and

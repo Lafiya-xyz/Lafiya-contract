@@ -1212,10 +1212,20 @@ fn approve_work_item_rejects_invalid_charset_metadata() {
 
 // ─────────────── Payout schedule (#510) ───────────────
 
+/// Configures the payout-rate guard rails used by the schedule tests:
+/// a 1-hour notice window and a 100% maximum rate delta.
+fn configure_rate_guards(env: &Env, client: &IncentivePoolClient<'static>) {
+    use soroban_sdk::testutils::Ledger as _;
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    client.set_min_notice_secs(&SCHEDULE_TIMELOCK_SECS);
+    client.set_max_rate_delta_bps(&10_000);
+}
+
 #[test]
 fn scheduled_approval_uses_timelocked_rate_and_records_version() {
     use soroban_sdk::testutils::Ledger as _;
     let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
+    configure_rate_guards(&env, &client);
     let attester = Address::generate(&env);
     attester_registry.add_attester(&attester_registry.get_admin(), &attester);
     let (work_type, rural) = (1u32, 2u32);
@@ -1241,6 +1251,211 @@ fn scheduled_approval_uses_timelocked_rate_and_records_version() {
         3 * ONE_UNIT
     );
     assert_eq!(client.get_work_item_schedule_version(&id), 1);
+}
+
+// ─────────────── Payout rate guards (#854) ───────────────
+
+#[test]
+fn apply_payout_rate_succeeds_exactly_at_notice_boundary() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+    configure_rate_guards(&env, &client);
+    let (work_type, rural) = (1u32, 2u32);
+
+    client.propose_payout_rate(&work_type, &rural, &(2 * ONE_UNIT));
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+
+    assert_eq!(client.apply_payout_rate(&work_type, &rural), 1);
+}
+
+#[test]
+fn apply_payout_rate_one_second_early_fails() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+    configure_rate_guards(&env, &client);
+    let (work_type, rural) = (1u32, 2u32);
+
+    client.propose_payout_rate(&work_type, &rural, &(2 * ONE_UNIT));
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS - 1);
+
+    assert_eq!(
+        client.try_apply_payout_rate(&work_type, &rural),
+        Err(Ok(Error::TimelockNotElapsed))
+    );
+}
+
+#[test]
+fn apply_payout_rate_at_max_delta_increase_succeeds() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+    configure_rate_guards(&env, &client);
+    client.set_max_rate_delta_bps(&5_000); // 50%
+    let (work_type, rural) = (1u32, 2u32);
+
+    // 1 unit -> 1.5 units is exactly a 50% increase.
+    client.propose_payout_rate(&work_type, &rural, &ONE_UNIT);
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(client.apply_payout_rate(&work_type, &rural), 1);
+
+    client.propose_payout_rate(&work_type, &rural, &(ONE_UNIT + ONE_UNIT / 2));
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(client.apply_payout_rate(&work_type, &rural), 2);
+}
+
+#[test]
+fn apply_payout_rate_beyond_max_delta_increase_fails() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+    configure_rate_guards(&env, &client);
+    client.set_max_rate_delta_bps(&5_000); // 50%
+    let (work_type, rural) = (1u32, 2u32);
+
+    client.propose_payout_rate(&work_type, &rural, &ONE_UNIT);
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(client.apply_payout_rate(&work_type, &rural), 1);
+
+    // One unit beyond the 50% ceiling.
+    client.propose_payout_rate(&work_type, &rural, &(ONE_UNIT + ONE_UNIT / 2 + 1));
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(
+        client.try_apply_payout_rate(&work_type, &rural),
+        Err(Ok(Error::RateDeltaExceeded))
+    );
+}
+
+#[test]
+fn apply_payout_rate_at_max_delta_decrease_succeeds() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+    configure_rate_guards(&env, &client);
+    client.set_max_rate_delta_bps(&5_000); // 50%
+    let (work_type, rural) = (1u32, 2u32);
+
+    client.propose_payout_rate(&work_type, &rural, &(2 * ONE_UNIT));
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(client.apply_payout_rate(&work_type, &rural), 1);
+
+    // 2 units -> 1 unit is exactly a 50% decrease.
+    client.propose_payout_rate(&work_type, &rural, &ONE_UNIT);
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(client.apply_payout_rate(&work_type, &rural), 2);
+}
+
+#[test]
+fn apply_payout_rate_beyond_max_delta_decrease_fails() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+    configure_rate_guards(&env, &client);
+    client.set_max_rate_delta_bps(&5_000); // 50%
+    let (work_type, rural) = (1u32, 2u32);
+
+    client.propose_payout_rate(&work_type, &rural, &(2 * ONE_UNIT));
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(client.apply_payout_rate(&work_type, &rural), 1);
+
+    // One unit below the 50% floor.
+    client.propose_payout_rate(&work_type, &rural, &(ONE_UNIT - 1));
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(
+        client.try_apply_payout_rate(&work_type, &rural),
+        Err(Ok(Error::RateDeltaExceeded))
+    );
+}
+
+#[test]
+fn apply_payout_rate_cut_to_zero_is_rejected() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+    configure_rate_guards(&env, &client);
+    client.set_max_rate_delta_bps(&5_000); // 50%
+    let (work_type, rural) = (1u32, 2u32);
+
+    client.propose_payout_rate(&work_type, &rural, &ONE_UNIT);
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(client.apply_payout_rate(&work_type, &rural), 1);
+
+    // Cutting the rate to zero is a 100% decrease, beyond the 50% bound.
+    client.propose_payout_rate(&work_type, &rural, &0);
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(
+        client.try_apply_payout_rate(&work_type, &rural),
+        Err(Ok(Error::RateDeltaExceeded))
+    );
+}
+
+#[test]
+fn propose_payout_rate_emits_event_with_effective_time() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, _registry, _admin, _approver, _token, _ta) = setup();
+    configure_rate_guards(&env, &client);
+    let (work_type, rural) = (1u32, 2u32);
+    let now = env.ledger().timestamp();
+
+    client.propose_payout_rate(&work_type, &rural, &(2 * ONE_UNIT));
+
+    let expected_event = PayoutRateProposed {
+        work_type,
+        rural,
+        rate: 2 * ONE_UNIT,
+        effective_at: now + SCHEDULE_TIMELOCK_SECS,
+    };
+    assert_eq!(
+        env.events().all().filter_by_contract(&client.address),
+        std::vec![expected_event.to_xdr(&env, &client.address)],
+    );
+}
+
+#[test]
+fn approved_work_item_keeps_rate_version_after_rate_change() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, client, attester_registry, _admin, _approver, _token, _ta) = setup();
+    configure_rate_guards(&env, &client);
+    let attester = Address::generate(&env);
+    attester_registry.add_attester(&attester_registry.get_admin(), &attester);
+    let (work_type, rural) = (1u32, 2u32);
+
+    // Version 1: 2 units per attestation.
+    client.propose_payout_rate(&work_type, &rural, &(2 * ONE_UNIT));
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(client.apply_payout_rate(&work_type, &rural), 1);
+
+    let id = BytesN::from_array(&env, &[8u8; 32]);
+    client.approve_scheduled_work_item(&id, &attester, &work_type, &rural);
+    assert_eq!(client.get_work_item_schedule_version(&id), 1);
+    assert_eq!(
+        client.get_work_item(&id).unwrap().payout_amount,
+        2 * ONE_UNIT
+    );
+
+    // Version 2: 3 units per attestation.
+    client.propose_payout_rate(&work_type, &rural, &(3 * ONE_UNIT));
+    env.ledger()
+        .with_mut(|l| l.timestamp += SCHEDULE_TIMELOCK_SECS);
+    assert_eq!(client.apply_payout_rate(&work_type, &rural), 2);
+
+    // The already-approved item still pays at version 1's amount.
+    assert_eq!(client.get_work_item_schedule_version(&id), 1);
+    assert_eq!(
+        client.get_work_item(&id).unwrap().payout_amount,
+        2 * ONE_UNIT
+    );
+
+    client.fund(&(10 * ONE_UNIT));
+    client.claim(&id);
+    assert_eq!(client.get_total_paid(), 2 * ONE_UNIT);
 }
 
 // ─────────────── Invariant self-diagnostic (#700) ───────────────
