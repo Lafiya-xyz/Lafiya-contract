@@ -27,6 +27,8 @@
 //! # Invariants
 //!
 //! * `reserved + paid <= deposited` is preserved by every operation.
+//!   `reserved` represents all outstanding obligations: approved,
+//!   unclaimed work items plus unvested and vested-but-unclaimed grants.
 //! * Rounding in [`apply_rate`] always rounds **down**, i.e. never in favour
 //!   of the claimant.
 
@@ -49,7 +51,8 @@ pub const BPS_DENOMINATOR: i128 = 10_000;
 pub struct PoolState {
     /// Total amount ever deposited into the pool.
     pub deposited: i128,
-    /// Amount currently reserved (locked) for pending claims.
+    /// Amount currently reserved for outstanding obligations: approved,
+    /// unclaimed work items and unclaimed vesting grants.
     pub reserved: i128,
     /// Amount already paid out.
     pub paid: i128,
