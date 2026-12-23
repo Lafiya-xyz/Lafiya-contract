@@ -886,9 +886,13 @@ impl EncryptedKeystore {
         }
         let ciphertext = decode_hex_unbounded(&self.ciphertext, "ciphertext")?;
         let p = &self.kdf_parameters;
-        if p.n == 0 || p.n > (1 << 20) || p.r == 0 || p.p == 0 {
+        if p != &(ScryptParameters {
+            n: 16_384,
+            r: 8,
+            p: 1,
+        }) {
             return Err(SignerError::DecryptionFailed {
-                detail: "invalid KDF parameters".to_string(),
+                detail: "unsupported KDF parameters for keystore version 1".to_string(),
             });
         }
         let scrypt_params = Params::new(p.n.trailing_zeros() as u8, p.r, p.p, 32).map_err(|e| {
@@ -937,19 +941,27 @@ impl EncryptedKeystore {
 
     pub fn write(&self, path: &Path) -> Result<(), SignerError> {
         let json = self.to_json()?;
-        std::fs::write(path, json).map_err(|e| SignerError::KeyReadError {
-            identity: path.display().to_string(),
-            detail: e.to_string(),
-        })?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
-                |e| SignerError::KeyReadError {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            let mut file = options.open(path).map_err(|e| SignerError::KeyReadError {
+                identity: path.display().to_string(),
+                detail: e.to_string(),
+            })?;
+            file.write_all(json.as_bytes())
+                .map_err(|e| SignerError::KeyReadError {
                     identity: path.display().to_string(),
                     detail: e.to_string(),
-                },
-            )?;
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, json).map_err(|e| SignerError::KeyReadError {
+                identity: path.display().to_string(),
+                detail: e.to_string(),
+            })?;
         }
         Ok(())
     }
@@ -1006,12 +1018,15 @@ fn decode_hex_unbounded(field: &str, name: &str) -> Result<Vec<u8>, SignerError>
 }
 
 fn sign_with_secret(secret: &SecretKey, payload: &[u8; 32]) -> Result<SignResult, SignerError> {
-    let bytes: [u8; 32] = secret
-        .expose()
-        .try_into()
-        .map_err(|_| SignerError::SigningFailed {
-            detail: "ed25519 secret key must contain exactly 32 bytes".to_string(),
-        })?;
+    let bytes =
+        Zeroizing::new(
+            secret
+                .expose()
+                .try_into()
+                .map_err(|_| SignerError::SigningFailed {
+                    detail: "ed25519 secret key must contain exactly 32 bytes".to_string(),
+                })?,
+        );
     let signing_key = SigningKey::from_bytes(&bytes);
     let signature = signing_key.sign(payload);
     let public_key = signing_key.verifying_key().to_bytes();
@@ -1022,12 +1037,15 @@ fn sign_with_secret(secret: &SecretKey, payload: &[u8; 32]) -> Result<SignResult
 }
 
 fn public_key_for_secret(secret: &SecretKey) -> Result<PublicKey, SignerError> {
-    let bytes: [u8; 32] = secret
-        .expose()
-        .try_into()
-        .map_err(|_| SignerError::SigningFailed {
-            detail: "ed25519 secret key must contain exactly 32 bytes".to_string(),
-        })?;
+    let bytes =
+        Zeroizing::new(
+            secret
+                .expose()
+                .try_into()
+                .map_err(|_| SignerError::SigningFailed {
+                    detail: "ed25519 secret key must contain exactly 32 bytes".to_string(),
+                })?,
+        );
     Ok(SigningKey::from_bytes(&bytes).verifying_key().to_bytes())
 }
 
@@ -1063,18 +1081,21 @@ impl KeyringSigner {
                 detail: e.to_string(),
             }
         })?;
-        let secret_hex = entry
-            .get_password()
-            .map_err(|e| SignerError::KeyringUnavailable {
-                detail: e.to_string(),
-            })?;
-        let bytes = decode_hex_unbounded(&secret_hex, "keyring secret")?;
+        let secret_hex =
+            Zeroizing::new(
+                entry
+                    .get_password()
+                    .map_err(|e| SignerError::KeyringUnavailable {
+                        detail: e.to_string(),
+                    })?,
+            );
+        let mut bytes = Zeroizing::new(decode_hex_unbounded(&secret_hex, "keyring secret")?);
         if bytes.len() != 32 {
             return Err(SignerError::KeyringUnavailable {
                 detail: "keyring secret is not a 32-byte ed25519 key".to_string(),
             });
         }
-        Ok(SecretKey::new(bytes))
+        Ok(SecretKey::new(std::mem::take(&mut *bytes)))
     }
 
     pub fn import_secret(&self, secret: &[u8]) -> Result<(), SignerError> {

@@ -35,6 +35,7 @@ fn rust_type(ty: &Value) -> &'static str {
             "u32" => "u32",
             "u64" => "u64",
             "i128" => "i128",
+            "bool" => "bool",
             "bytes32" => "Vec<u8>",
             other => panic!("unsupported catalog type `{other}`"),
         },
@@ -187,7 +188,7 @@ fn generate(catalog: &Value) -> String {
         for (name, _) in list {
             let prefix = prefixes
                 .iter()
-                .find(|((c, _), n)| c == contract && n == name)
+                .find(|((c, _), n)| c == contract && *n == name)
                 .map(|((_, p), _)| p.clone())
                 .expect("prefix for event");
             writeln!(out, "        \"{prefix}\" => Some(\"{name}\"),").unwrap();

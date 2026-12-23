@@ -215,15 +215,9 @@ enum KeysSub {
     Import {
         /// Key name/account identifier
         name: String,
-        /// 32-byte secret key encoded as 64 hex characters
-        #[arg(long)]
-        secret_key: Option<String>,
         /// Write an encrypted JSON keystore instead of using the OS keyring
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Passphrase for an encrypted keystore (interactive prompt when omitted)
-        #[arg(long)]
-        passphrase: Option<String>,
     },
     /// Export a key into an encrypted JSON keystore
     Export {
@@ -231,9 +225,6 @@ enum KeysSub {
         name: String,
         #[arg(long)]
         out: PathBuf,
-        /// Passphrase for the encrypted keystore (interactive prompt when omitted)
-        #[arg(long)]
-        passphrase: Option<String>,
     },
     /// List key names stored in the local keystore directory
     List,
@@ -3572,10 +3563,10 @@ fn validate_signer_key(label: &str, raw: &str) -> anyhow::Result<String> {
     Ok(key.to_string())
 }
 
-fn prompt_passphrase(confirm: bool) -> anyhow::Result<String> {
-    let passphrase = rpassword::prompt_password("Keystore passphrase: ")?;
+fn prompt_passphrase(confirm: bool) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    let passphrase = zeroize::Zeroizing::new(rpassword::prompt_password("Keystore passphrase: ")?);
     if confirm {
-        let again = rpassword::prompt_password("Confirm passphrase: ")?;
+        let again = zeroize::Zeroizing::new(rpassword::prompt_password("Confirm passphrase: ")?);
         if passphrase != again {
             anyhow::bail!("passphrases do not match");
         }
@@ -3596,57 +3587,49 @@ fn key_directory() -> anyhow::Result<PathBuf> {
 
 fn handle_keys(sub: KeysSub) -> anyhow::Result<()> {
     match sub {
-        KeysSub::Import {
-            name,
-            secret_key,
-            out,
-            passphrase,
-        } => {
+        KeysSub::Import { name, out } => {
             let name = name.trim();
             if name.is_empty() {
                 anyhow::bail!("key name must not be empty");
             }
-            let secret_hex = secret_key
-                .ok_or_else(|| anyhow::anyhow!("--secret-key is required (64 hex characters)"))?;
-            let bytes = hex::decode(secret_hex.trim())
-                .map_err(|e| anyhow::anyhow!("invalid --secret-key hex: {e}"))?;
-            if bytes.len() != 32 {
+            let secret_hex = zeroize::Zeroizing::new(rpassword::prompt_password(
+                "Ed25519 secret key (64 hex characters): ",
+            )?);
+            let mut secret_bytes = zeroize::Zeroizing::new(
+                hex::decode(secret_hex.trim())
+                    .map_err(|e| anyhow::anyhow!("invalid secret key hex: {e}"))?,
+            );
+            if secret_bytes.len() != 32 {
                 anyhow::bail!("ed25519 secret key must contain exactly 32 bytes");
             }
+            let secret = signer::SecretKey::new(std::mem::take(&mut *secret_bytes));
 
             if let Some(path) = out {
-                let passphrase = match passphrase {
-                    Some(value) if !value.is_empty() => value,
-                    _ => prompt_passphrase(true)?,
-                };
-                let keystore = signer::EncryptedKeystore::encrypt(&bytes, &passphrase)
+                let passphrase = prompt_passphrase(true)?;
+                let keystore = signer::EncryptedKeystore::encrypt(secret.expose(), &passphrase)
                     .map_err(|e| anyhow::anyhow!(e))?;
                 keystore.write(&path).map_err(|e| anyhow::anyhow!(e))?;
                 println!("{}", path.display());
             } else {
                 signer::KeyringSigner::new("lafiya-cli", name)
-                    .import_secret(&bytes)
+                    .import_secret(secret.expose())
                     .map_err(|e| anyhow::anyhow!(e))?;
                 println!("Imported key '{name}' into the OS keyring");
             }
         }
-        KeysSub::Export {
-            name,
-            out,
-            passphrase,
-        } => {
-            let passphrase = match passphrase {
-                Some(value) if !value.is_empty() => value,
-                _ => prompt_passphrase(true)?,
-            };
+        KeysSub::Export { name, out } => {
+            let passphrase = prompt_passphrase(true)?;
             // Export is performed from the keyring entry itself; load the private bytes.
             let entry = keyring::Entry::new("lafiya-cli", name.trim())
                 .map_err(|e| anyhow::anyhow!("OS keyring unavailable: {e}"))?;
-            let secret_hex = entry
-                .get_password()
-                .map_err(|e| anyhow::anyhow!("could not read key '{}': {e}", name.trim()))?;
-            let bytes = hex::decode(secret_hex)
+            let secret_hex = zeroize::Zeroizing::new(
+                entry
+                    .get_password()
+                    .map_err(|e| anyhow::anyhow!("could not read key '{}': {e}", name.trim()))?,
+            );
+            let bytes = hex::decode(&*secret_hex)
                 .map_err(|e| anyhow::anyhow!("invalid keyring secret: {e}"))?;
+            let bytes = zeroize::Zeroizing::new(bytes);
             signer::EncryptedKeystore::encrypt(&bytes, &passphrase)
                 .and_then(|keystore| keystore.write(&out).map(|_| keystore))
                 .map_err(|e| anyhow::anyhow!(e))?;

@@ -30,8 +30,7 @@ pub use validation::{
     AddressKind, ValidationError,
 };
 pub use verify::{
-    verify_against_chain, ChainSnapshot, ConfigDiff, DiffEntry, DiffKind, VerifyError,
-    VerifyReport,
+    verify_against_chain, ChainSnapshot, ConfigDiff, DiffEntry, DiffKind, VerifyError, VerifyReport,
 };
 
 #[derive(Debug, Error)]
@@ -73,6 +72,19 @@ pub enum ConfigError {
     },
     #[error("{location}: `{key}` must be a string")]
     OverrideNotString { location: String, key: String },
+    #[error("malformed secret reference `{reference}`")]
+    MalformedSecretReference { reference: String },
+    #[error("secret provider `{scheme}` is not registered for `{reference}`")]
+    UnknownSecretProvider { scheme: String, reference: String },
+    #[error("secret not found: `{reference}`")]
+    SecretNotFound { reference: String },
+    #[error("profile name must not be empty ({path})")]
+    EmptyProfile { path: String },
+    #[error("failed to write config {path}: {source}")]
+    WriteError {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error(transparent)]
     Secret(#[from] SecretError),
     #[error(transparent)]
@@ -232,12 +244,18 @@ impl NetworkConfig {
         for (field, value) in [
             ("rpc_url", self.rpc_url.as_str()),
             ("network_passphrase", self.network_passphrase.as_str()),
-            ("contracts.attester_registry", self.contracts.attester_registry.as_str()),
+            (
+                "contracts.attester_registry",
+                self.contracts.attester_registry.as_str(),
+            ),
             (
                 "contracts.attestation_registry",
                 self.contracts.attestation_registry.as_str(),
             ),
-            ("contracts.incentive_pool", self.contracts.incentive_pool.as_str()),
+            (
+                "contracts.incentive_pool",
+                self.contracts.incentive_pool.as_str(),
+            ),
         ] {
             if let Some(r) = SecretRef::parse(value)? {
                 refs.insert(field.to_string(), r);
@@ -349,9 +367,10 @@ pub fn load_networks<P: AsRef<Path>>(path: Option<P>) -> Result<Networks, Config
     };
     // Check keys first so a typo is reported with a suggestion instead of
     // serde's generic "unknown field" error.
-    let table: toml::Table = toml::from_str(&content).map_err(parse_error)?;
+    let mut table: toml::Table = toml::from_str(&content).map_err(parse_error)?;
+    table.remove("profiles");
     check_unknown_keys(&config_path.display().to_string(), &table)?;
-    let networks: Networks = toml::from_str(&content).map_err(parse_error)?;
+    let networks: Networks = toml::Value::Table(table).try_into().map_err(parse_error)?;
 
     Ok(networks)
 }
@@ -704,8 +723,24 @@ incentive_pool = ""
         let debug = format!("{:?}", cfg);
         assert!(debug.contains("secret://env/SOROBAN_RPC_URL"), "{debug}");
 
+        #[derive(Debug)]
+        struct TestProvider;
+        impl SecretProvider for TestProvider {
+            fn scheme(&self) -> &str {
+                "env"
+            }
+
+            fn resolve(&self, path: &str) -> Result<SecretValue, SecretError> {
+                let value = match path {
+                    "SOROBAN_RPC_URL" => "https://rpc.example",
+                    "ATTESTER_ID" => "C123",
+                    _ => return Err(SecretError::NotFound(path.to_string())),
+                };
+                Ok(SecretValue::new(value.to_string()))
+            }
+        }
         let mut registry = SecretRegistry::new();
-        registry.register(EnvSecretProvider::new());
+        registry.register(TestProvider);
         let resolved = cfg.resolve_secrets(&registry).unwrap();
         assert_eq!(resolved.len(), 2);
         assert!(resolved.contains_key("rpc_url"));

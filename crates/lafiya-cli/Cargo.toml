@@ -5,7 +5,6 @@ edition = "2021"
 description = "Lafiya admin CLI - interacts with Soroban contracts via native RPC or stellar CLI fallback"
 license = "MIT"
 repository = "https://github.com/Lafiya-xyz/Lafiya-contract"
-build = "build.rs"
 
 [[bin]]
 name = "lafiya-cli"
@@ -40,6 +39,7 @@ scrypt = "0.11"
 chacha20poly1305 = "0.10"
 rand_core = "0.6"
 rpassword = "7"
+zeroize = "1.9"
 
 [features]
 # OTLP trace export for long-running deployments (see docs/observability.md).
