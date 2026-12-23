@@ -16,6 +16,7 @@
 //! | `lafiya_indexer_checkpoint_age_seconds` | gauge | – | Wall-clock age of the checkpoint |
 //! | `lafiya_indexer_events_total` | counter | – | Contract events ingested |
 //! | `lafiya_indexer_ingest_errors_total` | counter | – | Failed ingestion steps (retried) |
+//! | `lafiya_indexer_continuity_errors_total` | counter | – | Ledger-hash continuity check failures (mismatch or broken `prev_hash` chain) |
 //! | `lafiya_indexer_reconcile_checks_total` | counter | `kind` | Entities compared against chain |
 //! | `lafiya_indexer_reconcile_mismatches_total` | counter | `kind` | Derived state differing from chain |
 //! | `lafiya_indexer_api_requests_total` | counter | `route`, `status` | API requests served |
@@ -50,6 +51,9 @@ pub struct Metrics {
     pub checkpoint_age_seconds: IntGauge,
     pub events_total: IntCounter,
     pub ingest_errors_total: IntCounter,
+    /// Ledger-hash continuity check failures: a stored ledger hash that does
+    /// not match the chain, or a broken `prev_hash` chain between pages.
+    pub continuity_errors_total: IntCounter,
     /// Holes in a contract's event sequence numbers (dropped events).
     pub event_seq_gaps_total: IntCounter,
     /// Labelled by `kind` (`attester` / `attestation`).
@@ -117,6 +121,10 @@ impl Metrics {
                 "lafiya_indexer_ingest_errors_total",
                 "Failed ingestion steps (retried)",
             ),
+            continuity_errors_total: counter(
+                "lafiya_indexer_continuity_errors_total",
+                "Ledger-hash continuity check failures (mismatch or broken prev_hash chain)",
+            ),
             event_seq_gaps_total: counter(
                 "lafiya_indexer_event_seq_gaps_total",
                 "Gaps detected in per-contract event sequence numbers",
@@ -173,6 +181,11 @@ impl Metrics {
             ),
             registry,
         }
+    }
+
+    /// Total ledger-hash continuity errors observed (exposed for tests).
+    pub fn continuity_errors(&self) -> u64 {
+        self.continuity_errors_total.get()
     }
 
     pub fn render(&self) -> String {
