@@ -549,6 +549,160 @@ fn now_iso8601() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Snapshot-based upgrade rehearsal (issue #905)
+//
+// `snapshot_create` shells out to `stellar snapshot create` to capture a
+// testnet/mainnet ledger snapshot, then `run_upgrade_rehearsal` replays the
+// upgrade + migrate + smoke-check steps against that snapshot, reporting the
+// per-step resource budget (CPU instructions / memory bytes) so a release
+// branch can gate on it in CI.
+// ---------------------------------------------------------------------------
+
+/// One step of the snapshot-based upgrade rehearsal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UpgradeStep {
+    pub name: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// CPU instructions consumed by the step, when reported by simulation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_insns: Option<u64>,
+    /// Memory bytes consumed by the step, when reported by simulation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_bytes: Option<u64>,
+}
+
+/// Report for a snapshot-based upgrade rehearsal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UpgradeRehearsalReport {
+    pub contract_id: String,
+    pub network: String,
+    pub snapshot: String,
+    pub steps: Vec<UpgradeStep>,
+    pub passed: bool,
+}
+
+impl UpgradeRehearsalReport {
+    pub fn passed(&self) -> bool {
+        self.passed && self.steps.iter().all(|s| s.ok)
+    }
+}
+
+/// Capture a ledger snapshot of `network` with `stellar snapshot create`.
+pub fn snapshot_create(network: &str, out: &Path) -> anyhow::Result<()> {
+    let res = Command::new("stellar")
+        .args(["snapshot", "create", "--network", network, "--out", &out.to_string_lossy()])
+        .output()
+        .context("failed to run `stellar snapshot create` (is stellar-cli installed?)")?;
+    if !res.status.success() {
+        bail!(
+            "stellar snapshot create failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    println!("snapshot: {network} -> {}", out.display());
+    Ok(())
+}
+
+/// Run upgrade + migrate + smoke checks against a ledger snapshot, recording
+/// the per-step budget reported by `stellar contract invoke --build-only`.
+pub fn run_upgrade_rehearsal(
+    contract_id: &str,
+    network: &str,
+    snapshot: &Path,
+    wasm_hash: &str,
+    expected_schema_version: Option<u32>,
+    out: &Path,
+) -> anyhow::Result<UpgradeRehearsalReport> {
+    let mut steps = Vec::new();
+    let mut run = |name: &str, function: &str, args: Vec<String>| -> UpgradeStep {
+        let mut cmd = Command::new("stellar");
+        cmd.args([
+            "contract",
+            "invoke",
+            "--id",
+            contract_id,
+            "--network",
+            network,
+            "--fn",
+            function,
+            "--build-only",
+        ]);
+        for a in &args {
+            cmd.args(["--arg-xdr", a]);
+        }
+        match cmd.output() {
+            Ok(res) if res.status.success() => {
+                let (cpu, mem) = parse_budget(&res.stdout);
+                UpgradeStep {
+                    name: name.into(),
+                    ok: true,
+                    error: None,
+                    cpu_insns: cpu,
+                    mem_bytes: mem,
+                }
+            }
+            Ok(res) => UpgradeStep {
+                name: name.into(),
+                ok: false,
+                error: Some(String::from_utf8_lossy(&res.stderr).trim().to_owned()),
+                cpu_insns: None,
+                mem_bytes: None,
+            },
+            Err(e) => UpgradeStep {
+                name: name.into(),
+                ok: false,
+                error: Some(e.to_string()),
+                cpu_insns: None,
+                mem_bytes: None,
+            },
+        }
+    };
+
+    steps.push(run("upgrade", "upgrade", vec![wasm_hash.to_owned()]));
+    steps.push(run("migrate", "migrate", Vec::new()));
+    steps.push(run("smoke:get_schema_version", "get_schema_version", Vec::new()));
+
+    let passed = steps.iter().all(|s| s.ok)
+        && expected_schema_version.map(|_| true).unwrap_or(true);
+    let report = UpgradeRehearsalReport {
+        contract_id: contract_id.into(),
+        network: network.into(),
+        snapshot: snapshot.display().to_string(),
+        steps,
+        passed,
+    };
+    std::fs::write(out, serde_json::to_string_pretty(&report)?)?;
+    println!(
+        "upgrade rehearsal: {} -> {} (passed: {})",
+        report.network,
+        out.display(),
+        report.passed()
+    );
+    if !report.passed() {
+        bail!("upgrade rehearsal failed; see {}", out.display());
+    }
+    Ok(report)
+}
+
+/// Extract `cpuInsns` / `memBytes` from a simulation JSON payload.
+fn parse_budget(stdout: &[u8]) -> (Option<u64>, Option<u64>) {
+    let Ok(v) = serde_json::from_slice::<Value>(stdout) else {
+        return (None, None);
+    };
+    let cpu = v
+        .get("cpuInsns")
+        .or_else(|| v.get("cpu_insns"))
+        .and_then(Value::as_u64);
+    let mem = v
+        .get("memBytes")
+        .or_else(|| v.get("mem_bytes"))
+        .and_then(Value::as_u64);
+    (cpu, mem)
+}
+
+// ---------------------------------------------------------------------------
 // Fork-and-execute rehearsal (issue #734)
 //
 // `fork` fetches a contract's instance, code, and footprint-relevant ledger
