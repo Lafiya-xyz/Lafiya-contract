@@ -748,10 +748,6 @@ impl SecretKey {
 /// heap as soon as the signature is produced; the `LocalSigner` struct
 /// itself holds only the identity name, not the secret bytes.
 ///
-/// **Not yet implemented**: the actual ed25519 signing.  When
-/// `stellar-xdr` and an ed25519 crate are added in the full native RPC
-/// implementation, this stub will be replaced.  Until then, calling `sign`
-/// returns `SignerError::SigningFailed` with an explanatory message.
 pub struct LocalSigner {
     /// The identity name as registered with `stellar keys generate --name`.
     pub identity: String,
@@ -765,29 +761,26 @@ impl LocalSigner {
     }
 }
 
+impl LocalSigner {
+    fn load(&self) -> Result<ed25519_dalek::SigningKey, SignerError> {
+        crate::native::load(&self.identity)
+            .map_err(|detail| SignerError::SigningFailed { detail: detail.into() })
+    }
+}
+
 impl Signer for LocalSigner {
-    fn sign(&self, _payload: &[u8; 32]) -> Result<SignResult, SignerError> {
-        // TODO(#395): Implement native ed25519 signing from the stellar-cli
-        // identity file format once `stellar-xdr` is added as a dependency.
-        Err(SignerError::SigningFailed {
-            detail: format!(
-                "native ed25519 signing for identity '{}' is not yet implemented; \
-                 use --via-stellar-cli for now",
-                self.identity
-            ),
+    fn sign(&self, payload: &[u8; 32]) -> Result<SignResult, SignerError> {
+        let key = self.load()?;
+        Ok(SignResult {
+            public_key: key.verifying_key().to_bytes(),
+            signature: crate::native::sign(&key, payload),
         })
     }
 
     fn public_key(&self) -> Result<PublicKey, SignerError> {
-        Err(SignerError::SigningFailed {
-            detail: format!(
-                "native key loading for identity '{}' is not yet implemented",
-                self.identity
-            ),
-        })
+        Ok(self.load()?.verifying_key().to_bytes())
     }
 }
-
 // ---------------------------------------------------------------------------
 // KeyringSigner
 // ---------------------------------------------------------------------------
@@ -1656,7 +1649,7 @@ impl ReplaceSignerCeremony {
 // ---------------------------------------------------------------------------
 // ViaStellarCli (fallback)
 // ---------------------------------------------------------------------------
-=======
+
 
 /// Fallback signer that delegates to the `stellar` binary.
 ///
@@ -1710,8 +1703,8 @@ mod tests {
     }
 
     #[test]
-    fn local_signer_sign_returns_not_yet_implemented_error() {
-        let s = LocalSigner::new("test-key");
+    fn local_signer_rejects_invalid_identity() {
+        let s = LocalSigner::new("../invalid");
         let payload = [0u8; 32];
         let err = s.sign(&payload).unwrap_err();
         assert!(
