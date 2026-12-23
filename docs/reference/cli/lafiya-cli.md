@@ -107,6 +107,26 @@ updating its snapshot and this reference page.
 Registry subcommands operate on the attester registry. Run
 `lafiya-cli registry --help` for the full list.
 
+### `attester import`
+
+```sh
+# Print the exact diff against the chain, submit nothing
+lafiya-cli attester import chws.csv --registrar G... --dry-run
+# Submit; writes chws.csv.<network>.journal.json
+lafiya-cli attester import chws.csv --registrar G... --source ops --yes
+# Continue after a crash or network failure
+lafiya-cli attester import chws.csv --registrar G... --source ops --yes --resume chws.csv.testnet.journal.json
+```
+
+The input is CSV with the header `address,license_hash,region`, or a `.json` array of
+objects with those fields. Every run compares the file with the chain first and submits only
+missing or changed rows, so re-running is safe. Blank values never erase on-chain metadata,
+and suspended attesters are reported but left alone.
+
+Rows without metadata are enrolled in chunks. A chunk starts at 40 rows and is halved until
+its simulated resources stay under 80% of `config/network-limits.json`. Each chunk's content
+hash and transaction hash are journalled before it is sent.
+
 ## `audit` subcommands
 
 The `audit` subcommands produce and verify self-contained, reproducible evidence

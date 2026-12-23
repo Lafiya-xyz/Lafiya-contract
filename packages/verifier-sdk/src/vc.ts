@@ -18,6 +18,7 @@
  * `docs/verifier-sdk.md`.
  */
 import type { AttesterState, ChainReader } from "./chain.js";
+import { didAddress } from "./did.js";
 import type { NetworkTrust } from "./trust.js";
 
 /** Closed set of credential verification outcomes. */
@@ -71,17 +72,6 @@ export interface VerifiableCredential {
   [key: string]: unknown;
 }
 
-/** A resolved DID document, reduced to what verification needs. */
-export interface DidDocument {
-  id: string;
-  verificationMethod: Array<{
-    id: string;
-    type: string;
-    controller: string;
-    publicKeyMultibase: string;
-  }>;
-}
-
 export interface VerifyCredentialOptions {
   /** Network name, e.g. `"testnet"`; must exist in `trustAnchors`. */
   chain: string;
@@ -94,8 +84,6 @@ export interface VerifyCredentialOptions {
   maxProofAgeSeconds?: number;
 }
 
-const DID_LAFIYA = /^did:lafiya:pkh:([a-z0-9-]+):(G[A-Z2-7]{55})$/;
-const DID_PKH_STELLAR = /^did:pkh:eip155:stellar:(G[A-Z2-7]{55})$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 
 function fail(reason: VcReason, extra: Partial<VcResult> = {}): VcResult {
@@ -112,36 +100,6 @@ function seconds(value: string | undefined): number | null {
   if (!value) return null;
   const ms = Date.parse(value);
   return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
-}
-
-/**
- * Resolve a `did:lafiya:pkh` (or legacy `did:pkh:eip155:stellar`) DID to a
- * DID document. Resolution is deterministic: the Stellar address is the
- * verification method id and the Ed25519 key is supplied by the caller
- * (ADR-0013), so no network access is needed.
- */
-export function resolveDid(did: string, publicKeyMultibase: string): DidDocument | null {
-  const lafiya = DID_LAFIYA.exec(did);
-  const legacy = DID_PKH_STELLAR.exec(did);
-  const address = lafiya?.[2] ?? legacy?.[1];
-  if (!address) return null;
-  if (!/^z[1-9A-HJ-NP-Za-km-z]+$/.test(publicKeyMultibase)) return null;
-  return {
-    id: did,
-    verificationMethod: [
-      {
-        id: `${did}#key-1`,
-        type: "Ed25519VerificationKey2020",
-        controller: did,
-        publicKeyMultibase,
-      },
-    ],
-  };
-}
-
-/** The Stellar address a supported DID names, or `null`. */
-export function didAddress(did: string): string | null {
-  return DID_LAFIYA.exec(did)?.[2] ?? DID_PKH_STELLAR.exec(did)?.[1] ?? null;
 }
 
 /**

@@ -3,8 +3,6 @@
 extern crate std;
 
 use super::*;
-use crate::attest::AttestationScope;
-use crate::status_list::{StatusListSegment, StatusListRoot};
 use soroban_sdk::testutils::{Address as _, Ledger as _};
 use soroban_sdk::{Env, Map};
 
@@ -86,7 +84,7 @@ fn class_attestation_requires_sufficient_tier() {
     assert_eq!(
         w.client
             .try_attest_with_scope(&attester, &patient, &record, &medication, &None),
-        Err(Ok(Error::AttesterTierInsufficient))
+        Err(Ok(Error::ScopeNotPermitted))
     );
 
     w.attesters
@@ -119,6 +117,75 @@ fn unclassified_and_unlisted_class_attestations_work_for_default_tier() {
         &Some(sym(&w.env, "identity")),
         &None,
     );
+}
+
+/// Every coverage bit is refused while its class is restricted, and allowed
+/// once the attester holds the required tier.
+#[test]
+fn each_restricted_coverage_bit_is_enforced() {
+    for (bit, class) in COVERAGE_CLASSES_V1.iter().enumerate() {
+        let w = world();
+        let mut matrix: Map<Symbol, attester_registry::Tier> = Map::new(&w.env);
+        matrix.set(sym(&w.env, class), attester_registry::Tier::Nurse);
+        w.attesters.propose_tier_matrix(&matrix);
+        w.env.ledger().set_timestamp(
+            w.env.ledger().timestamp() + attester_registry::TIER_MATRIX_TIMELOCK_SECONDS,
+        );
+        w.attesters.apply_tier_matrix();
+
+        let attester = Address::generate(&w.env);
+        w.attesters.add_attester(&w.admin, &attester);
+        let record = hash(&w.env, 1);
+        let patient = consent(&w, &attester, &record);
+        let bitmap = 1u32 << bit;
+        assert_eq!(
+            w.client.try_attest_with_coverage(
+                &attester,
+                &patient,
+                &record,
+                &COVERAGE_VERSION,
+                &bitmap
+            ),
+            Err(Ok(Error::ScopeNotPermitted)),
+            "{class}"
+        );
+
+        w.attesters
+            .set_attester_tier(&w.admin, &attester, &attester_registry::Tier::Nurse);
+        w.client
+            .attest_with_coverage(&attester, &patient, &record, &COVERAGE_VERSION, &bitmap);
+    }
+}
+
+#[test]
+fn batch_with_scope_enforces_every_entry() {
+    let w = world();
+    apply_matrix(&w);
+    let attester = Address::generate(&w.env);
+    w.attesters.add_attester(&w.admin, &attester);
+    let request = |n: u8, class: &str| {
+        let record = hash(&w.env, n);
+        ScopedAttestationRequest {
+            attester: attester.clone(),
+            patient: consent(&w, &attester, &record),
+            record_hash: record,
+            previous_record_hash: None,
+            scope: AttestationScope {
+                class: Some(sym(&w.env, class)),
+                facility_id: None,
+            },
+        }
+    };
+    let requests = Vec::from_array(&w.env, [request(1, "identity"), request(2, "medication")]);
+    assert_eq!(
+        w.client.try_batch_attest_with_scope(&requests),
+        Err(Ok(Error::ScopeNotPermitted))
+    );
+    assert!(w.client.get_attestation(&hash(&w.env, 1)).is_none());
+
+    w.attesters
+        .set_attester_tier(&w.admin, &attester, &attester_registry::Tier::Physician);
+    assert_eq!(w.client.batch_attest_with_scope(&requests).len(), 2);
 }
 
 // ── Facilities ──

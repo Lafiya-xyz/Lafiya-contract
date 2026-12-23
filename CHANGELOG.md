@@ -12,7 +12,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **attestation-registry: tiers enforced per scope (#836).** `attest_with_coverage`
+  checks the attester's tier for every coverage bit, and the new
+  `batch_attest_with_scope` checks each entry. Refusals return
+  `ScopeNotPermitted`. The tier entry points of `attester-registry` are exported
+  again.
+- **verifier-sdk: `resolveDid` (#835)** returns W3C DID resolution results for
+  attester DIDs, with vectors in `docs/specs/vectors/did/`.
+- **lafiya-cli: `attester import` (#837)** submits only rows missing from the
+  chain, resumes from a journal and sizes chunks by simulation.
+
 ### Changed
+
+- **Shared admin transfer and roles (#834).** `attester-registry` and
+  `attestation-registry` use `lafiya-contract-common::{admin, roles}`. Storage
+  keys and entry points are unchanged.
 
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**
   `consent_attestation` rejects `attestation_expires_at > now +

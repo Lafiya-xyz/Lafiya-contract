@@ -23,7 +23,8 @@ impl StorageKey for DataKey {
             | DataKey::SchemaVersion
             | DataKey::Paused
             | DataKey::RateLimit
-            | DataKey::MaxAttestationAge => Durability::Instance,
+            | DataKey::MaxAttestationAge
+            | DataKey::FacilityRegistry => Durability::Instance,
             // Cold or unbounded-growth keys: relocated out of the instance
             // entry so they are not paid for on every invocation. Each has
             // its own persistent TTL, extended on write.
@@ -37,6 +38,8 @@ impl StorageKey for DataKey {
             | DataKey::PatientConsent(..)
             | DataKey::PatientConsentValidity(..)
             | DataKey::AttestationExpiry(..)
+            | DataKey::AttestationScope(..)
+            | DataKey::AttestationCoverage(..)
             | DataKey::AttestationBatch(..)
             | DataKey::AttestationWithdrawn(..)
             | DataKey::RecordRevoked(..)

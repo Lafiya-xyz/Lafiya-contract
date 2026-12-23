@@ -38,6 +38,9 @@ For programmatic decoding, use the generated [`catalog/errors.json`](../catalog/
 | `25` | `BondTokenBalanceMismatch` | A token transfer moved a different amount than requested during deposit, withdraw, or slash. |
 | `26` | `SlashExceedsBond` | The requested slash amount exceeds the attester's current bond. |
 | `27` | `NothingToSweep` | `sweep_slashed` was called while no slashed funds are pending. |
+| `28` | `TierMatrixTooLarge` | The proposed tier matrix exceeds `MAX_TIER_CLASSES` entries. |
+| `29` | `NoPendingTierMatrix` | No tier matrix proposal is pending. |
+| `30` | `TierMatrixTimelocked` | The pending tier matrix is still inside its timelock. |
 
 ## `attestation-registry`
 
@@ -78,6 +81,10 @@ For programmatic decoding, use the generated [`catalog/errors.json`](../catalog/
 | `33` | `StatusListSegmentNotFound` | No status-list segment exists for the requested version or index. |
 | `34` | `InputTooLong` | A `String` or `Bytes` parameter exceeds its documented maximum length (see `docs/storage-cost.md`). |
 | `35` | `InvalidInputCharset` | A `String` parameter contains characters outside its allowed set. |
+| `36` | `ScopeNotPermitted` | The attester's tier does not permit the requested class or coverage category (see `docs/specs/attester-tiers.md`). |
+| `37` | `FacilityRegistryNotSet` | A facility was given but no `facility-registry` is configured. |
+| `38` | `FacilityNotAffiliated` | The attester has no effective affiliation with the given facility. |
+| `39` | `InvalidCoverage` | The coverage version is unsupported, or the bitmap is empty or has unknown bits. |
 | `36` | `EmptyInput` | A `String` or `Bytes` parameter that must be non-empty was supplied empty. |
 
 ## `multisig-account`
