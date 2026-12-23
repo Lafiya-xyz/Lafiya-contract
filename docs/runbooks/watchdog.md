@@ -278,7 +278,7 @@ approvals but leaves already-issued approvals claimable. Use the watermark:
 Escalation: a compromised approver is a `critical` incident. Page the security
 on-call, pause the pool if fraudulent claims are still succeeding, and follow
 [`docs/PAUSE-POLICY.md`](../PAUSE-POLICY.md) for the pause proposal.
-| `attestation_expiring` | high | An attestation's live-until ledger is within the configured horizon (default 30 days) | Notify the attester and the patient; anyone may extend it (see below) |
+| `attestation_expiring` | high | An attestation's live-until ledger is below `expiry_warning.warn_below_ledgers` (default 7 days); critical below `critical_below_ledgers` (default 1 day) | Notify the attester and the patient; anyone may extend it (see below) |
 | `attestation_archived` | high | An attestation entry has archived (rent lapsed) | Restore it with the CLI helper (see below) and extend its TTL |
 | `attestation_disputed` | high | A patient flagged an attestation as disputed | Surface the dispute to verifiers; only the attester or admin can clear it (see below) |
 | `dispute_spam` | high | More than N disputes from the same signer within M ledgers | Treat as abuse; review the signer and consider admin clearing |
@@ -293,13 +293,15 @@ Soroban entries archive when their rent lapses. Attestations backing a patient's
 card must not depend on the original attester remembering to extend them, so
 `extend_attestation_ttl(record_hash, extend_to)` is **permissionless**: any
 caller may extend an entry up to the contract's maximum horizon. It can never
-shorten a TTL or alter attestation data.
+shorten a TTL, but it does move the stored expiry; for routine keep-alive submit an
+`ExtendFootprintTTLOp` instead (see
+[storage-cost.md](../storage-cost.md#worst-case-idle-period)).
 
 Monitoring guidance:
 
 - The watchdog emits `attestation_expiring` for every live attestation whose
-  `live_until_ledger` falls inside `attestation_expiry_horizon_ledgers`
-  (default: 30 days of ledgers). Route it to the attester's contact and the
+  `live_until_ledger` is closer than `expiry_warning.warn_below_ledgers`
+  (default: 7 days of ledgers). Route it to the attester's contact and the
   patient's channel so either can act.
 - Indexers should expose `live_until_ledger` per record hash and alert on the
   same horizon; the watchdog is a backstop, not the only signal.

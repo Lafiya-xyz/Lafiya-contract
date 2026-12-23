@@ -1,6 +1,6 @@
 //! Rules engine: turns events (and wasm-hash observations) into alerts.
 
-use crate::config::{Config, EventRule, RateRule};
+use crate::config::{Config, EventRule, ExpiryWarning, RateRule};
 use crate::state::{AlertFingerprint, EngineState, StateStore};
 use crate::{Alert, Event, Severity};
 use std::collections::{BTreeMap, VecDeque};
@@ -13,7 +13,7 @@ pub const MASS_ENROLLMENT: &str = "mass_enrollment";
 pub const WATCHDOG_LAG: &str = "watchdog_lag";
 pub const WATCHDOG_FAILING: &str = "watchdog_failing";
 /// An attestation entry's remaining TTL dropped below the configured
-/// threshold; anyone may bump it with `extend_attestation_ttl`.
+/// threshold; anyone may bump it with an `ExtendFootprintTTLOp`.
 pub const ATTESTATION_EXPIRING: &str = "attestation_expiring";
 /// A patient-initiated dispute overlay was recorded on an attestation.
 pub const ATTESTATION_DISPUTED: &str = "attestation_disputed";
@@ -37,8 +37,8 @@ pub struct Engine {
     /// Wasm hash each contract is expected to run, from `upgraded` events or
     /// the first observation.
     expected_wasm: BTreeMap<String, String>,
-    /// Remaining TTL (in ledgers) below which an attestation is flagged.
-    expiry_threshold_ledgers: Option<u32>,
+    /// Remaining-TTL thresholds below which an attestation is flagged.
+    expiry: ExpiryWarning,
     /// Whether disputes should be surfaced as alerts.
     alert_on_dispute: bool,
     /// Incentive-pool rule thresholds and severities.
@@ -191,7 +191,7 @@ impl Engine {
             explorer_tx_url: cfg.explorer_tx_url.clone(),
             rate_window: VecDeque::new(),
             expected_wasm: BTreeMap::new(),
-            expiry_threshold_ledgers: cfg.attestation_expiry_threshold_ledgers,
+            expiry: cfg.expiry_warning.clone(),
             alert_on_dispute: cfg.alert_on_dispute,
             pool: PoolRules::default(),
         }
@@ -385,8 +385,8 @@ impl Engine {
     }
 
     /// Check an attestation entry's remaining TTL (in ledgers) against the
-    /// configured threshold. Returns an alert when the entry is approaching
-    /// expiry and the threshold is configured.
+    /// `expiry_warning` thresholds: high below `warn_below_ledgers`, critical
+    /// below `critical_below_ledgers`. A threshold of `0` never fires.
     pub fn observe_ttl(
         &self,
         contract: &str,
@@ -394,15 +394,22 @@ impl Engine {
         remaining_ledgers: u32,
         ledger: u32,
     ) -> Option<Alert> {
-        let threshold = self.expiry_threshold_ledgers?;
-        if remaining_ledgers >= threshold {
+        let watched = &self.expiry.record_hashes;
+        if !watched.is_empty() && !watched.iter().any(|h| h.eq_ignore_ascii_case(record_hash)) {
             return None;
         }
+        let (severity, threshold) = if remaining_ledgers < self.expiry.critical_below_ledgers {
+            (Severity::Critical, self.expiry.critical_below_ledgers)
+        } else if remaining_ledgers < self.expiry.warn_below_ledgers {
+            (Severity::High, self.expiry.warn_below_ledgers)
+        } else {
+            return None;
+        };
         Some(Alert {
             kind: ATTESTATION_EXPIRING.into(),
-            severity: Severity::High,
+            severity,
             summary: format!(
-                "attestation {record_hash} on {contract} expires in {remaining_ledgers} ledgers (threshold {threshold}); bump with extend_attestation_ttl"
+                "attestation {record_hash} on {contract} archives in {remaining_ledgers} ledgers (threshold {threshold}); extend its footprint TTL"
             ),
             ledger,
             contract: contract.into(),
@@ -613,7 +620,11 @@ mod tests {
             }),
             heartbeat: Heartbeat::default(),
             sinks: vec![],
-            attestation_expiry_threshold_ledgers: Some(100),
+            expiry_warning: ExpiryWarning {
+                warn_below_ledgers: 100,
+                critical_below_ledgers: 10,
+                ..ExpiryWarning::default()
+            },
             alert_on_dispute: true,
         }
     }
@@ -829,12 +840,15 @@ mod tests {
             (ATTESTATION_EXPIRING, Severity::High)
         );
         assert!(a.summary.contains("deadbeef"));
+        let a = e.observe_ttl("CREG", "deadbeef", 9, 3).unwrap();
+        assert_eq!(a.severity, Severity::Critical);
     }
 
     #[test]
     fn expiry_check_disabled_without_threshold() {
         let mut c = cfg();
-        c.attestation_expiry_threshold_ledgers = None;
+        c.expiry_warning.warn_below_ledgers = 0;
+        c.expiry_warning.critical_below_ledgers = 0;
         assert!(Engine::new(&c).observe_ttl("CREG", "deadbeef", 1, 1).is_none());
     }
 

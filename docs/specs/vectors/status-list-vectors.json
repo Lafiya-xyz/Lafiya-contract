@@ -1,0 +1,58 @@
+{
+  "vectors": [
+    {
+      "name": "one-segment",
+      "segments_hex": [
+        "0001"
+      ],
+      "commitments_hex": [
+        "186128bf8a4d60eb4b51102ae2a2cb6a0b80011977582480395a454454bec7e1"
+      ],
+      "root_hex": "186128bf8a4d60eb4b51102ae2a2cb6a0b80011977582480395a454454bec7e1"
+    },
+    {
+      "name": "two-segments",
+      "segments_hex": [
+        "0001",
+        "ff"
+      ],
+      "commitments_hex": [
+        "186128bf8a4d60eb4b51102ae2a2cb6a0b80011977582480395a454454bec7e1",
+        "12552a62d3a764ff4ae0b11562095143d71161aafd4cd9d36a8e324b5940eb90"
+      ],
+      "root_hex": "11b8a52bfa0c23c6edf920f200132fb2686ad88c474f97cbd9f5ef1a43cd249f"
+    },
+    {
+      "name": "three-segments-unpaired",
+      "segments_hex": [
+        "0001",
+        "ff",
+        ""
+      ],
+      "commitments_hex": [
+        "186128bf8a4d60eb4b51102ae2a2cb6a0b80011977582480395a454454bec7e1",
+        "12552a62d3a764ff4ae0b11562095143d71161aafd4cd9d36a8e324b5940eb90",
+        "433ebf5bc03dffa38536673207a21281612cef5faa9bc7a4d5b9be2fdb12cf1a"
+      ],
+      "root_hex": "de63a24e0da65a3be297fd09fcc5bc513e5a008c775e80274d565f7520079378"
+    },
+    {
+      "name": "five-segments",
+      "segments_hex": [
+        "00000000",
+        "01010101",
+        "02020202",
+        "03030303",
+        "04040404"
+      ],
+      "commitments_hex": [
+        "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+        "7581c4666d8dcaf299bbc73ae4b9955edf2cbb29e8c16cc4510b48b6bd8c1a53",
+        "998498f5a6fe7f844cbcaa5275c8fe7069171e21be97770ad8590ecc7bdf937b",
+        "9a775e577cb2a179f587e4577f30223d1cd6ad1d41bad9d49ca859e3818e8d26",
+        "d69e3c866e09b5403c710c5b8c6830ec1827f17d5ac74b50aad8e485e914d7f8"
+      ],
+      "root_hex": "a3aec27118bd8d16a6595220dee0d896d01ad8f6316782c5933e107cb8701078"
+    }
+  ]
+}

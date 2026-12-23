@@ -32,12 +32,14 @@ export {
 } from "./chain.js";
 export { BindingsChainReader } from "./rpc.js";
 export {
-  StatusListClient,
+  MAX_STATUS_LIST_SEGMENTS,
+  proveInclusion,
   StatusListError,
+  statusListCommitment,
+  statusListRoot,
   verifyInclusion,
-  type StatusListSegment,
-  type StatusListRoot,
-  type StatusListSyncResult,
-  type StatusListClientOptions,
+  verifyStatusList,
   type InclusionProof,
+  type InclusionStep,
+  type StatusListErrorCode,
 } from "./status-list.js";
