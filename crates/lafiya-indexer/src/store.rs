@@ -219,6 +219,14 @@ pub async fn bump_fencing_token(pool: &PgPool) -> Result<i64, sqlx::Error> {
 /// Width of one `raw_events` partition, in ledgers.
 pub const RAW_EVENTS_PARTITION_WIDTH: i64 = 100_000;
 
+/// Default number of future `raw_events` partitions to pre-create ahead of
+/// the current ledger so inserts never fail on a missing partition.
+pub const DEFAULT_PARTITION_LOOKAHEAD: u32 = 3;
+
+/// Default retention window (in ledgers) for `raw_events` partitions before
+/// they are detached and dropped (5 partitions ≈ 29 days at 5s/ledger).
+pub const DEFAULT_PARTITION_RETENTION_LEDGERS: i64 = 5 * RAW_EVENTS_PARTITION_WIDTH;
+
 /// First ledger of the partition that holds `ledger`.
 pub fn partition_start(ledger: u32) -> i64 {
     (i64::from(ledger) / RAW_EVENTS_PARTITION_WIDTH) * RAW_EVENTS_PARTITION_WIDTH
@@ -227,6 +235,20 @@ pub fn partition_start(ledger: u32) -> i64 {
 /// Name of the `raw_events` partition that holds `ledger`.
 pub fn partition_name(ledger: u32) -> String {
     format!("raw_events_p{:012}", partition_start(ledger))
+}
+
+/// Name of the `raw_events` partition starting at `from` (must be a multiple of
+/// [`RAW_EVENTS_PARTITION_WIDTH`]).
+pub fn partition_name_for_start(from: i64) -> String {
+    format!("raw_events_p{:012}", from)
+}
+
+/// Validate that a partition name matches the strict `raw_events_p<12 digits>`
+/// format before interpolating it into DDL statements.
+fn is_valid_partition_name(name: &str) -> bool {
+    name.len() == "raw_events_p".len() + 12
+        && name.starts_with("raw_events_p")
+        && name["raw_events_p".len()..].bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Create the `raw_events` partition covering `ledger` if it does not exist
@@ -256,6 +278,129 @@ pub async fn ensure_raw_events_partition(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Pre-create `raw_events` partitions covering `current_ledger` and the next
+/// `lookahead_periods` periods ahead. Idempotent; returns the names of all
+/// newly registered partitions.
+pub async fn ensure_raw_events_partitions_ahead(
+    pool: &PgPool,
+    current_ledger: u32,
+    lookahead_periods: u32,
+) -> Result<Vec<String>, sqlx::Error> {
+    let base_from = partition_start(current_ledger);
+    let mut tx = pool.begin().await?;
+    let mut created = Vec::new();
+    for offset in 0..=i64::from(lookahead_periods) {
+        let from = base_from + offset * RAW_EVENTS_PARTITION_WIDTH;
+        let to = from + RAW_EVENTS_PARTITION_WIDTH;
+        let name = partition_name_for_start(from);
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS {name} PARTITION OF raw_events \
+             FOR VALUES FROM ({from}) TO ({to})"
+        ))
+        .execute(&mut *tx)
+        .await?;
+        let res = sqlx::query(
+            "INSERT INTO raw_events_partitions (partition_name, ledger_from, ledger_to)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (partition_name) DO NOTHING",
+        )
+        .bind(&name)
+        .bind(from)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() > 0 {
+            created.push(name);
+        }
+    }
+    tx.commit().await?;
+    Ok(created)
+}
+
+/// Retire `raw_events` partitions whose `ledger_to <= cutoff_ledger` using
+/// `ALTER TABLE raw_events DETACH PARTITION` (and optionally `DROP TABLE`),
+/// avoiding row-level `DELETE` bloat so prune runtime is O(1) per partition
+/// regardless of table size. Returns the names of retired partitions.
+pub async fn retire_old_raw_events_partitions(
+    pool: &PgPool,
+    cutoff_ledger: i64,
+    drop_after_detach: bool,
+) -> Result<Vec<String>, sqlx::Error> {
+    let candidates: Vec<(String,)> = sqlx::query_as(
+        "SELECT partition_name
+         FROM raw_events_partitions
+         WHERE ledger_to <= $1 AND state <> 'detached'
+         ORDER BY ledger_from ASC",
+    )
+    .bind(cutoff_ledger)
+    .fetch_all(pool)
+    .await?;
+
+    let mut retired = Vec::new();
+    for (name,) in candidates {
+        if !is_valid_partition_name(&name) {
+            continue;
+        }
+        let mut tx = pool.begin().await?;
+        // Check whether the partition is still attached before detaching.
+        let attached: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1
+             FROM pg_inherits i
+             JOIN pg_class c ON c.oid = i.inhrelid
+             JOIN pg_class p ON p.oid = i.inhparent
+             WHERE p.relname = 'raw_events' AND c.relname = $1",
+        )
+        .bind(&name)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if attached.is_some() {
+            sqlx::query(&format!("ALTER TABLE raw_events DETACH PARTITION {name}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if drop_after_detach {
+            sqlx::query(&format!("DROP TABLE IF EXISTS {name}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "UPDATE raw_events_partitions
+             SET state = 'detached', detached_at = now()
+             WHERE partition_name = $1",
+        )
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        retired.push(name);
+    }
+    Ok(retired)
+}
+
+/// Compute the number of full future partition periods currently attached ahead
+/// of `current_ledger`. Returns 0 if no partition covers `current_ledger`.
+pub async fn partition_headroom_periods(
+    pool: &PgPool,
+    current_ledger: u32,
+) -> Result<i64, sqlx::Error> {
+    let row: (Option<i64>,) = sqlx::query_as(
+        "SELECT MAX(ledger_to)
+         FROM raw_events_partitions
+         WHERE state = 'attached'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let Some(max_to) = row.0 else {
+        return Ok(0);
+    };
+    let remaining_ledgers = max_to - i64::from(current_ledger);
+    if remaining_ledgers <= 0 {
+        return Ok(0);
+    }
+    Ok(remaining_ledgers / RAW_EVENTS_PARTITION_WIDTH)
 }
 
 /// Apply `events` (in chain order) and move the checkpoint to `next`, in one
@@ -1157,6 +1302,65 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(count, 1);
+        Ok(())
+    }
+
+    /// Pre-creating partitions N periods ahead guarantees inserts across the
+    /// lookahead window succeed without on-demand partition creation.
+    #[sqlx::test]
+    async fn ensure_partitions_ahead_prevents_missing_partition_insert(
+        pool: PgPool,
+    ) -> sqlx::Result<()> {
+        MIGRATOR.run(&pool).await.unwrap();
+        let created = ensure_raw_events_partitions_ahead(&pool, 50_000, 3).await?;
+        assert_eq!(created.len(), 4);
+        assert_eq!(partition_headroom_periods(&pool, 50_000).await?, 3);
+
+        for ledger in [50_000_i64, 150_000, 250_000, 350_000] {
+            sqlx::query(
+                "INSERT INTO raw_events
+                 (id, contract_id, ledger, ledger_closed_at, tx_hash, name, topics, value, decoded)
+                 VALUES ($1, 'C', $2, now(), 'tx', 'ev', '{}', 'null', '{}'::jsonb)",
+            )
+            .bind(format!("evt-{ledger}"))
+            .bind(ledger)
+            .execute(&pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Retiring old partitions detaches and drops them in O(1) metadata ops
+    /// without running row-level DELETEs.
+    #[sqlx::test]
+    async fn retire_old_partitions_detaches_and_drops(pool: PgPool) -> sqlx::Result<()> {
+        MIGRATOR.run(&pool).await.unwrap();
+        ensure_raw_events_partitions_ahead(&pool, 0, 2).await?;
+        sqlx::query(
+            "INSERT INTO raw_events
+             (id, contract_id, ledger, ledger_closed_at, tx_hash, name, topics, value, decoded)
+             VALUES ('evt-old', 'C', 10, now(), 'tx', 'ev', '{}', 'null', '{}'::jsonb)",
+        )
+        .execute(&pool)
+        .await?;
+
+        let retired = retire_old_raw_events_partitions(&pool, 100_000, true).await?;
+        assert_eq!(retired, vec!["raw_events_p000000000000".to_string()]);
+
+        let (state,): (String,) = sqlx::query_as(
+            "SELECT state FROM raw_events_partitions WHERE partition_name = $1",
+        )
+        .bind("raw_events_p000000000000")
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(state, "detached");
+
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT to_regclass('raw_events_p000000000000')::text")
+                .fetch_one(&pool)
+                .await
+                .map(|r: (Option<String>,)| r.0.map(|s| (s,)))?;
+        assert!(exists.is_none());
         Ok(())
     }
 }

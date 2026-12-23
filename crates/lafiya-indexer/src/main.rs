@@ -98,6 +98,20 @@ struct RunArgs {
     /// Retain derived/operational rows for this many days.
     #[arg(long, env = "LAFIYA_RETENTION_DAYS", default_value_t = 30)]
     retention_days: i64,
+    /// Number of future `raw_events` partitions to keep pre-created ahead of tip.
+    #[arg(
+        long,
+        env = "LAFIYA_PARTITION_LOOKAHEAD",
+        default_value_t = lafiya_indexer::store::DEFAULT_PARTITION_LOOKAHEAD
+    )]
+    partition_lookahead: u32,
+    /// Retain `raw_events` partitions covering at least this many ledgers behind tip.
+    #[arg(
+        long,
+        env = "LAFIYA_PARTITION_RETENTION_LEDGERS",
+        default_value_t = lafiya_indexer::store::DEFAULT_PARTITION_RETENTION_LEDGERS
+    )]
+    partition_retention_ledgers: i64,
 }
 
 #[tokio::main]
@@ -280,6 +294,74 @@ async fn run(pool: sqlx::PgPool, args: RunArgs) -> anyhow::Result<()> {
         Duration::from_secs(args.prune_interval_secs),
     );
 
+    // Pre-create `raw_events` partitions ahead on startup and maintain them on a schedule.
+    let part_pool = pool.clone();
+    let part_metrics = metrics.clone();
+    let part_lookahead = args.partition_lookahead;
+    let part_retention = args.partition_retention_ledgers;
+    let part_start_ledger = args.start_ledger.unwrap_or(0);
+    let part_interval = Duration::from_secs(args.prune_interval_secs);
+    let partition_task = async move {
+        let mut interval = tokio::time::interval(part_interval);
+        loop {
+            interval.tick().await;
+            let tip = match lafiya_indexer::store::load_checkpoint(&part_pool).await {
+                Ok(Some(cp)) => cp.ledger,
+                _ => part_start_ledger,
+            };
+            match lafiya_indexer::store::ensure_raw_events_partitions_ahead(
+                &part_pool,
+                tip,
+                part_lookahead,
+            )
+            .await
+            {
+                Ok(created) => {
+                    if !created.is_empty() {
+                        part_metrics
+                            .raw_events_partitions_created_total
+                            .inc_by(created.len() as u64);
+                        tracing::info!(count = created.len(), "pre-created raw_events partitions");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to pre-create raw_events partitions");
+                }
+            }
+            let cutoff = i64::from(tip) - part_retention;
+            if cutoff > 0 {
+                match lafiya_indexer::store::retire_old_raw_events_partitions(
+                    &part_pool, cutoff, true,
+                )
+                .await
+                {
+                    Ok(retired) => {
+                        if !retired.is_empty() {
+                            part_metrics
+                                .raw_events_partitions_retired_total
+                                .inc_by(retired.len() as u64);
+                            tracing::info!(
+                                count = retired.len(),
+                                cutoff_ledger = cutoff,
+                                "retired old raw_events partitions"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to retire old raw_events partitions");
+                    }
+                }
+            }
+            if let Ok(headroom) =
+                lafiya_indexer::store::partition_headroom_periods(&part_pool, tip).await
+            {
+                part_metrics
+                    .raw_events_partition_headroom_periods
+                    .set(headroom);
+            }
+        }
+    };
+
     tokio::select! {
         err = ingestor.run(Duration::from_secs(args.poll_interval_secs)) => {
             tracing::error!(error = %err, "ingestion stopped");
@@ -293,6 +375,10 @@ async fn run(pool: sqlx::PgPool, args: RunArgs) -> anyhow::Result<()> {
         _ = prune_task => {
             tracing::error!("pruning job stopped");
             Err(anyhow::anyhow!("pruning job stopped"))
+        }
+        _ = partition_task => {
+            tracing::error!("partition maintenance job stopped");
+            Err(anyhow::anyhow!("partition maintenance job stopped"))
         }
         served = axum::serve(listener, app) => served.context("API server"),
         _ = tokio::signal::ctrl_c() => {

@@ -20,6 +20,9 @@
 //! | `lafiya_indexer_reconcile_mismatches_total` | counter | `kind` | Derived state differing from chain |
 //! | `lafiya_indexer_api_requests_total` | counter | `route`, `status` | API requests served |
 //! | `lafiya_indexer_api_request_duration_seconds` | histogram | `route` | API latency (p99 SLI) |
+//! | `lafiya_indexer_raw_events_partition_headroom_periods` | gauge | – | Future `raw_events` partitions pre-created ahead of tip |
+//! | `lafiya_indexer_raw_events_partitions_created_total` | counter | – | `raw_events` partitions created by maintenance |
+//! | `lafiya_indexer_raw_events_partitions_retired_total` | counter | – | `raw_events` partitions detached/dropped by retention |
 //!
 //! # Cardinality / privacy policy
 //!
@@ -59,6 +62,12 @@ pub struct Metrics {
     pub reorg_detected_total: IntCounter,
     /// Depth (in ledgers) of the most recent rollback; 0 when none has occurred.
     pub reorg_last_rollback_depth: IntGauge,
+    /// Number of full future `raw_events` partition periods attached ahead of tip.
+    pub raw_events_partition_headroom_periods: IntGauge,
+    /// Total `raw_events` partitions created by the partition maintenance job.
+    pub raw_events_partitions_created_total: IntCounter,
+    /// Total `raw_events` partitions retired (detached/dropped) by retention.
+    pub raw_events_partitions_retired_total: IntCounter,
 }
 
 impl Metrics {
@@ -170,6 +179,18 @@ impl Metrics {
             stale_writer_rejections_total: counter(
                 "lafiya_indexer_stale_writer_rejections_total",
                 "Checkpoint writes rejected because the fencing token was stale",
+            ),
+            raw_events_partition_headroom_periods: gauge(
+                "lafiya_indexer_raw_events_partition_headroom_periods",
+                "Number of full future raw_events partition periods attached ahead of tip",
+            ),
+            raw_events_partitions_created_total: counter(
+                "lafiya_indexer_raw_events_partitions_created_total",
+                "Total raw_events partitions created by partition maintenance",
+            ),
+            raw_events_partitions_retired_total: counter(
+                "lafiya_indexer_raw_events_partitions_retired_total",
+                "Total raw_events partitions retired via DETACH/DROP",
             ),
             registry,
         }
