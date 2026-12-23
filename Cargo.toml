@@ -6,6 +6,7 @@ members = [
     "contracts/facility-registry",
     "contracts/attestation-registry",
     "contracts/incentive-pool",
+    "contracts/router",
     "crates/lafiya-config",
     "crates/lafiya-interfaces",
     "crates/lafiya-cli",

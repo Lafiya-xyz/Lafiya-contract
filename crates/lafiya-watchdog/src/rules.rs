@@ -27,6 +27,9 @@ pub const POOL_APPROVALS_VOIDED: &str = "pool_approvals_voided";
 pub const POOL_IDENTITY_CAP_HIT: &str = "pool_identity_cap_hit";
 /// The incentive pool's on-chain `check_invariants()` reported violations.
 pub const POOL_INVARIANT_VIOLATION: &str = "pool_invariant_violation";
+/// A multisig account's remaining instance TTL dropped below the archival
+/// safety threshold; a keeper should call `touch()` to extend it.
+pub const MULTISIG_TTL_LOW: &str = "multisig_ttl_low";
 
 pub struct Engine {
     rules: Vec<EventRule>,
@@ -202,6 +205,38 @@ impl Engine {
     pub fn with_pool_rules(mut self, pool: PoolRules) -> Engine {
         self.pool = pool;
         self
+    }
+
+    /// Alert when a multisig account's remaining instance TTL drops below
+    /// `threshold_ledgers` (KI-4 idle-archival protection).
+    pub fn check_multisig_ttl(
+        &self,
+        contract: &str,
+        ledger: u32,
+        remaining_ledgers: u32,
+        threshold_ledgers: u32,
+    ) -> Option<Alert> {
+        if remaining_ledgers >= threshold_ledgers {
+            return None;
+        }
+        Some(Alert {
+            kind: MULTISIG_TTL_LOW.into(),
+            severity: Severity::High,
+            summary: format!(
+                "multisig {contract} instance TTL low: {remaining_ledgers} ledgers remaining \
+                 (threshold {threshold_ledgers}); call touch() to prevent archival"
+            ),
+            ledger,
+            contract: contract.to_string(),
+            details: vec![
+                format!("remaining_ledgers: {remaining_ledgers}"),
+                format!("threshold_ledgers: {threshold_ledgers}"),
+                "remediation: invoke multisig-account::touch() or follow docs/runbooks/multisig-archival-recovery.md".into(),
+            ],
+            explorer_link: None,
+            runbook: Some("docs/runbooks/multisig-archival-recovery.md".into()),
+            dedup_key: Some(format!("{MULTISIG_TTL_LOW}:{contract}")),
+        })
     }
 
     fn alert(&self, kind: &str, severity: Severity, summary: String, e: &Event) -> Alert {
