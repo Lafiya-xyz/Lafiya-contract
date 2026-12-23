@@ -198,5 +198,157 @@ fn generate(catalog: &Value) -> String {
         writeln!(out).unwrap();
     }
 
+    // Generated decoders: (contract, prefix, version) -> typed event.
+    //
+    // The indexer routes every log through `decode_event`. Unknown
+    // (contract, topic, version) triples are returned as
+    // `DecodedEvent::Unknown` so callers can quarantine them instead of
+    // silently dropping or mis-parsing them.
+    writeln!(out, "/// A log decoded against the generated event schema.").unwrap();
+    writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]").unwrap();
+    writeln!(out, "pub enum DecodedEvent {{").unwrap();
+    writeln!(out, "    /// A known event, decoded into its typed payload.").unwrap();
+    writeln!(out, "    Known(LafiyaEvent),").unwrap();
+    writeln!(out, "    /// A log whose (contract, topic, version) is not in the catalog.").unwrap();
+    writeln!(out, "    Unknown {{").unwrap();
+    writeln!(out, "        contract: String,").unwrap();
+    writeln!(out, "        topic: String,").unwrap();
+    writeln!(out, "        version: u32,").unwrap();
+    writeln!(out, "    }},").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+
+    writeln!(out, "/// Decode a raw log payload using the generated schema.").unwrap();
+    writeln!(out, "///").unwrap();
+    writeln!(out, "/// `contract` is the emitting contract name, `topic` the event").unwrap();
+    writeln!(out, "/// prefix topic, `version` the event version byte and `data` the").unwrap();
+    writeln!(out, "/// ABI-encoded payload. Unknown triples are returned as").unwrap();
+    writeln!(out, "/// `DecodedEvent::Unknown` rather than dropped.").unwrap();
+    writeln!(out, "pub fn decode_event(").unwrap();
+    writeln!(out, "    contract: &str,").unwrap();
+    writeln!(out, "    topic: &str,").unwrap();
+    writeln!(out, "    version: u32,").unwrap();
+    writeln!(out, "    data: &[u8],").unwrap();
+    writeln!(out, ") -> DecodedEvent {{").unwrap();
+    writeln!(out, "    match (contract, topic, version) {{").unwrap();
+    for ev in events {
+        let contract = ev["contract"].as_str().expect("contract");
+        let name = ev["name"].as_str().expect("name");
+        let prefix = ev["prefix_topics"][0]
+            .as_str()
+            .expect("prefix_topics[0]");
+        let ev_version = ev["version"].as_u64().unwrap_or(1) as u32;
+        let enum_name = format!("{}Event", pascal(&contract.replace('-', "_")));
+        let outer = pascal(&contract.replace('-', "_"));
+        let params = ev["params"].as_array().expect("params");
+        writeln!(
+            out,
+            "        (\"{contract}\", \"{prefix}\", {ev_version}) => {{"
+        )
+        .unwrap();
+        writeln!(out, "            let mut cursor = data;").unwrap();
+        for p in params {
+            let pname = p["name"].as_str().expect("param name");
+            let pty = rust_type(&p["type"]);
+            writeln!(
+                out,
+                "            let {pname}: {pty} = match decode_field(&mut cursor) {{"
+            )
+            .unwrap();
+            writeln!(out, "                Ok(v) => v,").unwrap();
+            writeln!(out, "                Err(_) => {{").unwrap();
+            writeln!(out, "                    return DecodedEvent::Unknown {{").unwrap();
+            writeln!(out, "                        contract: contract.to_string(),").unwrap();
+            writeln!(out, "                        topic: topic.to_string(),").unwrap();
+            writeln!(out, "                        version,").unwrap();
+            writeln!(out, "                    }};").unwrap();
+            writeln!(out, "                }}").unwrap();
+            writeln!(out, "            }};").unwrap();
+        }
+        writeln!(out, "            DecodedEvent::Known(LafiyaEvent::{outer}({enum_name}::{name} {{").unwrap();
+        for p in params {
+            let pname = p["name"].as_str().expect("param name");
+            writeln!(out, "                {pname},").unwrap();
+        }
+        writeln!(out, "            }}))").unwrap();
+        writeln!(out, "        }}").unwrap();
+    }
+    writeln!(out, "        _ => DecodedEvent::Unknown {{").unwrap();
+    writeln!(out, "            contract: contract.to_string(),").unwrap();
+    writeln!(out, "            topic: topic.to_string(),").unwrap();
+    writeln!(out, "            version,").unwrap();
+    writeln!(out, "        }},").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+
+    // Minimal field decoder used by the generated `decode_event` bodies.
+    writeln!(out, "/// Error returned when a payload cannot be decoded.").unwrap();
+    writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]").unwrap();
+    writeln!(out, "pub struct DecodeError;").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "/// Trait implemented by every catalog field type.").unwrap();
+    writeln!(out, "pub trait DecodeField: Sized {{").unwrap();
+    writeln!(out, "    /// Decode one field from `cursor`, advancing it past the field.").unwrap();
+    writeln!(out, "    fn decode_field(cursor: &mut &[u8]) -> Result<Self, DecodeError>;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "fn decode_field<T: DecodeField>(cursor: &mut &[u8]) -> Result<T, DecodeError> {{").unwrap();
+    writeln!(out, "    T::decode_field(cursor)").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "impl DecodeField for u32 {{").unwrap();
+    writeln!(out, "    fn decode_field(cursor: &mut &[u8]) -> Result<Self, DecodeError> {{").unwrap();
+    writeln!(out, "        let bytes: [u8; 4] = take(cursor)?;").unwrap();
+    writeln!(out, "        Ok(u32::from_be_bytes(bytes))").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out, "impl DecodeField for u64 {{").unwrap();
+    writeln!(out, "    fn decode_field(cursor: &mut &[u8]) -> Result<Self, DecodeError> {{").unwrap();
+    writeln!(out, "        let bytes: [u8; 8] = take(cursor)?;").unwrap();
+    writeln!(out, "        Ok(u64::from_be_bytes(bytes))").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out, "impl DecodeField for i128 {{").unwrap();
+    writeln!(out, "    fn decode_field(cursor: &mut &[u8]) -> Result<Self, DecodeError> {{").unwrap();
+    writeln!(out, "        let bytes: [u8; 16] = take(cursor)?;").unwrap();
+    writeln!(out, "        Ok(i128::from_be_bytes(bytes))").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out, "impl DecodeField for String {{").unwrap();
+    writeln!(out, "    fn decode_field(cursor: &mut &[u8]) -> Result<Self, DecodeError> {{").unwrap();
+    writeln!(out, "        let len: u32 = DecodeField::decode_field(cursor)?;").unwrap();
+    writeln!(out, "        let bytes = take_vec(cursor, len as usize)?;").unwrap();
+    writeln!(out, "        String::from_utf8(bytes).map_err(|_| DecodeError)").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out, "impl DecodeField for Vec<u8> {{").unwrap();
+    writeln!(out, "    fn decode_field(cursor: &mut &[u8]) -> Result<Self, DecodeError> {{").unwrap();
+    writeln!(out, "        let len: u32 = DecodeField::decode_field(cursor)?;").unwrap();
+    writeln!(out, "        take_vec(cursor, len as usize)").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "fn take<const N: usize>(cursor: &mut &[u8]) -> Result<[u8; N], DecodeError> {{").unwrap();
+    writeln!(out, "    if cursor.len() < N {{").unwrap();
+    writeln!(out, "        return Err(DecodeError);").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    let (head, tail) = cursor.split_at(N);").unwrap();
+    writeln!(out, "    *cursor = tail;").unwrap();
+    writeln!(out, "    let mut out = [0u8; N];").unwrap();
+    writeln!(out, "    out.copy_from_slice(head);").unwrap();
+    writeln!(out, "    Ok(out)").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "fn take_vec(cursor: &mut &[u8], len: usize) -> Result<Vec<u8>, DecodeError> {{").unwrap();
+    writeln!(out, "    if cursor.len() < len {{").unwrap();
+    writeln!(out, "        return Err(DecodeError);").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    let (head, tail) = cursor.split_at(len);").unwrap();
+    writeln!(out, "    *cursor = tail;").unwrap();
+    writeln!(out, "    Ok(head.to_vec())").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+
     out
 }

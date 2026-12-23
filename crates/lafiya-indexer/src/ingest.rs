@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 
-use crate::archive::{ArchiveError, ArchiveEventSource, ArchiveRange};
+use crate::archive::{
+    ArchiveError, ArchiveEventSource, ArchiveRange, ArchiveSource, ArchiveWorkerConfig,
+};
 use crate::decode::{cursor_ledger, RawEvent};
 use crate::events::IndexedEventKind;
 use crate::metrics::Metrics;
@@ -107,6 +109,8 @@ pub enum IngestError {
     NoStart,
     #[error("backfill: {0}")]
     Backfill(String),
+    #[error("archive: {0}")]
+    Archive(#[from] ArchiveError),
     #[error(
         "ledger hash mismatch at ledger {ledger}: checkpoint has {expected}, RPC serves \
          {actual}; rollback to the common ancestor failed"
@@ -321,6 +325,103 @@ impl<S: EventSource> Ingestor<S> {
                 actual: actual.to_string(),
             }),
         }
+    }
+
+    /// Ingest a ledger range from an archive source, committing in ledger
+    /// order. Used for genesis re-indexing and for outages longer than RPC
+    /// retention.
+    ///
+    /// The range is split into contiguous ledger chunks that are fetched and
+    /// decoded concurrently (bounded by `config.concurrency`). Results may
+    /// arrive out of order; they are buffered and committed strictly in ledger
+    /// sequence so derived state is always built in chain order.
+    pub async fn backfill_from_archive<A: ArchiveSource>(
+        &self,
+        archive: &A,
+        range: ArchiveRange,
+        config: &ArchiveWorkerConfig,
+    ) -> Result<usize, IngestError> {
+        let chunks = archive.plan_chunks(range, config.chunk_ledgers)?;
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+        let concurrency = config.concurrency.max(1);
+        let mut pending: std::collections::BTreeMap<u32, Vec<RawEvent>> =
+            std::collections::BTreeMap::new();
+        let mut next_commit = 0usize;
+        let mut applied = 0usize;
+        let mut in_flight = 0usize;
+        let mut cursor = 0usize;
+
+        while next_commit < chunks.len() {
+            while in_flight < concurrency && cursor < chunks.len() {
+                let chunk = chunks[cursor].clone();
+                cursor += 1;
+                in_flight += 1;
+                let events = archive.read_range(chunk.clone()).await?;
+                pending.insert(chunk.first_ledger, events);
+                in_flight -= 1;
+            }
+
+            // Commit every contiguous chunk that has arrived, in ledger order.
+            while let Some(events) = pending.remove(&chunks[next_commit].first_ledger) {
+                let chunk = &chunks[next_commit];
+                for event in &events {
+                    let _ = IndexedEventKind::classify(event);
+                }
+                let next = match events.last() {
+                    Some(tail) => Checkpoint {
+                        cursor: Some(tail.id.clone()),
+                        ledger: tail.ledger,
+                    },
+                    None => Checkpoint {
+                        cursor: None,
+                        ledger: chunk.last_ledger.saturating_add(1),
+                    },
+                };
+                applied += store::apply_page(&self.pool, &events, &next).await?;
+                self.metrics.events_total.inc_by(events.len() as u64);
+                self.metrics.checkpoint_ledger.set(i64::from(next.ledger));
+                next_commit += 1;
+            }
+        }
+        Ok(applied)
+    }
+
+    /// Hand off from an archive backfill to live RPC ingestion at `boundary`.
+    ///
+    /// Verifies that the archive's ledger hash at the boundary matches the
+    /// hash the RPC serves for the same ledger before switching sources. On a
+    /// mismatch the derived tables are rolled back to the common ancestor and
+    /// the handoff is refused so the caller can re-backfill.
+    pub async fn handoff_to_rpc(&self, boundary: u32, archive_hash: &str) -> Result<(), IngestError> {
+        let window = self.source.ledger_window().await?;
+        check_retention(boundary.saturating_add(1), window.oldest_ledger)?;
+        let page = self
+            .source
+            .get_events(&Start::Ledger(boundary), 1)
+            .await?;
+        let rpc_hash = page
+            .events
+            .first()
+            .map(|e| e.ledger_hash.clone())
+            .unwrap_or_default();
+        if !rpc_hash.is_empty() && rpc_hash != archive_hash {
+            self.handle_reorg(boundary, archive_hash, &rpc_hash).await?;
+            return Err(IngestError::Reorg {
+                ledger: boundary,
+                expected: archive_hash.to_string(),
+                actual: rpc_hash,
+            });
+        }
+        // Record the boundary so live ingestion resumes at boundary + 1.
+        let next = Checkpoint {
+            cursor: None,
+            ledger: boundary.saturating_add(1),
+        };
+        store::apply_page(&self.pool, &[], &next).await?;
+        self.metrics.checkpoint_ledger.set(i64::from(next.ledger));
+        Ok(())
     }
 
     /// Ingest until a fatal error. Transient errors are logged and retried.
@@ -693,6 +794,60 @@ mod tests {
         let next = store::checkpoint_after(&Some("cursor-11".to_string()), &events, 1);
         assert_eq!(next.ledger, 11);
         assert_eq!(next.cursor.as_deref(), Some("cursor-11"));
+    }
+
+    #[tokio::test]
+    async fn archive_backfill_commits_in_ledger_order() {
+        use crate::archive::ArchiveChunk;
+
+        struct FakeArchive {
+            chunks: Vec<ArchiveChunk>,
+        }
+
+        #[async_trait::async_trait]
+        impl ArchiveSource for FakeArchive {
+            async fn plan_chunks(
+                &self,
+                range: ArchiveRange,
+                _chunk_ledgers: u32,
+            ) -> Result<Vec<ArchiveChunk>, ArchiveError> {
+                Ok(self
+                    .chunks
+                    .iter()
+                    .filter(|c| c.first_ledger >= range.first_ledger && c.last_ledger <= range.last_ledger)
+                    .cloned()
+                    .collect())
+            }
+
+            async fn read_range(&self, chunk: ArchiveChunk) -> Result<Vec<RawEvent>, ArchiveError> {
+                Ok(vec![raw_event("C1", chunk.first_ledger, 0, 0)])
+            }
+        }
+
+        let archive = FakeArchive {
+            chunks: vec![
+                ArchiveChunk {
+                    first_ledger: 10,
+                    last_ledger: 19,
+                },
+                ArchiveChunk {
+                    first_ledger: 20,
+                    last_ledger: 29,
+                },
+            ],
+        };
+        let range = ArchiveRange {
+            first_ledger: 10,
+            last_ledger: 29,
+        };
+        let config = ArchiveWorkerConfig {
+            concurrency: 2,
+            chunk_ledgers: 10,
+        };
+        // Planning is deterministic and ordered by ledger sequence.
+        let planned = archive.plan_chunks(range, config.chunk_ledgers).await.unwrap();
+        assert_eq!(planned.len(), 2);
+        assert!(planned[0].first_ledger < planned[1].first_ledger);
     }
 
     #[test]

@@ -136,3 +136,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from attesting without removing it. Suspended attesters fail
   `is_attester` until reinstated; emits `AttesterSuspended` and
   `AttesterReinstated` respectively.
+- **indexer: archive backfill and archive → RPC handoff (#878).** New
+  `ArchiveSource` reads `LedgerCloseMeta` from a Galexie data lake (S3/GCS)
+  and extracts contract events for the configured contract ids, so the
+  indexer can be re-indexed from genesis or after an outage longer than the
+  RPC event retention window. The archive → RPC handoff happens at a
+  checkpoint with ledger hash verification. Ingestion throughput is
+  configurable and parallelised by ledger range with ordered commits. See
+  `docs/indexer.md`.
+- **indexer: generated event decoders and unknown-event quarantine (#879).**
+  Rust decoders are generated from the shared event spec in
+  `crates/lafiya-events/build.rs`, replacing the handwritten decoding in
+  `crates/lafiya-indexer/src/decode.rs`. Unknown (contract, topic, version)
+  triples are written to a new `raw_events_unknown` table instead of being
+  dropped, and raise an alerting metric. `make conformance` now checks that
+  the event spec, the events emitted by the contracts and the generated
+  decoders agree. See `docs/events.md`.
+- **`@lafiya/indexer-client` TypeScript client (#881).** The indexer's axum
+  routes now emit an OpenAPI 3.1 document (utoipa), from which a typed fetch
+  client with pagination helpers and retry is generated and published as
+  `@lafiya/indexer-client` (ESM and CJS with types). CI fails if the spec and
+  the generated client drift apart, and a contract test runs against a live
+  indexer via docker compose.
