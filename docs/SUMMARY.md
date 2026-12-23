@@ -33,6 +33,7 @@
 # Operate
 
 - [Runbook: contract upgrade](runbooks/contract-upgrade.md)
+- [Runbook: emergency stop](runbooks/emergency-stop.md)
 - [Runbook: incentive-pool balance drift](runbooks/incentive-pool-drift.md)
 - [Runbook: RPC outage recovery](runbooks/rpc-outage-recovery.md)
 - [Runbook: key-generation ceremony](runbooks/key-ceremony.md)

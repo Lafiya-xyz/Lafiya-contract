@@ -27,7 +27,8 @@ wasm size stable. `attestation-registry` reaches it through a local `#[contractc
 interface, the same pattern as [ADR-0002](0002-contractclient-boundary.md).
 
 State: `Facility(id) -> {license_hash, region, enrolled_at, active, deactivated_at}`;
-`Affiliation(id, attester) -> Vec<{since, until}>` (at most `MAX_PERIODS = 8`);
+`AffiliationHeader(id, attester) -> {total, pages, latest}` and
+`AffiliationPage(id, attester, n) -> Vec<{since, until}>` (see "Affiliation period cap");
 `AffiliateCount(id)` (at most `MAX_AFFILIATES_PER_FACILITY = 500` current); instance
 `FacilityCount` (ids `1..=MAX_FACILITIES = 10,000`) and `MutationSeq`.
 
@@ -55,8 +56,29 @@ time, so **changes never rewrite stored attestations.**
 | `reactivate_facility` | None. | Open affiliations resume. | None. |
 | Attester suspended or removed in `attester-registry` | None here. | Plain attester checks already refuse it. | Existing `AttesterSuspended`/`AttesterRemoved` verdicts apply. |
 
-Period history is bounded: after `MAX_PERIODS` affiliations of the same pair, re-affiliating
-returns `PeriodLimitReached`, which is a deliberate speed bump against affiliation churn.
+### Affiliation period cap (issue #839)
+
+Each (facility, attester) pair stores at most
+`MAX_PERIODS = AFFILIATION_PAGE_SIZE * MAX_AFFILIATION_PAGES = 8 * 125 = 1,000` periods.
+
+- **Policy: reject, never compact.** At the cap, `affiliate_attester` returns
+  `PeriodLimitReached` and changes nothing. Summarizing old periods would make
+  `was_affiliated_at` give wrong answers for past attestations, which the table above
+  forbids.
+- **What still works at the cap.** An open 1,000th period can be closed with
+  `disaffiliate_attester`, and all reads keep working. The block is permanent for that
+  one pair; the attester can still join other facilities.
+- **Reopening is free.** Re-affiliating at the exact timestamp the last period ended
+  reopens that period. It loses no history and is allowed at the cap.
+- **Why it cannot be exceeded.** The page number and offset are derived from
+  `header.total`, which is checked before every append. The page and header are written
+  in one transaction, so a failure leaves neither half-written.
+- **Who can reach it.** Only the admin can affiliate, so an attester cannot exhaust their
+  own cap. Reaching it takes 1,000 admin-signed affiliations of one pair.
+- **Read cost.** `was_affiliated_at` binary-searches the pages: at most 9 entries (header,
+  7 probes, candidate page) of at most 8 periods each. Measured at the cap in a native test
+  environment: under 0.7M CPU instructions, against a 100M transaction limit.
+
 Deactivation timestamps survive until reactivation; the full history is the event stream.
 
 ## Enumeration and storage cost
@@ -74,7 +96,7 @@ period list entry and one `u32` counter:
 | Item | Entries | Bound |
 | --- | --- | --- |
 | Facility records and counters | 2 per facility | 20,000 at `MAX_FACILITIES` |
-| Affiliation lists | 1 per (facility, attester) pair | roughly attesters x facilities each works at; each at most 8 periods |
+| Affiliation lists | 1 per (facility, attester) pair | roughly attesters x facilities each works at; a header plus at most 125 pages of 8 periods |
 | Instance | 2 values (`FacilityCount`, `MutationSeq`) | constant |
 | Attestation scope | 1 per scoped attestation slot | evicted with history (max 10 slots per record) |
 

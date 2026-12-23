@@ -322,6 +322,9 @@ Prove storage survived the code swap + migration before closing the window:
 - `facility-registry`: `get_facility` for a known facility id → the same record
   captured in snapshot step 9; `get_admin` still returns the configured admin;
   `get_schema_version` equals the release's `SCHEMA_VERSION`.
+  `migrate()` refuses a schema 1 instance that already enrolled facilities with
+  `MigrationUnsupported`: schema 1 records lack the codes portable ids are derived from,
+  so deploy a new instance and re-enroll instead.
 - Re-running `migrate()` fails with `MigrationNotRequired` — confirming the guard
   (expected behavior, not a problem).
 

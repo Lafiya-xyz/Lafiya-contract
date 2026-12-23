@@ -10,6 +10,7 @@
 mod attester_import;
 mod audit;
 mod auth_decode;
+mod facility_code;
 mod logging;
 mod signer;
 mod submit;
@@ -352,7 +353,7 @@ enum FacilitySub {
         /// Issuing authority that assigned the facility code
         #[arg(long)]
         authority: String,
-        /// Optional hex-encoded 32-byte licence hash
+        /// Hex-encoded 32-byte licence hash (required by the contract)
         #[arg(long)]
         license_hash: Option<String>,
         #[command(flatten)]
@@ -2711,39 +2712,30 @@ fn handle_facility(sub: FacilitySub, network: &str, cfg: &NetworkConfig) -> anyh
             license_hash,
             opts,
         } => {
-            if code.trim().is_empty() {
-                anyhow::bail!("--code must not be empty");
-            }
-            if jurisdiction.trim().is_empty() {
-                anyhow::bail!("--jurisdiction must not be empty");
-            }
-            if authority.trim().is_empty() {
-                anyhow::bail!("--authority must not be empty");
-            }
-            if let Some(ref h) = license_hash {
-                validate_record_hash("license_hash", h)
-                    .context("license_hash must be a 64-char hex string (32 bytes)")?;
-            }
+            // The contract rejects anything not normalized
+            // (docs/specs/facility-identifiers.md).
+            let jurisdiction = facility_code::normalize_jurisdiction(&jurisdiction)?;
+            let authority = facility_code::normalize_authority(&authority)?;
+            let code = facility_code::normalize_facility_code(&jurisdiction, &code)?;
+            let license_hash =
+                license_hash.context("--license-hash is required to enroll a facility")?;
+            validate_record_hash("license_hash", &license_hash)
+                .context("license_hash must be a 64-char hex string (32 bytes)")?;
+            eprintln!(
+                "Enrolling {code} ({jurisdiction}, {authority}); external code hash {}",
+                hex::encode(facility_code::external_code_hash(&jurisdiction, &code))
+            );
             let source = validated_source(opts.source)?;
-            let mut fn_args: Vec<String> = vec![
-                "--code".to_string(),
-                code.clone(),
-                "--jurisdiction".to_string(),
-                jurisdiction.clone(),
-                "--authority".to_string(),
-                authority.clone(),
+            let fn_args_ref = [
+                "--license_hash",
+                license_hash.as_str(),
+                "--jurisdiction",
+                jurisdiction.as_str(),
+                "--issuing_authority",
+                authority.as_str(),
+                "--facility_code",
+                code.as_str(),
             ];
-            match &license_hash {
-                Some(h) => {
-                    fn_args.push("--license_hash".to_string());
-                    fn_args.push(format!("Some({h})"));
-                }
-                None => {
-                    fn_args.push("--license_hash".to_string());
-                    fn_args.push("None".to_string());
-                }
-            }
-            let fn_args_ref: Vec<&str> = fn_args.iter().map(String::as_str).collect();
             let args = invoke_args(
                 cfg,
                 contract_id,

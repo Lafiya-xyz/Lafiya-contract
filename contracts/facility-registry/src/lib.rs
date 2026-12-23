@@ -27,13 +27,38 @@
 #![no_std]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use lafiya_contract_common::validate;
+use lafiya_contract_common::{
+    admin::{Admin, AdminError, AdminKeys},
+    pausable::{Pausable, PausableKeys},
+    validate,
+};
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype, Address,
-    BytesN, Env, String, Vec,
+    Bytes, BytesN, Env, String, Symbol, Vec,
 };
 
 const SCHEMA_VERSION: u32 = 2;
+
+/// Contract kind reported by `get_interface`.
+pub const CONTRACT_KIND: &str = "lafiya_facility_registry";
+/// Public interface version, bumped on any breaking ABI change.
+pub const INTERFACE_VERSION: u32 = 1;
+/// Version of the emitted event schemas.
+pub const EVENT_VERSION: u32 = 1;
+/// Optional features this build supports, reported by `get_interface`.
+pub const FEATURES: [&str; 3] = ["pause", "migrate", "portable_ids"];
+
+/// Seconds a `propose_admin` proposal stays acceptable (30 days).
+pub const ADMIN_PROPOSAL_TTL: u64 = 30 * 86_400;
+
+/// Minimum ledgers between two effective `touch()` calls (about one hour).
+pub const TOUCH_MIN_INTERVAL_LEDGERS: u32 = 720;
+
+/// Maximum length of a normalized facility code or issuing authority. See
+/// `docs/specs/facility-identifiers.md`.
+pub const MAX_CODE_LEN: u32 = 64;
+/// Maximum length of a jurisdiction (ISO 3166-2, e.g. `NG-LA`).
+pub const MAX_JURISDICTION_LEN: u32 = 6;
 
 /// Domain separator for portable facility identifiers (issue #689).
 const FACILITY_ID_DOMAIN: &[u8] = b"lafiya.facility.v1";
@@ -47,9 +72,6 @@ pub const MAX_AFFILIATION_PAGES: u32 = 125;
 pub const DEFAULT_PERIOD_LIMIT: u32 = 32;
 /// Maximum page size accepted by `get_affiliation_periods`.
 pub const MAX_PERIOD_LIMIT: u32 = 64;
-
-/// Maximum length of the optional ISO 3166-2 region code stored on a facility.
-pub const MAX_REGION_LEN: u32 = 8;
 
 /// Instance storage TTL policy, matching the other registries.
 const INSTANCE_BUMP_AMOUNT: u32 = 1_555_200;
@@ -90,6 +112,69 @@ enum DataKey {
     AffiliateCount(u64),
     /// Ledger sequence of the last successful `touch()` (instance storage).
     LastTouch,
+    /// Current admin (instance storage).
+    Admin,
+    /// Proposed admin awaiting `accept_admin` (instance storage).
+    PendingAdmin,
+    /// Timestamp after which the pending proposal lapses (instance storage).
+    PendingAdminExpiresAt,
+    /// Whether the contract is paused (instance storage).
+    Paused,
+    /// `attester-registry` used for the liveness cross-check (instance storage).
+    AttesterRegistry,
+}
+
+struct Keys;
+
+impl AdminKeys for Keys {
+    type AdminKey = DataKey;
+    type PendingAdminKey = DataKey;
+
+    fn admin_key() -> DataKey {
+        DataKey::Admin
+    }
+
+    fn pending_admin_key() -> DataKey {
+        DataKey::PendingAdmin
+    }
+}
+
+impl PausableKeys for Keys {
+    type PauseKey = DataKey;
+
+    fn pause_key() -> DataKey {
+        DataKey::Paused
+    }
+}
+
+/// The part of `attester-registry` this contract calls.
+#[contractclient(name = "AttesterRegistryClient")]
+pub trait AttesterRegistryInterface {
+    fn is_attester(env: Env, attester: Address) -> bool;
+}
+
+/// Interface and capability metadata returned by `get_interface`. Same shape
+/// as the other registries.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InterfaceInfo {
+    pub contract_kind: Symbol,
+    pub interface_version: u32,
+    pub features: Vec<Symbol>,
+    pub schema_version: u32,
+    pub event_version: u32,
+}
+
+/// Why an affiliation is or is not effective right now (issue #684).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EffectiveAffiliation {
+    /// The pair has an open affiliation period.
+    pub affiliated: bool,
+    /// `attester-registry` reports the attester as active.
+    pub attester_active: bool,
+    /// The facility is active.
+    pub facility_active: bool,
 }
 
 /// Why a facility was deactivated (issue #688).
@@ -118,8 +203,10 @@ pub struct FacilityInfo {
     pub facility_id: FacilityId,
     /// Hash of the external facility code used to derive `facility_id`.
     pub external_code_hash: BytesN<32>,
-    /// Why the facility was last deactivated (issue #688).
-    pub deactivation_reason: Option<DeactivationReason>,
+    /// Why the facility was last deactivated (issue #688): a
+    /// `DeactivationReason` as `u32`, which is also how the enum is encoded.
+    /// The SDK cannot encode an optional enum field under `testutils`.
+    pub deactivation_reason: Option<u32>,
 }
 
 /// One continuous period of affiliation. `until` is exclusive.
@@ -138,8 +225,16 @@ pub struct AffiliationHeader {
     pub total: u32,
     /// Number of pages allocated.
     pub pages: u32,
-    /// Latest period, mirrored for O(1) `is_affiliated`.
-    pub latest: Option<AffiliationPeriod>,
+    /// Latest period, mirrored for O(1) `is_affiliated`. Meaningless while
+    /// `total` is 0. Not an `Option`: the SDK cannot encode an optional
+    /// struct field under `testutils`.
+    pub latest: AffiliationPeriod,
+}
+
+impl AffiliationHeader {
+    fn open_period(&self) -> Option<AffiliationPeriod> {
+        (self.total > 0 && self.latest.until.is_none()).then(|| self.latest.clone())
+    }
 }
 
 /// One page of affiliation periods returned by `get_affiliation_periods`.
@@ -173,11 +268,99 @@ pub enum Error {
     /// The facility already has `MAX_AFFILIATES_PER_FACILITY` attesters.
     AffiliateLimitReached = 8,
     /// The pair already has `MAX_PERIODS` retained affiliation periods.
+    /// Permanent for the pair: history is never discarded (ADR-0019).
     PeriodLimitReached = 9,
     /// A `String` / `Bytes` input exceeded its documented bound.
     InputTooLong = 10,
     /// A `String` input contained characters outside its allowed set.
     InvalidCharset = 11,
+    /// A facility code, authority or jurisdiction is not in normalized form.
+    NotNormalized = 12,
+    /// A facility with this external code is already enrolled.
+    FacilityAlreadyEnrolled = 13,
+    /// The contract is paused.
+    ContractPaused = 14,
+    /// No admin transfer is pending.
+    NoPendingTransfer = 15,
+    /// The pending admin transfer has expired.
+    ProposalExpired = 16,
+    /// The proposed admin is the current admin or this contract.
+    InvalidAdminProposal = 17,
+    /// Storage is already at the current schema version.
+    MigrationNotRequired = 18,
+    /// The stored data cannot be converted to the current schema in place.
+    MigrationUnsupported = 19,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AdminTransferProposed {
+    #[topic]
+    pub current_admin: Address,
+    #[topic]
+    pub proposed_admin: Address,
+    pub expires_at: u64,
+    pub mutation_seq: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AdminTransferred {
+    #[topic]
+    pub previous_admin: Address,
+    #[topic]
+    pub new_admin: Address,
+    pub mutation_seq: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AdminTransferCancelled {
+    #[topic]
+    pub admin: Address,
+    #[topic]
+    pub proposed_admin: Address,
+    pub mutation_seq: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct Paused {
+    #[topic]
+    pub by: Address,
+    pub mutation_seq: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct Unpaused {
+    #[topic]
+    pub by: Address,
+    pub mutation_seq: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct Upgraded {
+    #[topic]
+    pub new_wasm_hash: BytesN<32>,
+    pub mutation_seq: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct Migrated {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub mutation_seq: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AttesterRegistryChanged {
+    #[topic]
+    pub attester_registry: Address,
+    pub mutation_seq: u64,
 }
 
 #[contractevent]
@@ -244,14 +427,13 @@ pub struct FacilityRegistry;
 impl FacilityRegistry {
     /// Configure the admin at deployment.
     pub fn __constructor(env: Env, admin: Address) {
-        lafiya_contract_common::admin::set_admin(&env, &admin);
+        env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
             .set(&DataKey::SchemaVersion, &SCHEMA_VERSION);
-        env.storage().instance().extend_ttl(
-            INSTANCE_LIFETIME_THRESHOLD.get(),
-            INSTANCE_BUMP_AMOUNT.get(),
-        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
     pub fn get_admin(env: Env) -> Result<Address, Error> {
@@ -262,7 +444,186 @@ impl FacilityRegistry {
         env.storage()
             .instance()
             .get(&DataKey::SchemaVersion)
-            .unwrap_or(SCHEMA_VERSION)
+            .unwrap_or(1)
+    }
+
+    /// Contract kind, versions and features, for compatibility negotiation.
+    pub fn get_interface(env: Env) -> InterfaceInfo {
+        let mut features = Vec::new(&env);
+        // loop-bound: FEATURES -- fixed compile-time array
+        for feature in FEATURES {
+            features.push_back(Symbol::new(&env, feature));
+        }
+        InterfaceInfo {
+            contract_kind: Symbol::new(&env, CONTRACT_KIND),
+            interface_version: INTERFACE_VERSION,
+            features,
+            schema_version: Self::get_schema_version(env.clone()),
+            event_version: EVENT_VERSION,
+        }
+    }
+
+    /// Propose a new admin, replacing any pending proposal. Requires the
+    /// admin. The proposal lapses after `ADMIN_PROPOSAL_TTL`.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        let current_admin = Self::admin(&env)?;
+        Admin::propose::<Keys>(&env, new_admin.clone()).map_err(Self::map_admin_error)?;
+        if new_admin == current_admin || new_admin == env.current_contract_address() {
+            return Err(Error::InvalidAdminProposal);
+        }
+        let expires_at = env.ledger().timestamp().saturating_add(ADMIN_PROPOSAL_TTL);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdminExpiresAt, &expires_at);
+        let mutation_seq = Self::bump_seq(&env);
+        AdminTransferProposed {
+            current_admin,
+            proposed_admin: new_admin,
+            expires_at,
+            mutation_seq,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Complete a proposed transfer. Requires the pending admin.
+    pub fn accept_admin(env: Env) -> Result<(), Error> {
+        let new_admin = Self::get_pending_admin(env.clone()).ok_or(Error::NoPendingTransfer)?;
+        let expires_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdminExpiresAt)
+            .unwrap_or(0);
+        if env.ledger().timestamp() > expires_at {
+            return Err(Error::ProposalExpired);
+        }
+        let previous_admin = Admin::accept::<Keys>(&env).map_err(Self::map_admin_error)?;
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingAdminExpiresAt);
+        let mutation_seq = Self::bump_seq(&env);
+        AdminTransferred {
+            previous_admin,
+            new_admin,
+            mutation_seq,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Withdraw the pending admin proposal. Requires the admin.
+    pub fn cancel_admin_proposal(env: Env) -> Result<(), Error> {
+        let admin = Self::admin(&env)?;
+        admin.require_auth();
+        let proposed_admin =
+            Self::get_pending_admin(env.clone()).ok_or(Error::NoPendingTransfer)?;
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingAdminExpiresAt);
+        let mutation_seq = Self::bump_seq(&env);
+        AdminTransferCancelled {
+            admin,
+            proposed_admin,
+            mutation_seq,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The proposed admin, if any. May already have expired.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Block `enroll_facility`, `reactivate_facility` and
+    /// `affiliate_attester`. Deactivation, disaffiliation, administration and
+    /// reads stay available (docs/PAUSE-POLICY.md). Requires the admin.
+    pub fn pause(env: Env) -> Result<(), Error> {
+        let by = Self::admin(&env)?;
+        by.require_auth();
+        Pausable::pause::<Keys>(&env).map_err(|_| Error::ContractPaused)?;
+        let mutation_seq = Self::bump_seq(&env);
+        Paused { by, mutation_seq }.publish(&env);
+        Ok(())
+    }
+
+    /// Resume normal operation. Requires the admin.
+    pub fn unpause(env: Env) -> Result<(), Error> {
+        let by = Self::admin(&env)?;
+        by.require_auth();
+        Pausable::unpause::<Keys>(&env).map_err(|_| Error::ContractPaused)?;
+        let mutation_seq = Self::bump_seq(&env);
+        Unpaused { by, mutation_seq }.publish(&env);
+        Ok(())
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        Pausable::is_paused::<Keys>(&env)
+    }
+
+    /// Replace the contract's wasm. Requires the admin. Call `migrate`
+    /// afterwards when the new build raises the schema version.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
+        Self::admin(&env)?.require_auth();
+        #[allow(deprecated)]
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        let mutation_seq = Self::bump_seq(&env);
+        Upgraded {
+            new_wasm_hash,
+            mutation_seq,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Move storage to the current schema version. Requires the admin.
+    ///
+    /// Schema 1 facilities carry no jurisdiction, authority or code, so their
+    /// portable ids cannot be derived. An instance that already enrolled
+    /// facilities under schema 1 is therefore refused with
+    /// `MigrationUnsupported` instead of being marked as migrated.
+    pub fn migrate(env: Env) -> Result<(), Error> {
+        Self::admin(&env)?.require_auth();
+        let from_version = Self::get_schema_version(env.clone());
+        if from_version >= SCHEMA_VERSION {
+            return Err(Error::MigrationNotRequired);
+        }
+        if Self::get_facility_count(env.clone()) > 0 {
+            return Err(Error::MigrationUnsupported);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::SchemaVersion, &SCHEMA_VERSION);
+        let mutation_seq = Self::bump_seq(&env);
+        Migrated {
+            from_version,
+            to_version: SCHEMA_VERSION,
+            mutation_seq,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Set the `attester-registry` consulted for attester liveness. Until it
+    /// is set no affiliation is effective. Requires the admin.
+    pub fn set_attester_registry(env: Env, attester_registry: Address) -> Result<(), Error> {
+        Self::admin(&env)?.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::AttesterRegistry, &attester_registry);
+        let mutation_seq = Self::bump_seq(&env);
+        AttesterRegistryChanged {
+            attester_registry,
+            mutation_seq,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn get_attester_registry(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::AttesterRegistry)
     }
 
     /// Enroll a facility and return its local u64 alias. Requires the admin.
@@ -270,6 +631,10 @@ impl FacilityRegistry {
     /// The portable id is derived from `jurisdiction`, `issuing_authority`
     /// and `facility_code` (issue #689). The external code hash is also
     /// indexed for lookup.
+    ///
+    /// All three must already be normalized (`NotNormalized` otherwise), and
+    /// an external code can be enrolled once per country
+    /// (`FacilityAlreadyEnrolled`). See `docs/specs/facility-identifiers.md`.
     pub fn enroll_facility(
         env: Env,
         license_hash: BytesN<32>,
@@ -279,6 +644,20 @@ impl FacilityRegistry {
         facility_code: String,
     ) -> Result<u64, Error> {
         Self::admin(&env)?.require_auth();
+        Self::require_not_paused(&env)?;
+        let portable = Self::derive_facility_id_inner(
+            &env,
+            &jurisdiction,
+            &issuing_authority,
+            &facility_code,
+        )?;
+        let external_hash = Self::hash_external_code_inner(&env, &jurisdiction, &facility_code)?;
+        let persistent = env.storage().persistent();
+        if persistent.has(&DataKey::ExternalCode(external_hash.clone()))
+            || persistent.has(&DataKey::PortableId(portable.clone()))
+        {
+            return Err(Error::FacilityAlreadyEnrolled);
+        }
         let id: u64 = env
             .storage()
             .instance()
@@ -334,7 +713,7 @@ impl FacilityRegistry {
         let now = env.ledger().timestamp();
         info.active = false;
         info.deactivated_at = Some(now);
-        info.deactivation_reason = Some(reason);
+        info.deactivation_reason = Some(reason as u32);
         Self::save_facility(&env, facility_id, &info);
         let mutation_seq = Self::bump_seq(&env);
         FacilityDeactivated {
@@ -351,6 +730,7 @@ impl FacilityRegistry {
     /// Requires the admin.
     pub fn reactivate_facility(env: Env, facility_id: u64) -> Result<(), Error> {
         Self::admin(&env)?.require_auth();
+        Self::require_not_paused(&env)?;
         let mut info = Self::facility(&env, facility_id)?;
         if info.active {
             return Err(Error::FacilityStateUnchanged);
@@ -369,31 +749,44 @@ impl FacilityRegistry {
     }
 
     /// Affiliate `attester` with an active facility. Requires the admin.
+    ///
+    /// Re-affiliating at the exact timestamp the last period ended reopens
+    /// that period, which loses no history and uses no new storage. Otherwise
+    /// a new period is appended, up to `MAX_PERIODS`; beyond that the call
+    /// fails with `PeriodLimitReached` and changes nothing.
     pub fn affiliate_attester(env: Env, facility_id: u64, attester: Address) -> Result<(), Error> {
         Self::admin(&env)?.require_auth();
+        Self::require_not_paused(&env)?;
         if !Self::facility(&env, facility_id)?.active {
             return Err(Error::FacilityInactive);
         }
         let mut header = Self::header(&env, facility_id, &attester);
-        if header
-            .latest
-            .as_ref()
-            .is_some_and(|last| last.until.is_none())
-        {
+        if header.open_period().is_some() {
             return Err(Error::AlreadyAffiliated);
         }
-        if header.total >= MAX_PERIODS {
+        let now = env.ledger().timestamp();
+        let reopened =
+            (header.total > 0 && header.latest.until == Some(now)).then(|| AffiliationPeriod {
+                since: header.latest.since,
+                until: None,
+            });
+        if reopened.is_none() && header.total >= MAX_PERIODS {
             return Err(Error::PeriodLimitReached);
         }
         let count = Self::affiliate_count(&env, facility_id);
         if count >= MAX_AFFILIATES_PER_FACILITY {
             return Err(Error::AffiliateLimitReached);
         }
-        let period = AffiliationPeriod {
-            since: env.ledger().timestamp(),
-            until: None,
-        };
-        Self::append_period(&env, facility_id, &attester, &mut header, period);
+        if let Some(period) = reopened {
+            Self::overwrite_last_period(&env, facility_id, &attester, &header, period.clone());
+            header.latest = period;
+        } else {
+            let period = AffiliationPeriod {
+                since: now,
+                until: None,
+            };
+            Self::append_period(&env, facility_id, &attester, &mut header, period);
+        }
         Self::save_header(&env, facility_id, &attester, &header);
         Self::save_count(&env, facility_id, count + 1);
         let mutation_seq = Self::bump_seq(&env);
@@ -417,12 +810,12 @@ impl FacilityRegistry {
         Self::admin(&env)?.require_auth();
         Self::facility(&env, facility_id)?;
         let mut header = Self::header(&env, facility_id, &attester);
-        let Some(mut last) = header.latest.clone().filter(|last| last.until.is_none()) else {
+        let Some(mut last) = header.open_period() else {
             return Err(Error::NotAffiliated);
         };
         last.until = Some(env.ledger().timestamp());
         Self::overwrite_last_period(&env, facility_id, &attester, &header, last.clone());
-        header.latest = Some(last);
+        header.latest = last;
         Self::save_header(&env, facility_id, &attester, &header);
         let count = Self::affiliate_count(&env, facility_id);
         Self::save_count(&env, facility_id, count.saturating_sub(1));
@@ -488,7 +881,8 @@ impl FacilityRegistry {
     /// this with `get_facility` to judge a stored attestation.
     ///
     /// Implemented as a binary search over page boundaries (issue #687), so
-    /// the read cost is O(log n) storage entries.
+    /// the read cost is O(log n) storage entries: at most 9 (header, 7
+    /// probes and the candidate page) at `MAX_AFFILIATION_PAGES`.
     pub fn was_affiliated_at(
         env: Env,
         facility_id: u64,
@@ -500,8 +894,8 @@ impl FacilityRegistry {
             return false;
         }
         // Find the last page whose first period starts at or before
-        // `timestamp`; the answer, if any, lives in that page or the one
-        // before it.
+        // `timestamp`. Periods are ordered and disjoint, so the answer, if
+        // any, lives in that page.
         let mut lo: u32 = 0;
         let mut hi: u32 = header.pages;
         while lo < hi {
@@ -592,16 +986,18 @@ impl FacilityRegistry {
         jurisdiction: String,
         issuing_authority: String,
         facility_code: String,
-    ) -> FacilityId {
+    ) -> Result<FacilityId, Error> {
         Self::derive_facility_id_inner(&env, &jurisdiction, &issuing_authority, &facility_code)
     }
 
-    /// Hash of the external facility code, used for lookup (issue #689).
+    /// Hash of the external facility code, used for lookup (issue #689). Only
+    /// the country part of `jurisdiction` is hashed, so `NG` and `NG-LA`
+    /// resolve the same national code. Inputs must be normalized.
     pub fn hash_external_code(
         env: Env,
         jurisdiction: String,
         facility_code: String,
-    ) -> BytesN<32> {
+    ) -> Result<BytesN<32>, Error> {
         Self::hash_external_code_inner(&env, &jurisdiction, &facility_code)
     }
 
@@ -617,9 +1013,8 @@ impl FacilityRegistry {
     /// Permissionless TTL keep-alive (issue #717).
     ///
     /// Extends the instance and code TTLs so a low-traffic deployment does
-    /// not archive. Works regardless of any paused state (this contract has
-    /// none today, but the entry point is deliberately unconditional) and
-    /// requires no auth: the caller pays the extension fees.
+    /// not archive. Works while paused and requires no auth: the caller pays
+    /// the extension fees.
     ///
     /// Returns `true` when the TTLs were extended, `false` when the call was
     /// throttled because `TOUCH_MIN_INTERVAL_LEDGERS` has not elapsed since
@@ -632,20 +1027,17 @@ impl FacilityRegistry {
             .instance()
             .get(&DataKey::LastTouch)
             .unwrap_or(0);
-        if now.saturating_sub(last) < TOUCH_MIN_INTERVAL_LEDGERS.get() {
+        if now.saturating_sub(last) < TOUCH_MIN_INTERVAL_LEDGERS {
             return false;
         }
         env.storage().instance().set(&DataKey::LastTouch, &now);
-        env.storage().instance().extend_ttl(
-            INSTANCE_LIFETIME_THRESHOLD.get(),
-            INSTANCE_BUMP_AMOUNT.get(),
-        );
         env.storage()
             .instance()
-            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD.get(), INSTANCE_BUMP_AMOUNT.get());
-        env.deployer().extend_current_contract_instance_and_code_ttl(
-            INSTANCE_LIFETIME_THRESHOLD.get(),
-            INSTANCE_BUMP_AMOUNT.get(),
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        env.deployer().extend_ttl(
+            env.current_contract_address(),
+            INSTANCE_LIFETIME_THRESHOLD,
+            INSTANCE_BUMP_AMOUNT,
         );
         true
     }
@@ -656,12 +1048,47 @@ impl FacilityRegistry {
     fn map_validation_error(err: validate::ValidationError) -> Error {
         match err {
             validate::ValidationError::TooLong => Error::InputTooLong,
-            validate::ValidationError::InvalidCharset => Error::InvalidCharset,
+            validate::ValidationError::InvalidCharset | validate::ValidationError::Empty => {
+                Error::InvalidCharset
+            }
+        }
+    }
+
+    fn map_admin_error(err: AdminError) -> Error {
+        match err {
+            AdminError::NotInitialized => Error::NotInitialized,
+            AdminError::NoPendingTransfer => Error::NoPendingTransfer,
         }
     }
 
     fn admin(env: &Env) -> Result<Address, Error> {
-        lafiya_contract_common::admin::get_admin(env).ok_or(Error::NotInitialized)
+        Admin::get::<Keys>(env).map_err(Self::map_admin_error)
+    }
+
+    fn require_not_paused(env: &Env) -> Result<(), Error> {
+        Pausable::require_not_paused::<Keys>(env).map_err(|_| Error::ContractPaused)
+    }
+
+    fn effective_affiliation(
+        env: &Env,
+        facility_id: u64,
+        attester: &Address,
+    ) -> EffectiveAffiliation {
+        let affiliated = Self::header(env, facility_id, attester)
+            .open_period()
+            .is_some();
+        // Fails closed: an unset or failing registry means "not active".
+        let attester_active = Self::get_attester_registry(env.clone()).is_some_and(|registry| {
+            matches!(
+                AttesterRegistryClient::new(env, &registry).try_is_attester(attester),
+                Ok(Ok(true))
+            )
+        });
+        EffectiveAffiliation {
+            affiliated,
+            attester_active,
+            facility_active: Self::is_facility_active(env.clone(), facility_id),
+        }
     }
 
     fn facility(env: &Env, facility_id: u64) -> Result<FacilityInfo, Error> {
@@ -676,8 +1103,8 @@ impl FacilityRegistry {
         env.storage().persistent().set(&key, info);
         env.storage().persistent().extend_ttl(
             &key,
-            INSTANCE_LIFETIME_THRESHOLD.get(),
-            INSTANCE_BUMP_AMOUNT.get(),
+            INSTANCE_LIFETIME_THRESHOLD,
+            INSTANCE_BUMP_AMOUNT,
         );
     }
 
@@ -688,16 +1115,14 @@ impl FacilityRegistry {
             .unwrap_or(AffiliationHeader {
                 total: 0,
                 pages: 0,
-                latest: None,
+                latest: AffiliationPeriod {
+                    since: 0,
+                    until: Some(0),
+                },
             })
     }
 
-    fn save_header(
-        env: &Env,
-        facility_id: u64,
-        attester: &Address,
-        header: &AffiliationHeader,
-    ) {
+    fn save_header(env: &Env, facility_id: u64, attester: &Address, header: &AffiliationHeader) {
         let key = DataKey::AffiliationHeader(facility_id, attester.clone());
         env.storage().persistent().set(&key, header);
         env.storage().persistent().extend_ttl(
@@ -707,7 +1132,12 @@ impl FacilityRegistry {
         );
     }
 
-    fn page(env: &Env, facility_id: u64, attester: &Address, page_no: u32) -> Vec<AffiliationPeriod> {
+    fn page(
+        env: &Env,
+        facility_id: u64,
+        attester: &Address,
+        page_no: u32,
+    ) -> Vec<AffiliationPeriod> {
         env.storage()
             .persistent()
             .get(&DataKey::AffiliationPage(
@@ -729,8 +1159,8 @@ impl FacilityRegistry {
         env.storage().persistent().set(&key, page);
         env.storage().persistent().extend_ttl(
             &key,
-            INSTANCE_LIFETIME_THRESHOLD.get(),
-            INSTANCE_BUMP_AMOUNT.get(),
+            INSTANCE_LIFETIME_THRESHOLD,
+            INSTANCE_BUMP_AMOUNT,
         );
     }
 
@@ -743,27 +1173,19 @@ impl FacilityRegistry {
         header: &mut AffiliationHeader,
         period: AffiliationPeriod,
     ) {
-        let page_no = if header.total == 0 {
-            0
+        // Derived from `total` alone, so a page boundary is crossed exactly
+        // when the previous page holds AFFILIATION_PAGE_SIZE periods.
+        let page_no = header.total / AFFILIATION_PAGE_SIZE;
+        let mut page = if header.total.is_multiple_of(AFFILIATION_PAGE_SIZE) {
+            Vec::new(env)
         } else {
-            (header.total - 1) / AFFILIATION_PAGE_SIZE
+            Self::page(env, facility_id, attester, page_no)
         };
-        let mut page = Self::page(env, facility_id, attester, page_no);
-        if page.len() >= AFFILIATION_PAGE_SIZE {
-            let next_page = page_no + 1;
-            let mut fresh = Vec::new(env);
-            fresh.push_back(period.clone());
-            Self::save_page(env, facility_id, attester, next_page, &fresh);
-            header.pages = next_page + 1;
-        } else {
-            page.push_back(period.clone());
-            Self::save_page(env, facility_id, attester, page_no, &page);
-            if header.pages <= page_no {
-                header.pages = page_no + 1;
-            }
-        }
+        page.push_back(period.clone());
+        Self::save_page(env, facility_id, attester, page_no, &page);
+        header.pages = page_no + 1;
         header.total += 1;
-        header.latest = Some(period);
+        header.latest = period;
     }
 
     /// Overwrite the most recently appended period (used by disaffiliate).
@@ -805,51 +1227,89 @@ impl FacilityRegistry {
         );
     }
 
-    /// `H(domain || jurisdiction || issuing_authority || facility_code)`.
+    /// `H(domain || 0 || jurisdiction || 0 || issuing_authority || 0 ||
+    /// facility_code)`. Normalized inputs never contain a zero byte, so the
+    /// encoding is unambiguous.
     fn derive_facility_id_inner(
         env: &Env,
         jurisdiction: &String,
         issuing_authority: &String,
         facility_code: &String,
-    ) -> FacilityId {
-        let mut buf = Vec::new(env);
-        for byte in FACILITY_ID_DOMAIN {
-            buf.push_back(*byte);
-        }
+    ) -> Result<FacilityId, Error> {
+        let country = Self::check_jurisdiction(jurisdiction)?;
+        Self::check_code(issuing_authority, None)?;
+        Self::check_code(facility_code, Some(country))?;
+        let mut buf = Bytes::from_slice(env, FACILITY_ID_DOMAIN);
         buf.push_back(0);
-        Self::push_string(env, &mut buf, jurisdiction);
+        buf.append(&jurisdiction.to_bytes());
         buf.push_back(0);
-        Self::push_string(env, &mut buf, issuing_authority);
+        buf.append(&issuing_authority.to_bytes());
         buf.push_back(0);
-        Self::push_string(env, &mut buf, facility_code);
-        env.crypto().sha256(&buf).to_bytes()
+        buf.append(&facility_code.to_bytes());
+        Ok(env.crypto().sha256(&buf).to_bytes())
     }
 
-    /// `H(domain || jurisdiction || facility_code)`.
+    /// `H(domain || 1 || country || 0 || facility_code)`.
     fn hash_external_code_inner(
         env: &Env,
         jurisdiction: &String,
         facility_code: &String,
-    ) -> BytesN<32> {
-        let mut buf = Vec::new(env);
-        for byte in FACILITY_ID_DOMAIN {
-            buf.push_back(*byte);
-        }
+    ) -> Result<BytesN<32>, Error> {
+        let country = Self::check_jurisdiction(jurisdiction)?;
+        Self::check_code(facility_code, Some(country))?;
+        let mut buf = Bytes::from_slice(env, FACILITY_ID_DOMAIN);
         buf.push_back(1);
-        Self::push_string(env, &mut buf, jurisdiction);
+        buf.extend_from_slice(&country);
         buf.push_back(0);
-        Self::push_string(env, &mut buf, facility_code);
-        env.crypto().sha256(&buf).to_bytes()
+        buf.append(&facility_code.to_bytes());
+        Ok(env.crypto().sha256(&buf).to_bytes())
     }
 
-    fn push_string(env: &Env, buf: &mut Vec<u8>, value: &String) {
-        let bytes = value.to_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            buf.push_back(bytes.get(i).unwrap_or(0));
-            i += 1;
+    /// Require `CC` or `CC-SSS` (uppercase ISO 3166-1/-2) and return `CC`.
+    fn check_jurisdiction(value: &String) -> Result<[u8; 2], Error> {
+        let len = value.len();
+        if len > MAX_JURISDICTION_LEN {
+            return Err(Error::InputTooLong);
         }
-        let _ = env;
+        let mut buf = [0u8; MAX_JURISDICTION_LEN as usize];
+        let bytes = &mut buf[..len as usize];
+        value.copy_into_slice(bytes);
+        match bytes {
+            [a, b, rest @ ..] if a.is_ascii_uppercase() && b.is_ascii_uppercase() => match rest {
+                [] => Ok([*a, *b]),
+                [b'-', sub @ ..] if !sub.is_empty() && sub.iter().all(Self::is_code_char) => {
+                    Ok([*a, *b])
+                }
+                _ => Err(Error::NotNormalized),
+            },
+            _ => Err(Error::NotNormalized),
+        }
+    }
+
+    /// Require 1..=`MAX_CODE_LEN` characters matching
+    /// `[A-Z0-9]+([-/][A-Z0-9]+)*`. With `country`, also reject a redundant
+    /// `CC-` prefix, since the country is hashed separately.
+    fn check_code(value: &String, country: Option<[u8; 2]>) -> Result<(), Error> {
+        let len = value.len();
+        if len > MAX_CODE_LEN {
+            return Err(Error::InputTooLong);
+        }
+        let mut buf = [0u8; MAX_CODE_LEN as usize];
+        let bytes = &mut buf[..len as usize];
+        value.copy_into_slice(bytes);
+        // loop-bound: MAX_CODE_LEN
+        let well_formed = bytes
+            .split(|b| matches!(b, b'-' | b'/'))
+            .all(|part| !part.is_empty() && part.iter().all(Self::is_code_char));
+        let prefixed = country.is_some_and(|[a, b]| bytes.starts_with(&[a, b, b'-']));
+        if !well_formed || prefixed {
+            return Err(Error::NotNormalized);
+        }
+        Ok(())
+    }
+
+    fn is_code_char(b: &u8) -> bool {
+        b.is_ascii_uppercase() || b.is_ascii_digit()
     }
 
     fn affiliate_count(env: &Env, facility_id: u64) -> u32 {
@@ -864,8 +1324,8 @@ impl FacilityRegistry {
         env.storage().persistent().set(&key, &count);
         env.storage().persistent().extend_ttl(
             &key,
-            INSTANCE_LIFETIME_THRESHOLD.get(),
-            INSTANCE_BUMP_AMOUNT.get(),
+            INSTANCE_LIFETIME_THRESHOLD,
+            INSTANCE_BUMP_AMOUNT,
         );
     }
 
@@ -873,10 +1333,9 @@ impl FacilityRegistry {
     fn bump_seq(env: &Env) -> u64 {
         let next = Self::get_mutation_seq(env.clone()) + 1;
         env.storage().instance().set(&DataKey::MutationSeq, &next);
-        env.storage().instance().extend_ttl(
-            INSTANCE_LIFETIME_THRESHOLD.get(),
-            INSTANCE_BUMP_AMOUNT.get(),
-        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         next
     }
 }
