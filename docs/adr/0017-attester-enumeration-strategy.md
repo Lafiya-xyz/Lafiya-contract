@@ -317,3 +317,26 @@ regardless of allowlist size.
   on-chain cost baseline
 - [`scripts/admin.sh`](../../scripts/admin.sh) — operator CLI referencing this gap today
 - [`docs/adr/0003-single-admin-initial-model.md`](0003-single-admin-initial-model.md)
+
+## Amendment: rolling commitment (#831)
+
+The mutation cursor is implemented together with a hash chain, because a cursor
+alone detects a missed event but not an altered or reordered one:
+
+```rust
+get_attester_set_commitment() -> (BytesN<32>, u64) // (acc, mutation_seq)
+acc = sha256(acc || topics_xdr || data_xdr)        // acc starts as 32 zero bytes
+```
+
+- `topics_xdr` is the concatenated `ScVal` XDR of the event topics, in order;
+  `data_xdr` is the `ScVal` XDR of the data. Both are exactly what RPC
+  `getEvents` returns, base64-decoded.
+- Folded events: `attester_added`, `attester_info_updated`, `attester_removed`,
+  `attester_revoked`, `attester_suspended`, `attester_reinstated`,
+  `attester_rotated`, `attester_removal_scheduled`,
+  `attester_removal_cancelled`.
+- On an upgraded instance the chain starts at the first event after the
+  upgrade; older events are not covered.
+- The indexer verifies the commitment on every reconciliation run, at the ledger
+  the contract was read at, and resumes from the last verified value. A mismatch
+  increments `lafiya_indexer_reconcile_mismatches_total{kind="attester_set"}`.

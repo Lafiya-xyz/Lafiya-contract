@@ -462,6 +462,19 @@ impl RpcClient {
         function: &str,
         args: Vec<ScVal>,
     ) -> Result<ScVal, RpcError> {
+        self.read_contract_at(contract_id, function, args)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// Like [`Self::read_contract`], but also returns the ledger whose state
+    /// the call was simulated against.
+    pub async fn read_contract_at(
+        &self,
+        contract_id: &str,
+        function: &str,
+        args: Vec<ScVal>,
+    ) -> Result<(ScVal, u32), RpcError> {
         let bad = |e: String| RpcError::Response(e);
         let op = InvokeHostFunctionOp {
             host_function: HostFunction::InvokeContract(InvokeContractArgs {
@@ -502,7 +515,9 @@ impl RpcClient {
             xdr: String,
         }
         #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Sim {
+            latest_ledger: u32,
             error: Option<String>,
             results: Option<Vec<SimResult>>,
         }
@@ -516,7 +531,8 @@ impl RpcClient {
             .results
             .and_then(|r| r.into_iter().next())
             .ok_or_else(|| bad(format!("{function}: simulation returned no result")))?;
-        parse_scval(&result.xdr).map_err(bad)
+        let value = parse_scval(&result.xdr).map_err(bad)?;
+        Ok((value, sim.latest_ledger))
     }
 }
 

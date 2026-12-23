@@ -23,7 +23,9 @@ impl StorageKey for DataKey {
             | DataKey::SchemaVersion
             | DataKey::Paused
             | DataKey::MaxAttesters
-            | DataKey::AttesterCount => Durability::Instance,
+            | DataKey::AttesterCount
+            | DataKey::AttesterSetCommitment
+            | DataKey::RegionalAttesterTotal => Durability::Instance,
             // Cold or unbounded-growth keys: pending admin proposals, role
             // maps and regional registrar maps are relocated to persistent
             // storage with their own TTL management so they do not inflate
@@ -47,7 +49,10 @@ impl StorageKey for DataKey {
             | DataKey::AttesterCounters(..)
             | DataKey::AttesterIdentity(..)
             | DataKey::IdentityCanonical(..)
-            | DataKey::RotatedFrom(..) => Durability::Persistent,
+            | DataKey::RotatedFrom(..)
+            | DataKey::SessionGeneration(..)
+            | DataKey::AttesterRotatedAt(..)
+            | DataKey::ScheduledRemoval(..) => Durability::Persistent,
         }
     }
 }
@@ -135,6 +140,11 @@ mod tests {
             DataKey::AttesterIdentity(Address::generate(env)),
             DataKey::IdentityCanonical(BytesN::from_array(env, &[0; 32])),
             DataKey::RotatedFrom(Address::generate(env)),
+            DataKey::SessionGeneration(Address::generate(env)),
+            DataKey::AttesterRotatedAt(Address::generate(env)),
+            DataKey::ScheduledRemoval(Address::generate(env)),
+            DataKey::AttesterSetCommitment,
+            DataKey::RegionalAttesterTotal,
         ]
     }
 

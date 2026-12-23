@@ -11,6 +11,9 @@ When a contract is paused, core write operations are blocked to prevent new atte
 | `add_attester` | **Blocked** | Core write; prevents new fraudulent attesters during incident |
 | `revoke_attester` | **Allowed** | Remediation; must remain available to remove compromised attesters |
 | `is_attester` | **Allowed** | Read-only; essential for authorization checks |
+| `schedule_removal` | **Blocked** | Core write; `revoke_attester` remains available for immediate self-revocation |
+| `cancel_scheduled_removal` | **Blocked** | Would restore trust during an incident |
+| Scheduled removal reaching `effective_at` | **Takes effect** | Remediation, announced before the pause; see below |
 | `is_paused` | **Allowed** | Read-only; needed for cross-contract pause coordination (ADR-0021) |
 | `set_max_attesters` | **Allowed** | Administrative; emergency configuration changes are critical |
 | `pause` | **Allowed** | Remediation; must work even when already paused |
@@ -18,6 +21,28 @@ When a contract is paused, core write operations are blocked to prevent new atte
 | `propose_admin` | **Allowed** | Administrative; may be needed for incident response chain-of-command |
 | `accept_admin` | **Allowed** | Administrative; completes remediation authorization flow |
 | `upgrade` | **Allowed** | Administrative; emergency hotfix deployment may be required while paused |
+
+### Scheduled removals
+
+A scheduled removal is evaluated lazily: no transaction runs at `effective_at`.
+`is_attester`, `is_attester_at` and `resolve_session` compare the ledger
+timestamp with `effective_at`, and **never consult the pause flag**.
+
+| | Not due (`t < effective_at`) | Due (`t >= effective_at`) |
+|---|---|---|
+| **Not paused** | active; can be cancelled or rescheduled | inactive |
+| **Paused** | active; cannot be cancelled or rescheduled | inactive |
+
+So `is_attester` can change from true to false while paused. This is intended:
+the removal was authorized before the pause, it only reduces trust, and pause
+never blocks remediation. Pausing neither delays a removal nor brings it
+forward, and unpausing never restores an attester.
+
+Once due, a removal is final. It cannot be cancelled or postponed, and rotating,
+suspending, reinstating or updating the attester fails with `AttesterNotFound`.
+`remove_attester` (or `revoke_attester`, also while paused) then releases the
+enrollment slot, quota and licence. It records the removal at `effective_at`, so
+`is_attester_at` returns the same answers before and after.
 
 ## attestation-registry
 

@@ -276,3 +276,12 @@ Off-chain monitoring can subscribe to these events to alert stakeholders of pend
 - Issue #369: Timelock controller for delayed admin operations
 - Standard pattern: OpenZeppelin TimelockController: https://docs.openzeppelin.com/contracts/latest/api/governance#TimelockController
 - Soroban invoke_contract: https://stellar.org/docs/build/smart-contracts/interacting-with-other-contracts
+
+## Relation to scheduled attester removals
+
+`attester-registry.schedule_removal` is a per-attester notice period inside the
+registry, not a timelock operation. It needs no `execute` step: the removal takes
+effect at `effective_at` by timestamp comparison, paused or not (see
+[PAUSE-POLICY.md](PAUSE-POLICY.md#scheduled-removals)). If the timelock holds the
+registrar role, its delay and the notice period add up, and `schedule_removal`
+must be executed before `effective_at` or it fails with `InvalidValidityWindow`.
