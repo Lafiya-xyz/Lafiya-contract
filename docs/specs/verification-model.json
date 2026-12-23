@@ -1,5 +1,5 @@
 {
-  "model_version": "1.1.0",
+  "model_version": "2.0.0",
   "verdicts": [
     "WrongNetwork",
     "Indeterminate",
@@ -7,6 +7,7 @@
     "Revoked",
     "AttesterCompromised",
     "AttesterRemoved",
+    "FacilityUntrusted",
     "Expired",
     "AttesterSuspended",
     "Superseded",
@@ -38,6 +39,7 @@
     "revoked": false,
     "attester_status": "active",
     "attested_in_compromise_window": false,
+    "facility_untrusted": false,
     "age_exceeds_policy": false,
     "superseded": false,
     "offline": false,
@@ -45,6 +47,54 @@
     "distinct_attesters": 1,
     "disputed": false,
     "status_list_state": "Valid"
+  },
+  "domains": {
+    "attestation_read": ["ok", "failed"],
+    "attester_status_read": ["ok", "failed"],
+    "attester_status": ["active", "suspended", "removed"],
+    "quorum_required": [1, 2],
+    "distinct_attesters": [1, 2],
+    "status_list_state": ["NotChecked", "Valid", "Invalid", "Stale", "Unavailable"]
+  },
+  "precedence": [
+    { "verdict": "WrongNetwork", "reason": "network_mismatch", "when": { "network_matches": false } },
+    { "verdict": "Indeterminate", "reason": "attestation_read_failed", "when": { "attestation_read": "failed" } },
+    { "verdict": "NotFound", "reason": "attestation_missing", "when": { "attestation_found": false } },
+    { "verdict": "Revoked", "reason": "revoked", "when": { "revoked": true } },
+    { "verdict": "Revoked", "reason": "status_list_revoked", "when": { "status_list_state": "Invalid" } },
+    { "verdict": "Indeterminate", "reason": "status_list_unverified", "when": { "status_list_state": ["Stale", "Unavailable"] } },
+    { "verdict": "Indeterminate", "reason": "attester_status_read_failed", "when": { "attester_status_read": "failed" } },
+    { "verdict": "AttesterCompromised", "reason": "compromise_window", "when": { "attested_in_compromise_window": true } },
+    { "verdict": "AttesterRemoved", "reason": "attester_removed", "when": { "attester_status": "removed" } },
+    { "verdict": "FacilityUntrusted", "reason": "facility_untrusted", "when": { "facility_untrusted": true } },
+    { "verdict": "Expired", "reason": "age_exceeds_policy", "when": { "age_exceeds_policy": true } },
+    { "verdict": "AttesterSuspended", "reason": "attester_suspended", "when": { "attester_status": "suspended" } },
+    { "verdict": "Superseded", "reason": "superseded", "when": { "superseded": true } },
+    { "verdict": "Disputed", "reason": "disputed", "when": { "disputed": true } },
+    { "verdict": "QuorumNotMet", "reason": "quorum_not_met", "when": { "distinct_attesters": { "lt": "quorum_required" } } },
+    { "verdict": "Verified", "reason": "none", "when": {} }
+  ],
+  "contract_state": {
+    "function": "attestation-registry::get_verification_state",
+    "inputs": [
+      "revoked",
+      "attestation_exists",
+      "withdrawn",
+      "disputed",
+      "expiry_passed",
+      "max_age_exceeded",
+      "quorum_unmet",
+      "attester_suspended",
+      "batch_leaf_revoked",
+      "facility_unaffiliated"
+    ],
+    "precedence": [
+      { "state": "Revoked", "when": { "revoked": true } },
+      { "state": "NeverAttested", "when": { "attestation_exists": false } },
+      { "state": "Withdrawn", "when": { "withdrawn": true } },
+      { "state": "Disputed", "when": { "disputed": true } },
+      { "state": "Verified", "when": {} }
+    ]
   },
   "result_fields": {
     "quorum": {
@@ -75,6 +125,10 @@
     { "id": "compromised", "input": { "attested_in_compromise_window": true }, "verdict": "AttesterCompromised" },
     { "id": "compromised-beats-expired", "input": { "attested_in_compromise_window": true, "age_exceeds_policy": true }, "verdict": "AttesterCompromised" },
     { "id": "removed", "input": { "attester_status": "removed" }, "verdict": "AttesterRemoved" },
+    { "id": "facility-untrusted", "input": { "facility_untrusted": true }, "verdict": "FacilityUntrusted" },
+    { "id": "removed-beats-facility", "input": { "attester_status": "removed", "facility_untrusted": true }, "verdict": "AttesterRemoved" },
+    { "id": "facility-beats-expired", "input": { "facility_untrusted": true, "age_exceeds_policy": true }, "verdict": "FacilityUntrusted" },
+    { "id": "expired-beats-disputed", "input": { "age_exceeds_policy": true, "disputed": true }, "verdict": "Expired" },
     { "id": "expired", "input": { "age_exceeds_policy": true }, "verdict": "Expired" },
     { "id": "expired-beats-suspended", "input": { "age_exceeds_policy": true, "attester_status": "suspended" }, "verdict": "Expired" },
     { "id": "suspended", "input": { "attester_status": "suspended" }, "verdict": "AttesterSuspended" },

@@ -14,6 +14,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Verification model 2.0.0 (#819).** The precedence order is now data
+  (`precedence` and `contract_state` in `docs/specs/verification-model.json`).
+  Exhaustive vectors generated from it are asserted by the Rust crate, the
+  contract tests and the TypeScript SDK, and CI rejects stale vectors. The model
+  gains `FacilityUntrusted`, and the Rust and TypeScript implementations now
+  cover disputes, quorum and status lists. **SDK behaviour change:** when several
+  checks fail, `verdictOf` now follows the model order, e.g. `expired` outranks
+  `attester_suspended` and `superseded`.
+- **attestation-registry: one open dispute per key and record (#820).** A second
+  dispute by the same ed25519 key returns `DisputeLimitReached`, and
+  `clear_dispute` now frees the slot and clears the `Disputed` state once no
+  dispute is open (ADR-0026).
+- **attestation-registry: 256-bit batch revocation chunks (#821).** Revoking all
+  1024 leaves uses four persistent entries instead of eight. Legacy segments stay
+  readable and are folded on the next write (`SCHEMA_VERSION` 5; call `migrate()`
+  after upgrading). Revoking an already revoked leaf no longer emits an event.
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**
   `consent_attestation` rejects `attestation_expires_at > now +
   max_attestation_age` with `InvalidAttestationExpiry`. `attest` stores

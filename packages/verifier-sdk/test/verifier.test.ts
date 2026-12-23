@@ -105,7 +105,7 @@ describe("LafiyaVerifier", () => {
       history: [{ attester: CHW, timestamp: NOW_S - 400n * DAY }],
       attester: { suspended: true },
     }, qr({ attested: (NOW_S - 500n * DAY).toString() }));
-    expect(result.reasons.map((r) => r.code)).toEqual(["superseded", "attester_suspended", "expired"]);
+    expect(result.reasons.map((r) => r.code)).toEqual(["expired", "attester_suspended", "superseded"]);
     expect(result.verdict).toBe("superseded");
   });
 

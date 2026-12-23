@@ -22,10 +22,17 @@ struct Fixture {
     signer: Address,
 }
 
+/// Register an attestation-registry wired to its own attester-registry.
+fn register(env: &Env) -> Address {
+    let admin = Address::generate(env);
+    let registry = env.register(attester_registry::AttesterRegistry, (admin.clone(),));
+    env.register(AttestationRegistry, (admin, registry))
+}
+
 fn fixture() -> Fixture {
-    let env = Env::default();
+    let env = lafiya_test_utils::new_env();
     env.ledger().with_mut(|l| l.timestamp = 1_000);
-    let id = env.register(AttestationRegistry, ());
+    let id = register(&env);
     let client = AttestationRegistryClient::new(&env, &id);
     let signer = Address::generate(&env);
     Fixture {
@@ -91,7 +98,7 @@ fn sec_t152_dispute_valid_signature_accepted() {
 #[test]
 fn sec_t152_dispute_rejects_other_contract_instance() {
     let f = fixture();
-    let other = f.env.register(AttestationRegistry, ());
+    let other = register(&f.env);
     let record = BytesN::from_array(&f.env, &[2u8; 32]);
     let sig = f.sign(&other, &record, 1, 2_000);
     assert!(f
@@ -155,4 +162,55 @@ fn sec_t152_dispute_rejects_reused_nonce() {
             .try_dispute_attestation(&f.signer, &f.signer_key(), &second, &9, &2_000, &sig2),
         Err(Ok(Error::DisputeNonceUsed))
     );
+}
+
+// ───────────────────────── #820: slot exhaustion (T-153) ─────────────────────────
+
+/// Raise a dispute on `record` as a fresh `signer` address using `key`.
+fn try_raise(f: &mut Fixture, key: u8, record: &BytesN<32>, nonce: u64) -> (Address, bool, bool) {
+    f.key = SigningKey::from_bytes(&[key; 32]);
+    f.signer = Address::generate(&f.env);
+    let sig = f.sign(&f.client.address, record, nonce, 2_000);
+    let result =
+        f.client
+            .try_dispute_attestation(&f.signer, &f.signer_key(), record, &nonce, &2_000, &sig);
+    let limited = result == Err(Ok(Error::DisputeLimitReached));
+    (f.signer.clone(), result.is_ok(), limited)
+}
+
+#[test]
+fn sec_t153_one_key_cannot_fill_the_dispute_slots() {
+    let mut f = fixture();
+    let record = BytesN::from_array(&f.env, &[8u8; 32]);
+    assert!(try_raise(&mut f, 1, &record, 0).1);
+    // Rotating the signer address and nonce does not buy another slot.
+    for nonce in 1..=u64::from(crate::MAX_DISPUTES_PER_RECORD) {
+        assert!(try_raise(&mut f, 1, &record, nonce).2);
+    }
+    // Other disputers still get through, and the key can dispute elsewhere.
+    assert!(try_raise(&mut f, 2, &record, 0).1);
+    let other = BytesN::from_array(&f.env, &[9u8; 32]);
+    assert!(try_raise(&mut f, 1, &other, 99).1);
+}
+
+#[test]
+fn sec_t153_clearing_a_dispute_frees_its_slot() {
+    let mut f = fixture();
+    let admin = f.env.as_contract(&f.client.address, || {
+        crate::storage::get(&f.env, &crate::DataKey::Admin).unwrap()
+    });
+    let record = BytesN::from_array(&f.env, &[10u8; 32]);
+    let max = crate::MAX_DISPUTES_PER_RECORD as u8;
+    let (first, ok, _) = try_raise(&mut f, 1, &record, 0);
+    assert!(ok);
+    for key in 2..=max {
+        assert!(try_raise(&mut f, key, &record, 0).1);
+    }
+    assert!(try_raise(&mut f, max + 1, &record, 0).2);
+
+    f.client.clear_dispute(&admin, &record, &first);
+    assert!(!f.client.is_disputed(&record, &first));
+    // The slot and the key's per-record marker are both released.
+    assert!(try_raise(&mut f, 1, &record, 1).1);
+    assert!(try_raise(&mut f, max + 1, &record, 1).2);
 }

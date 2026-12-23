@@ -74,7 +74,6 @@ Failed reads reject with a `TransportError` (exported, with
 | `timeout` | No answer within `timeoutMs`. | Yes |
 | `aborted` | The caller's `AbortSignal` fired. | No |
 | `protocol` | The server answered with something unusable: malformed response, simulation/contract error, HTTP 4xx. | No |
-| `not_found` | The RPC endpoint or contract does not exist (HTTP 404). A missing *attestation* is not an error; it is `null`. | No |
 | `untrusted` | Refused before sending because the transport is not trusted (plain HTTP without `allowHttp`). | No |
 
 `error.attempts` is the number of attempts made. In `verifyCard` any of these
@@ -188,14 +187,16 @@ apply, the highest-precedence one wins. All reasons are still returned.
 | `untrusted_contract` | The payload's network or contract is not in the trust anchors. |
 | `commitment_mismatch` | The disclosed record does not match the card's record hash. |
 | `unavailable` | The attestation could not be checked (network or RPC failure). |
-| `revoked` | The attestation was revoked by the registry admin. |
 | `not_found` | No attestation exists for this record. |
-| `superseded` | A newer attestation exists than the one on the card. |
+| `not_found` | The RPC endpoint or contract does not exist (HTTP 404). A missing *attestation* is not an error; it is `null`. | No |
+| `revoked` | The attestation was revoked by the registry admin. |
 | `attester_removed` | The attesting health worker is no longer on the allowlist. |
+| `facility_untrusted` | The attesting facility was deactivated for fraud. |
+| `expired` | The attestation is older than `maxAgeDays`. |
 | `attester_suspended` | The attesting health worker is currently suspended. |
+| `superseded` | A newer attestation exists than the one on the card. |
 | `disputed` | The patient has flagged this record as disputed. |
 | `quorum_not_met` | Fewer distinct attesters than the record class's quorum policy requires. |
-| `expired` | The attestation is older than `maxAgeDays`. |
 | `verified` | Attested by a currently trusted health worker (and quorum met, if required). |
 
 Only `verified` should be shown to a user as a pass.

@@ -1,7 +1,7 @@
 # Verification-result model
 
 - **Status:** Normative
-- **Model version:** 1.1.0
+- **Model version:** 2.0.0
 - **Truth table:** [`verification-model.json`](verification-model.json)
 - **Reference implementation:** [`scripts/verification_model.py`](../../scripts/verification_model.py)
 
@@ -40,6 +40,7 @@ inputs to those fields before choosing a verdict.
 | `Revoked` | The latest attestation for the commitment has been revoked, or the commitment is set in the status list (section 8). |
 | `AttesterCompromised` | The attestation was made inside a compromise window declared for its attester. |
 | `AttesterRemoved` | The attester has been removed from the *allowlist*. |
+| `FacilityUntrusted` | The attesting facility was deactivated for fraud at or before the time of the attestation. |
 | `Expired` | The attestation is older than the verifier's maximum-age policy. |
 | `AttesterSuspended` | The attester is currently *suspended*. |
 | `Superseded` | A newer attestation for the same record has replaced this one. |
@@ -81,24 +82,51 @@ the attester's *current* tier and never re-derive class eligibility.
 
 ## 3. Precedence
 
-When several conditions hold, the verdict is the first match in this order:
+When several conditions hold, the verdict is the first match in this order. The
+`precedence` list in `verification-model.json` is the machine-readable form of this
+table: implementations are tested against it, so changing the order means changing it.
 
-1. `WrongNetwork`: nothing else about the card can be trusted on the wrong network.
-2. `Indeterminate` (attestation read failed): without the attestation there is nothing to judge.
-3. `NotFound`
-4. `Revoked`: an explicit, authoritative negative decision always wins over derived ones.
-   It only needs the attestation read, so it is reported even when the attester read failed.
-5. `Indeterminate` (attester status read failed): every verdict below depends on attester state.
-6. `AttesterCompromised`: the attestation itself may be forged, which is worse than being stale.
-7. `AttesterRemoved`
-8. `Expired`: stale data is a stronger reason to reject than a temporary suspension.
-9. `AttesterSuspended`: suspension may be lifted; it is reported but ranks below permanent conditions.
-10. `Superseded`: the record was valid but a newer one exists.
-11. `Disputed`: the data is present and not otherwise invalid, but the patient contests it.
-    It ranks below `Superseded` because a superseding record resolves the dispute.
-12. `QuorumNotMet`: the record exists and is individually valid but lacks the required
-    number of distinct attesters.
-13. `Verified`
+| # | Verdict | Condition (`reason`) | Why it ranks here |
+|---|---|---|---|
+| 1 | `WrongNetwork` | `network_mismatch` | Nothing else about the card can be trusted on the wrong network. |
+| 2 | `Indeterminate` | `attestation_read_failed` | Without the attestation there is nothing to judge. |
+| 3 | `NotFound` | `attestation_missing` | |
+| 4 | `Revoked` | `revoked`, then `status_list_revoked` | An explicit negative decision wins over derived ones. It is reported even when the attester read failed. |
+| 5 | `Indeterminate` | `status_list_unverified`, then `attester_status_read_failed` | Every verdict below depends on these reads. |
+| 6 | `AttesterCompromised` | `compromise_window` | The attestation itself may be forged, which is worse than being stale. |
+| 7 | `AttesterRemoved` | `attester_removed` | |
+| 8 | `FacilityUntrusted` | `facility_untrusted` | Fraud at the facility taints the attestation permanently. |
+| 9 | `Expired` | `age_exceeds_policy` | Stale data is a stronger reason to reject than a temporary suspension. |
+| 10 | `AttesterSuspended` | `attester_suspended` | Suspension may be lifted, so it ranks below permanent conditions. |
+| 11 | `Superseded` | `superseded` | The record was valid but a newer one exists. |
+| 12 | `Disputed` | `disputed` | Otherwise valid, but the patient contests it. A superseding record resolves the dispute. |
+| 13 | `QuorumNotMet` | `quorum_not_met` | Individually valid, but too few distinct attesters. |
+| 14 | `Verified` | `none` | |
+
+### 3.1 On-chain `get_verification_state`
+
+The contract read reports the record's lifecycle only. Its table is `contract_state`
+in the JSON model:
+
+| # | State | Condition |
+|---|---|---|
+| 1 | `Revoked` | The record hash was revoked. |
+| 2 | `NeverAttested` | No attestation exists. |
+| 3 | `Withdrawn` | Attestations exist, but none is active. |
+| 4 | `Disputed` | At least one dispute is open. |
+| 5 | `Verified` | None of the above. |
+
+Expiry, maximum age, quorum, attester suspension, batch-leaf revocation and facility
+affiliation never change this state. A record that is both disputed and expired is
+therefore `Disputed` on chain, while a verifier applying section 3 reports `Expired`.
+
+### 3.2 Exhaustive vectors
+
+`scripts/gen_verification_vectors.py` evaluates both tables on every combination of
+inputs and writes
+[`vectors/verification-vectors.json`](vectors/verification-vectors.json). The Rust
+crate, the contract tests and the TypeScript SDK (`evaluateModel` and `verdictOf`)
+assert against that file, and CI fails if it does not match the JSON model.
 
 ## 4. Degraded modes
 
@@ -186,7 +214,7 @@ implementation **MUST** run the whole table in CI and fail on any mismatch.
 | Implementation | Runs the table in CI |
 |---|---|
 | Reference (`scripts/verification_model.py`) | Yes (`ci.yml`, `docs-checks` job) |
-| TypeScript SDK | Pending (must also cover `Disputed` and quorum fields) |
+| TypeScript SDK | Yes (`packages/verifier-sdk/test/model.test.ts`) |
 | `attestation-registry` `verify()` view | Pending (view not yet implemented) |
 | Rust (`crates/lafiya-verification-model`) | Yes (`cargo test`) |
 
@@ -243,7 +271,7 @@ With `--json` it prints a single object with this stable, versioned schema:
 ```json
 {
   "schema_version": "1",
-  "model_version": "1.1.0",
+  "model_version": "2.0.0",
   "verdict": "Verified",
   "reason": "verified",
   "qualifier": "as_of_bundle",
@@ -277,7 +305,7 @@ qualifier:
 
 - **Generator.** Input domains come from this model: booleans take both values,
   enum inputs take every value appearing in `default_input` or any case. Every
-  case, the whole input space (while it has at most 65,536 points), and 500
+  case, the whole input space (while it has at most 262,144 points), and 500
   seeded random samples per seed are evaluated.
 - **On every PR** (`ci.yml`, `differential` job) with the fixed seeds `1..5`;
   **nightly** (`differential-nightly.yml`) with a fresh random seed printed in
@@ -308,10 +336,11 @@ back to the current max age.
 
 When adding an input, an enum value, or a verdict:
 
-1. Update `verification-model.json` (`default_input`, `verdicts`, and at least
+1. Update `verification-model.json` (`default_input`, `domains`, `verdicts`,
+   `precedence`, then run `scripts/gen_verification_vectors.py`; and at least
    one case exercising each new value, which is also what puts a new enum
    value into the generator's domain) and bump `model_version` (section 6).
-2. Update `explain()` in `scripts/verification_model.py`, then mirror it in
+2. The reference interprets `precedence` directly. Mirror the change in
    `crates/lafiya-verification-model/src/lib.rs` (`Input`, `Verdict`,
    `Reason`, `evaluate`) and `packages/verifier-sdk/src/model.ts`
    (`ModelInput`, `MODEL_VERDICTS`, `ModelReason`, `evaluateModel`), and the
@@ -347,8 +376,7 @@ Checked agreement:
 
 Intentional divergences:
 
-- **D1 — dispute overlay.** The Rust crate implements model `1.0.0`, which has no
-  `disputed` input; `get_verification_state` reports `Disputed`, while
+- **D1 — dispute overlay.** `get_verification_state` reports `Disputed`, while
   `is_verified` ignores disputes. The test asserts `Disputed` iff the scenario
   is disputed, and agreement of `is_verified` with the dispute-free verdict.
 - **D2 — expiry and attester status.** `get_verification_state` reports

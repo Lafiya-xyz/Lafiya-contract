@@ -49,6 +49,7 @@ jobs:
               - 'rust-toolchain.toml'
               - '.config/nextest.toml'
               - 'docs/specs/verification-model.json'
+              - 'docs/specs/vectors/**'
               - '.github/workflows/ci.yml'
             indexer:
               - 'crates/lafiya-indexer/**'
@@ -547,6 +548,8 @@ jobs:
           python3 -m pip install -q pytest && python3 -m pytest -q -o addopts="" scripts/tests/test_check_mainnet_readiness.py scripts/tests/test_resource_headroom.py scripts/tests/test_ttl_keeper.py
       - name: Run the verification-model truth table
         run: python3 scripts/verification_model.py
+      - name: Check precedence vectors match the verification model
+        run: python3 scripts/gen_verification_vectors.py --check
 
   # Fraud-scoring calibration gate. Runs the seeded simulator on the reduced
   # dataset and fails if recall at the fixed FPR operating point drops below

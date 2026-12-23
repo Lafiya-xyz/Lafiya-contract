@@ -25,9 +25,14 @@ export async function run(sdk, runtime) {
     revoked: false,
     attester_status: "active",
     attested_in_compromise_window: false,
+    facility_untrusted: false,
     age_exceeds_policy: false,
     superseded: false,
     offline: false,
+    quorum_required: 1,
+    distinct_attesters: 1,
+    disputed: false,
+    status_list_state: "NotChecked",
   });
   assert(model.verdict === "Verified", "verification model");
   assert(typeof sdk.BindingsChainReader === "function", "bindings reader loads");

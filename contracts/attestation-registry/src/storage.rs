@@ -43,6 +43,13 @@ impl StorageKey for DataKey {
             | DataKey::RevokedThroughSequence(..)
             | DataKey::PreviousRecordHash(..)
             | DataKey::NextRecordHash(..)
+            | DataKey::BatchLeafRevoked(..)
+            | DataKey::BatchRevocationChunk(..)
+            | DataKey::Disputed(..)
+            | DataKey::DisputeCount(..)
+            | DataKey::DisputeNonce(..)
+            | DataKey::DisputeKeyOpen(..)
+            | DataKey::DisputeOpenedBy(..)
             | DataKey::AttesterCounterReceipt(..)
             | DataKey::AttesterCounterReceiptSeq(..) => Durability::Persistent,
             DataKey::RateWindow(..) => Durability::Temporary,
@@ -219,6 +226,20 @@ mod tests {
             DataKey::NextRecordHash(BytesN::from_array(env, &[7; 32])),
             DataKey::AttesterCounterReceipt(Address::generate(env), 1),
             DataKey::AttesterCounterReceiptSeq(Address::generate(env)),
+            DataKey::BatchLeafRevoked(Address::generate(env), BytesN::from_array(env, &[7; 32]), 0),
+            DataKey::BatchRevocationChunk(
+                Address::generate(env),
+                BytesN::from_array(env, &[7; 32]),
+                0,
+            ),
+            DataKey::Disputed(BytesN::from_array(env, &[7; 32]), Address::generate(env)),
+            DataKey::DisputeCount(BytesN::from_array(env, &[7; 32])),
+            DataKey::DisputeNonce(BytesN::from_array(env, &[7; 32]), 1),
+            DataKey::DisputeKeyOpen(
+                BytesN::from_array(env, &[7; 32]),
+                BytesN::from_array(env, &[7; 32]),
+            ),
+            DataKey::DisputeOpenedBy(BytesN::from_array(env, &[7; 32]), Address::generate(env)),
         ]
     }
 

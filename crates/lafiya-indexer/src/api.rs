@@ -869,7 +869,9 @@ impl RecordFacts {
 /// Map raw record facts onto the verification model and return the record
 /// state string. Precedence: revoked, disputed, verified, archived, pending.
 fn record_verdict(revoked: bool, disputed: bool, quorum_satisfied: bool, archived: bool) -> String {
-    use lafiya_verification_model::{evaluate, AttesterStatus, Input, ReadStatus, Verdict};
+    use lafiya_verification_model::{
+        evaluate, AttesterStatus, Input, ReadStatus, StatusListState, Verdict,
+    };
 
     let input = Input {
         network_matches: true,
@@ -879,9 +881,15 @@ fn record_verdict(revoked: bool, disputed: bool, quorum_satisfied: bool, archive
         revoked,
         attester_status: AttesterStatus::Active,
         attested_in_compromise_window: false,
+        facility_untrusted: false,
         age_exceeds_policy: archived,
         superseded: false,
         offline: false,
+        // Disputes and quorum are mapped onto the API's own states below.
+        quorum_required: 1,
+        distinct_attesters: 1,
+        disputed: false,
+        status_list_state: StatusListState::NotChecked,
     };
     let verdict = evaluate(&input).verdict;
     let state = match verdict {
