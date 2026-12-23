@@ -18,6 +18,7 @@ pub mod validate;
 
 pub use admin::Admin;
 pub use invariants::InvariantReport;
+pub use migration::{dry_run, migrate_step, MigrationState};
 pub use pausable::Pausable;
 pub use time::{Ledgers, Seconds, TimeBound};
 pub use ttl::{extend_instance_ttl, INSTANCE_BUMP_AMOUNT, INSTANCE_LIFETIME_THRESHOLD};
@@ -25,4 +26,3 @@ pub use validate::{bounded_ascii, bounded_bytes, region_code, ValidationError};
 
 // Re-export commonly used soroban types
 pub use soroban_sdk::{Address, Env};
-</｜｜DSML｜｜ parameter>

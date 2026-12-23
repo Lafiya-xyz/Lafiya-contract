@@ -24,6 +24,7 @@ pub fn register_lints(sess: &rustc_session::Session, store: &mut rustc_lint::Lin
         STORAGE_IN_LOOP,
         UNCHECKED_AMOUNT_ARITHMETIC,
         UNLIMITED_BUDGET_IN_TESTS,
+        RAW_EXTEND_TTL,
     ]);
     store.register_late_lint_pass(Box::new(|_| Box::new(LafiyaLints)));
 }
@@ -44,11 +45,16 @@ rustc_session::declare_lint! {
     /// `reset_unlimited()` outside an allowlisted file (benchmarks).
     pub UNLIMITED_BUDGET_IN_TESTS, Warn, "unlimited budget outside an allowlisted benchmark file"
 }
+rustc_session::declare_lint! {
+    /// Raw `extend_ttl` calls outside `lafiya-contract-common`.
+    pub RAW_EXTEND_TTL, Warn, "raw extend_ttl call outside lafiya-contract-common; use the TTL helpers in lafiya_contract_common::ttl"
+}
 rustc_session::declare_lint_pass!(LafiyaLints => [
     PERSISTENT_SET_WITHOUT_TTL,
     STORAGE_IN_LOOP,
     UNCHECKED_AMOUNT_ARITHMETIC,
-    UNLIMITED_BUDGET_IN_TESTS
+    UNLIMITED_BUDGET_IN_TESTS,
+    RAW_EXTEND_TTL
 ]);
 
 /// Files allowed to disable the budget (benchmarks). Matched as a path suffix.

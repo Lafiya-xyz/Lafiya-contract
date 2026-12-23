@@ -310,6 +310,50 @@
       "estimated_fee_stroops": 55000,
       "worst_case_scenario": "5-of-5 multisig signature verification"
     },
+    "__check_auth_16_ed25519": {
+      "cpu_instructions": 420000,
+      "memory_bytes": 32768,
+      "ledger_read_entries": 2,
+      "ledger_read_bytes": 1792,
+      "ledger_write_entries": 0,
+      "ledger_write_bytes": 0,
+      "events_size_bytes": 0,
+      "estimated_fee_stroops": 150000,
+      "worst_case_scenario": "16-of-16 multisig, all ed25519 signers, MAX_SIGNERS (16) signer table read plus 16 ed25519 verifications"
+    },
+    "__check_auth_16_secp256r1": {
+      "cpu_instructions": 1850000,
+      "memory_bytes": 65536,
+      "ledger_read_entries": 2,
+      "ledger_read_bytes": 1792,
+      "ledger_write_entries": 0,
+      "ledger_write_bytes": 0,
+      "events_size_bytes": 0,
+      "estimated_fee_stroops": 620000,
+      "worst_case_scenario": "16-of-16 multisig, all secp256r1 (passkey) signers, MAX_SIGNERS (16) signer table read plus 16 secp256r1 verifications"
+    },
+    "__check_auth_16_mixed": {
+      "cpu_instructions": 1150000,
+      "memory_bytes": 49152,
+      "ledger_read_entries": 2,
+      "ledger_read_bytes": 1792,
+      "ledger_write_entries": 0,
+      "ledger_write_bytes": 0,
+      "events_size_bytes": 0,
+      "estimated_fee_stroops": 390000,
+      "worst_case_scenario": "16-of-16 multisig, mixed key types (8 ed25519 + 8 secp256r1), MAX_SIGNERS (16) signer table read plus per-signer dispatch"
+    },
+    "__check_auth_16_secp256r1_with_registry_admin": {
+      "cpu_instructions": 2250000,
+      "memory_bytes": 81920,
+      "ledger_read_entries": 5,
+      "ledger_read_bytes": 2560,
+      "ledger_write_entries": 2,
+      "ledger_write_bytes": 256,
+      "events_size_bytes": 192,
+      "estimated_fee_stroops": 760000,
+      "worst_case_scenario": "16-of-16 all-passkey __check_auth combined with the heaviest attester-registry admin call (set_status_list_root at MAX_SEGMENTS) in the same transaction"
+    },
     "set_policy": {
       "cpu_instructions": 850000,
       "memory_bytes": 65536,
@@ -319,7 +363,18 @@
       "ledger_write_bytes": 1024,
       "events_size_bytes": 256,
       "estimated_fee_stroops": 180000,
-      "worst_case_scenario": "MAX_SIGNERS (10) signers, full role_requirements, exact subset satisfiability search plus single-point-of-failure analysis"
+      "worst_case_scenario": "MAX_SIGNERS (16) signers, full role_requirements, exact subset satisfiability search plus single-point-of-failure analysis"
+    },
+    "set_signers": {
+      "cpu_instructions": 120000,
+      "memory_bytes": 16384,
+      "ledger_read_entries": 2,
+      "ledger_read_bytes": 1024,
+      "ledger_write_entries": 1,
+      "ledger_write_bytes": 768,
+      "events_size_bytes": 192,
+      "estimated_fee_stroops": 48000,
+      "worst_case_scenario": "MAX_SIGNERS (16) signers with mixed key types, passkey signer cap and effective-threshold budget validation before write"
     }
   },
   "facility-registry": {
@@ -480,6 +535,6 @@
       "ledger_write_bytes": 66560,
       "events_size_bytes": 8192
     },
-    "notes": "Every entry point in this file must stay at least 30% below the network limits above. The CI budget regression gate (scripts/check-budgets) fails when any measured value exceeds limit * (1 - target_percent_below_network_limits / 100). Worst-case cross-contract scenarios (attest_with_scope, co_attest, add_co_attestation_worst_case) are measured with maximum co-attesters, maximum history, a populated rate window, facility scope, a session key, and probation enabled."
+    "notes": "Every entry point in this file must stay at least 30% below the network limits above. The CI budget regression gate (scripts/check-budgets) fails when any measured value exceeds limit * (1 - target_percent_below_network_limits / 100). Worst-case cross-contract scenarios (attest_with_scope, co_attest, add_co_attestation_worst_case) are measured with maximum co-attesters, maximum history, a populated rate window, facility scope, a session key, and probation enabled. The multisig-account __check_auth_* entries record the worst case at MAX_SIGNERS (16) for all-ed25519, all-secp256r1 and mixed key types, plus the all-passkey case combined with the heaviest attester-registry admin call; configurations whose combined cost would exceed the per-transaction instruction limit are rejected at set_signers."
   }
 }

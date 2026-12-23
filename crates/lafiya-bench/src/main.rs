@@ -34,6 +34,19 @@ const MAX_HISTORY: u32 = 50;
 /// worst-case rate-limited paths are measured.
 const RATE_WINDOW_FILL: u32 = 20;
 
+/// Maximum number of signers the multisig account accepts (`MAX_SIGNERS`).
+/// The signature-aggregation budget is measured at this worst-case size.
+const MAX_SIGNERS: u32 = 16;
+
+/// Signer-set compositions measured at `MAX_SIGNERS`: (label, passkey count).
+/// `None` means every signer is a passkey; `Some(n)` means `n` passkeys and
+/// the rest ed25519 keys.
+const AUTH_MIXES: &[(&str, Option<u32>)] = &[
+    ("all_ed25519", Some(0)),
+    ("mixed", Some(MAX_SIGNERS / 2)),
+    ("all_passkey", None),
+];
+
 #[derive(Parser, Debug)]
 #[command(
     name = "lafiya-bench",
@@ -605,6 +618,64 @@ fn attestation_registry_worst_case(dir: &Path, report: &mut Report) -> anyhow::R
     Ok(())
 }
 
+/// Worst-case signature aggregation at `MAX_SIGNERS`: measure `__check_auth`
+/// for all-ed25519, mixed and all-passkey signer sets, each combined with the
+/// heaviest registry admin call so the per-transaction instruction budget can
+/// be derived from the sum of the two.
+fn multisig_account_auth_budget(dir: &Path, report: &mut Report) -> anyhow::Result<()> {
+    let wasm = load(dir, report, "multisig-account")?;
+    let attesters = std::fs::read(dir.join("attester_registry.wasm"))?;
+
+    for &(label, passkeys) in AUTH_MIXES {
+        let passkey_count = passkeys.unwrap_or(MAX_SIGNERS).min(MAX_SIGNERS);
+        let key = format!(
+            "multisig-account/auth_budget/signers={MAX_SIGNERS}/passkeys={passkey_count}/{label}"
+        );
+        let env = new_env();
+        let mut signer_vals: Vec<Val> = Vec::new(&env);
+        for i in 0..MAX_SIGNERS {
+            let passkey = i < passkey_count;
+            signer_vals.push_back(signer_key(&env, passkey, (i as u8) + 1));
+        }
+        let account = deploy(
+            &env,
+            &wasm,
+            vec![&env, signer_vals.into_val(&env), MAX_SIGNERS.into_val(&env)],
+        );
+        let payload = client_data(&env, AUTH_CLIENT_DATA_LENS[0]);
+        let auth_args = vec![&env, payload, signer_vals.into_val(&env)];
+        report.measure(&env, &key, &account, "__check_auth", auth_args);
+    }
+
+    // Heaviest registry admin call, measured on its own so the worst-case
+    // transaction cost is the sum of this and the `__check_auth` metrics.
+    let env = new_env();
+    let admin = Address::generate(&env);
+    let registry = deploy(&env, &attesters, vec![&env, admin.into_val(&env)]);
+    grant_registrar(&env, &registry, &admin);
+    let fill: std::vec::Vec<(&Address, &str, Vec<Val>)> = (1..LOADED_ATTESTERS)
+        .map(|_| {
+            let args = vec![
+                &env,
+                admin.into_val(&env),
+                Address::generate(&env).into_val(&env),
+            ];
+            (&registry, "add_attester", args)
+        })
+        .collect();
+    if report.setup(&env, "multisig-account/auth_budget/registry_admin", &fill) {
+        let next = Address::generate(&env);
+        report.measure(
+            &env,
+            "multisig-account/auth_budget/registry_admin",
+            &registry,
+            "add_attester",
+            vec![&env, admin.into_val(&env), next.into_val(&env)],
+        );
+    }
+    Ok(())
+}
+
 fn multisig_account(dir: &Path, report: &mut Report) -> anyhow::Result<()> {
     let wasm = load(dir, report, "multisig-account")?;
     {
@@ -1055,6 +1126,7 @@ fn main() -> anyhow::Result<()> {
             attestation_registry_worst_case,
         ),
         ("multisig-account", multisig_account),
+        ("multisig-account-auth-budget", multisig_account_auth_budget),
         ("incentive-pool", incentive_pool),
         ("attester-registry-populated", attester_registry_populated),
         ("attester-registry-growth", attester_registry_growth),

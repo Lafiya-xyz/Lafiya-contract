@@ -6,10 +6,12 @@ import {
   addSignatureToCeremony,
   attachSignatures,
   buildAuthPayload,
+  buildIntent,
   createCeremony,
   finalizeCeremony,
   readCeremony,
   requiredSigners,
+  verifyIntent,
   writeCeremony,
 } from "../dist/index.js";
 import { fixtureEntry, randomKeypairs } from "./fixtures.js";
@@ -273,5 +275,53 @@ describe("ceremony files", () => {
 
   it("rejects a ceremony file with an unsupported version", () => {
     expect(() => readCeremony(JSON.stringify({ version: 2 }))).toThrow(/unsupported ceremony file version/);
+  });
+});
+
+describe("intent verification", () => {
+  function intentFor(entry, overrides = {}) {
+    return buildIntent(entry, {
+      networkPassphrase: NETWORK_PASSPHRASE,
+      validUntilLedger: VALID_UNTIL_LEDGER,
+      ...overrides,
+    });
+  }
+
+  it("accepts an intent whose displayed action matches the XDR payload hash", () => {
+    const entry = fixtureEntry();
+    const intent = intentFor(entry);
+    expect(() => verifyIntent(intent)).not.toThrow();
+    expect(Buffer.from(verifyIntent(intent)).toString("hex")).toBe(
+      Buffer.from(buildAuthPayload(entry, NETWORK_PASSPHRASE, VALID_UNTIL_LEDGER)).toString("hex"),
+    );
+  });
+
+  it("rejects an intent where the coordinator lies about the function name", () => {
+    const entry = fixtureEntry();
+    const intent = intentFor(entry);
+    const tampered = { ...intent, functionName: `${intent.functionName}_tampered` };
+    expect(() => verifyIntent(tampered)).toThrow(/intent/i);
+  });
+
+  it("rejects an intent where the coordinator lies about the arguments", () => {
+    const entry = fixtureEntry();
+    const intent = intentFor(entry);
+    const tampered = { ...intent, args: [...(intent.args ?? []), "forged-arg"] };
+    expect(() => verifyIntent(tampered)).toThrow(/intent/i);
+  });
+
+  it("rejects an intent whose entry XDR was swapped after the payload hash was computed", () => {
+    const entry = fixtureEntry({ nonce: 1 });
+    const other = fixtureEntry({ nonce: 2 });
+    const intent = intentFor(entry);
+    const tampered = { ...intent, entryXdr: other.toXDR("base64") };
+    expect(() => verifyIntent(tampered)).toThrow(/intent/i);
+  });
+
+  it("rejects an intent whose payload hash does not match the re-derived hash", () => {
+    const entry = fixtureEntry();
+    const intent = intentFor(entry);
+    const tampered = { ...intent, payloadHex: "00".repeat(32) };
+    expect(() => verifyIntent(tampered)).toThrow(/intent/i);
   });
 });

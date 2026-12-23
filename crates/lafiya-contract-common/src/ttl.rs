@@ -8,6 +8,24 @@ use soroban_sdk::Env;
 
 use crate::time::{Ledgers, Seconds};
 
+/// Config lifetime threshold in ledger seconds (~30 days).
+///
+/// Config entries are rarely written, so they are allowed to fall further
+/// behind before being refreshed than hot instance data.
+pub const CONFIG_LIFETIME_THRESHOLD_SECONDS: Seconds = Seconds::new(2_592_000);
+
+/// Config bump amount in ledger seconds (~90 days).
+pub const CONFIG_BUMP_AMOUNT_SECONDS: Seconds = Seconds::new(7_776_000);
+
+/// Retention window for superseded status-list epochs, in ledger seconds
+/// (~30 days). In-flight verifications that already read `root(epoch)` must
+/// still be able to fetch the matching segments.
+pub const STATUS_LIST_EPOCH_RETENTION_SECONDS: Seconds = Seconds::new(2_592_000);
+
+/// Minimum retention a caller may request for a superseded status-list epoch,
+/// in ledger seconds (~1 day).
+pub const MIN_STATUS_LIST_EPOCH_RETENTION_SECONDS: Seconds = Seconds::new(86_400);
+
 /// Declared ledger close-time assumption used when converting between
 /// [`Seconds`] and [`Ledgers`] for TTL policy. See
 /// `docs/architecture/storage-versioning.md` for the rationale.
@@ -45,9 +63,54 @@ pub const INSTANCE_BUMP_AMOUNT: u32 = INSTANCE_BUMP_AMOUNT_SECONDS.as_u32();
 /// reach, as a raw `u32` for Soroban storage APIs.
 pub const MAX_TTL_HORIZON: u32 = MAX_TTL_HORIZON_SECONDS.as_u32();
 
+/// Config lifetime threshold in ledger seconds, as a raw `u32` for Soroban
+/// storage APIs.
+pub const CONFIG_LIFETIME_THRESHOLD: u32 = CONFIG_LIFETIME_THRESHOLD_SECONDS.as_u32();
+
+/// Config bump amount in ledger seconds, as a raw `u32` for Soroban storage
+/// APIs.
+pub const CONFIG_BUMP_AMOUNT: u32 = CONFIG_BUMP_AMOUNT_SECONDS.as_u32();
+
+/// Retention window for superseded status-list epochs, as a raw `u32` for
+/// Soroban storage APIs.
+pub const STATUS_LIST_EPOCH_RETENTION: u32 = STATUS_LIST_EPOCH_RETENTION_SECONDS.as_u32();
+
+/// Minimum retention for a superseded status-list epoch, as a raw `u32` for
+/// Soroban storage APIs.
+pub const MIN_STATUS_LIST_EPOCH_RETENTION: u32 =
+    MIN_STATUS_LIST_EPOCH_RETENTION_SECONDS.as_u32();
+
 /// Minimum horizon (in ledger seconds) an extension request must reach.
 /// Requests below this are rejected rather than silently shortened.
 pub const MIN_TTL_HORIZON: u32 = INSTANCE_BUMP_AMOUNT;
+
+/// Convert a policy window expressed in [`Seconds`] into the ledger count used
+/// by Soroban storage APIs, applying [`TTL_SAFETY_FACTOR`] so the entry
+/// outlives its validity even if the ledger closes faster than
+/// [`TTL_CLOSE_TIME`].
+pub fn policy_ledgers(validity: Seconds) -> u32 {
+    ledgers_covering(validity).as_u32()
+}
+
+/// Clamp a bump amount (in ledgers) against the network's `max_entry_ttl`.
+///
+/// The network limit is read from the ledger's network configuration. When the
+/// requested bump exceeds it, the bump is reduced to the limit so the
+/// extension never fails at runtime. The result is never less than
+/// `threshold`, so a bump can never be shorter than the threshold it guards.
+pub fn clamp_to_network_max_entry_ttl(env: &Env, threshold: u32, bump: u32) -> u32 {
+    let max_entry_ttl = env.ledger().get().max_entry_ttl;
+    let capped = if bump > max_entry_ttl {
+        max_entry_ttl
+    } else {
+        bump
+    };
+    if capped < threshold {
+        threshold
+    } else {
+        capped
+    }
+}
 
 /// Convert a validity window in [`Seconds`] into the number of [`Ledgers`]
 /// that must be retained so the entry outlives its validity even if the
@@ -58,19 +121,30 @@ pub fn ledgers_covering(validity: Seconds) -> Ledgers {
 
 /// Extend the instance storage TTL if it falls below the threshold.
 /// Call this at the end of any state-changing operation.
+///
+/// The bump amount is clamped against the network's `max_entry_ttl` so the
+/// extension cannot fail if the network lowers its limit.
 pub fn extend_instance_ttl(env: &Env) {
+    let bump = clamp_to_network_max_entry_ttl(
+        env,
+        INSTANCE_LIFETIME_THRESHOLD,
+        INSTANCE_BUMP_AMOUNT,
+    );
     env.storage()
         .instance()
-        .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, bump);
 }
 
 /// Extend the TTL of a config entry that was moved out of the hot instance
 /// entry. Uses the long [`CONFIG_LIFETIME_THRESHOLD`] / [`CONFIG_BUMP_AMOUNT`]
 /// policy so rarely changing config is not rewritten on hot paths.
+///
+/// The bump amount is clamped against the network's `max_entry_ttl`.
 pub fn extend_config_ttl(env: &Env) {
+    let bump = clamp_to_network_max_entry_ttl(env, CONFIG_LIFETIME_THRESHOLD, CONFIG_BUMP_AMOUNT);
     env.storage()
         .instance()
-        .extend_ttl(CONFIG_LIFETIME_THRESHOLD, CONFIG_BUMP_AMOUNT);
+        .extend_ttl(CONFIG_LIFETIME_THRESHOLD, bump);
 }
 
 /// Extend a persistent config entry's TTL to the config horizon.
@@ -165,6 +239,12 @@ where
 {
     let current = env.storage().persistent().get_ttl(key);
     let target = bounded_extend_to(current, extend_to);
+    let max_entry_ttl = env.ledger().get().max_entry_ttl;
+    let target = if target > max_entry_ttl {
+        max_entry_ttl
+    } else {
+        target
+    };
     env.storage().persistent().extend_ttl(key, target, target);
     target
 }
@@ -324,5 +404,23 @@ mod tests {
         // The read-path helper only bumps once remaining TTL drops below the
         // instance lifetime threshold; verify the comparison boundary.
         assert!(INSTANCE_LIFETIME_THRESHOLD < MAX_TTL_HORIZON);
+    }
+
+    #[test]
+    fn config_and_status_list_policies_are_ordered() {
+        assert!(CONFIG_LIFETIME_THRESHOLD < CONFIG_BUMP_AMOUNT);
+        assert!(CONFIG_BUMP_AMOUNT <= MAX_TTL_HORIZON);
+        assert!(MIN_STATUS_LIST_EPOCH_RETENTION < STATUS_LIST_EPOCH_RETENTION);
+        assert!(STATUS_LIST_EPOCH_RETENTION <= MAX_TTL_HORIZON);
+    }
+
+    #[test]
+    fn policy_ledgers_applies_safety_factor() {
+        // A 1-day window must map to more ledgers than the nominal conversion
+        // because of the safety factor.
+        let nominal = Seconds::new(86_400).to_ledgers(TTL_CLOSE_TIME).as_u32();
+        let safe = policy_ledgers(Seconds::new(86_400));
+        assert!(safe > nominal);
+        assert_eq!(safe, nominal * TTL_SAFETY_FACTOR);
     }
 }

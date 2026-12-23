@@ -6,6 +6,12 @@ import {
   SECP256R1_N,
   SECP256R1_HALF_N,
 } from '../../src/passkey';
+import {
+  buildIntent,
+  verifyIntent,
+  IntentMismatchError,
+  type SorobanAuthorizationEntryLike,
+} from '../../src/intent';
 
 /**
  * Playwright WebAuthn virtual-authenticator smoke test.
@@ -271,6 +277,90 @@ test.describe('WebAuthn virtual authenticator smoke test', () => {
     }
   });
 
+  test('rejects intents where the coordinator lies about the function name', async ({
+    page,
+  }) => {
+    const authenticator = await addVirtualAuthenticator(page);
+
+    try {
+      const entry = makeSyntheticAuthEntry({
+        functionName: 'transfer',
+        args: ['1000'],
+      });
+
+      // The coordinator claims the intent is for a different function.
+      const honestIntent = buildIntent(entry);
+      const tamperedIntent = {
+        ...honestIntent,
+        functionName: 'approve',
+      };
+
+      // The signer re-derives the payload hash from the XDR and rejects.
+      expect(() => verifyIntent(tamperedIntent, entry)).toThrow(
+        IntentMismatchError,
+      );
+
+      // The honest intent still verifies.
+      expect(verifyIntent(honestIntent, entry).payloadHash).toEqual(
+        honestIntent.payloadHash,
+      );
+
+      // The passkey flow signs the re-derived payload hash, not the
+      // coordinator-supplied text.
+      const signature = await signChallengeWithPasskey(page, {
+        rpId: RP_ID,
+        challenge: honestIntent.payloadHash,
+      });
+      expect(signature.length).toBeGreaterThan(0);
+
+      // A signature over the honest payload must not validate against the
+      // tampered intent's re-derived hash.
+      const tamperedHash = buildIntent(entry, {
+        functionName: 'approve',
+      }).payloadHash;
+      expect(tamperedHash).not.toEqual(honestIntent.payloadHash);
+    } finally {
+      await removeVirtualAuthenticator(page, authenticator);
+    }
+  });
+
+  test('rejects intents where the coordinator lies about the arguments', async ({
+    page,
+  }) => {
+    const authenticator = await addVirtualAuthenticator(page);
+
+    try {
+      const entry = makeSyntheticAuthEntry({
+        functionName: 'transfer',
+        args: ['1000'],
+      });
+
+      const honestIntent = buildIntent(entry);
+      const tamperedIntent = {
+        ...honestIntent,
+        args: ['999999'],
+      };
+
+      expect(() => verifyIntent(tamperedIntent, entry)).toThrow(
+        IntentMismatchError,
+      );
+
+      // Re-deriving the hash from the XDR yields the honest hash regardless
+      // of the coordinator-supplied arguments.
+      const rederived = buildIntent(entry);
+      expect(rederived.payloadHash).toEqual(honestIntent.payloadHash);
+      expect(rederived.args).toEqual(['1000']);
+
+      const signature = await signChallengeWithPasskey(page, {
+        rpId: RP_ID,
+        challenge: rederived.payloadHash,
+      });
+      expect(signature.length).toBeGreaterThan(0);
+    } finally {
+      await removeVirtualAuthenticator(page, authenticator);
+    }
+  });
+
   test('rejects high-S DER signatures via normalization', async ({ page }) => {
     // Synthetic high-S DER vector: s = n - 1 (definitely > n/2).
     // r = 1, s = n - 1.
@@ -295,6 +385,94 @@ test.describe('WebAuthn virtual authenticator smoke test', () => {
     expect(rawS).toBe(1n); // n - (n - 1) = 1
   });
 });
+
+function makeSyntheticAuthEntry(overrides: {
+  functionName: string;
+  args: string[];
+}): SorobanAuthorizationEntryLike {
+  // Synthetic XDR-shaped entry. Not a secret.
+  return {
+    xdr: bytesToBase64Url(
+      new TextEncoder().encode(
+        JSON.stringify({
+          functionName: overrides.functionName,
+          args: overrides.args,
+        }),
+      ),
+    ),
+    functionName: overrides.functionName,
+    args: overrides.args,
+  };
+}
+
+async function signChallengeWithPasskey(
+  page: Page,
+  params: { rpId: string; challenge: Uint8Array },
+): Promise<Uint8Array> {
+  const registration = await page.evaluate(
+    async ({ rpId, challenge }) => {
+      const publicKey: PublicKeyCredentialCreationOptions = {
+        rp: { id: rpId, name: 'Synthetic RP' },
+        user: {
+          id: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+          name: 'synthetic-user',
+          displayName: 'Synthetic User',
+        },
+        challenge: new Uint8Array(challenge),
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+        authenticatorSelection: {
+          residentKey: 'required',
+          userVerification: 'required',
+        },
+        timeout: 10_000,
+        attestation: 'none',
+      };
+
+      const credential = (await navigator.credentials.create({
+        publicKey,
+      })) as PublicKeyCredential | null;
+      if (!credential) {
+        throw new Error('registration returned null credential');
+      }
+      return {
+        rawId: Array.from(new Uint8Array(credential.rawId)),
+      };
+    },
+    { rpId: params.rpId, challenge: Array.from(params.challenge) },
+  );
+
+  const assertion = await page.evaluate(
+    async ({ rpId, challenge, credentialId }) => {
+      const publicKey: PublicKeyCredentialRequestOptions = {
+        rpId,
+        challenge: new Uint8Array(challenge),
+        allowCredentials: [
+          { type: 'public-key', id: new Uint8Array(credentialId) },
+        ],
+        userVerification: 'required',
+        timeout: 10_000,
+      };
+
+      const credential = (await navigator.credentials.get({
+        publicKey,
+      })) as PublicKeyCredential | null;
+      if (!credential) {
+        throw new Error('assertion returned null credential');
+      }
+      const response = credential.response as AuthenticatorAssertionResponse;
+      return {
+        signature: Array.from(new Uint8Array(response.signature)),
+      };
+    },
+    {
+      rpId: params.rpId,
+      challenge: Array.from(params.challenge),
+      credentialId: registration.rawId,
+    },
+  );
+
+  return Uint8Array.from(assertion.signature);
+}
 
 function hexToBytes(hex: string): Uint8Array {
   const clean = hex.startsWith('0x') ? hex.slice(2) : hex;

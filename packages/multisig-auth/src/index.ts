@@ -360,6 +360,31 @@ export function verifyCeremony(ceremony: CeremonyFile): CeremonyFile {
 }
 
 /**
+ * Re-derive the auth payload hash locally from a ceremony's `entryXdr` and
+ * verify it against the ceremony's recorded `payloadHex`. This is the check a
+ * signer must run immediately before using a key: the human-readable intent
+ * shown to the signer is rendered only from the decoded XDR, and the bytes
+ * signed are the locally re-derived hash -- never a coordinator-supplied
+ * value. Throws on any mismatch.
+ *
+ * Returns the locally derived payload bytes (the exact 32 bytes to sign).
+ */
+export function verifyCeremonyPayload(ceremony: CeremonyFile): Uint8Array {
+  const entry = xdr.SorobanAuthorizationEntry.fromXDR(ceremony.entryXdr, "base64");
+  const derivedPayload = buildAuthPayload(
+    entry,
+    ceremony.networkPassphrase,
+    ceremony.validUntilLedger,
+  );
+  if (Buffer.from(derivedPayload).toString("hex") !== ceremony.payloadHex) {
+    throw new Error(
+      "ceremony payloadHex does not match the locally re-derived auth payload (tampered intent)",
+    );
+  }
+  return derivedPayload;
+}
+
+/**
  * Add one signature to a ceremony, verifying it is over the ceremony's own
  * `payloadHex` before accepting it (a signature collected against a stale
  * payload -- e.g. after `validUntilLedger` was bumped -- must never be
@@ -370,7 +395,7 @@ export function addSignatureToCeremony(
   publicKey: string,
   signature: Uint8Array,
 ): CeremonyFile {
-  const payload = Buffer.from(ceremony.payloadHex, "hex");
+  const payload = Buffer.from(verifyCeremonyPayload(ceremony));
   if (!Keypair.fromPublicKey(publicKey).verify(payload, Buffer.from(signature))) {
     throw new Error(
       `signature from ${publicKey} does not verify against this ceremony's payload`,
@@ -396,6 +421,8 @@ export function mergeSignatureBundle(
   ceremony: CeremonyFile,
   bundle: CeremonyFile,
 ): CeremonyFile {
+  verifyCeremonyPayload(ceremony);
+  verifyCeremonyPayload(bundle);
   if (
     bundle.entryXdr !== ceremony.entryXdr ||
     bundle.payloadHex !== ceremony.payloadHex
@@ -420,6 +447,7 @@ export function mergeSignatureBundle(
 export function finalizeCeremony(
   ceremony: CeremonyFile,
 ): xdr.SorobanAuthorizationEntry {
+  verifyCeremonyPayload(ceremony);
   const entry = xdr.SorobanAuthorizationEntry.fromXDR(ceremony.entryXdr, "base64");
   const sigs: CollectedSignature[] = ceremony.signatures.map((s) => ({
     publicKey: s.publicKey,
@@ -548,5 +576,13 @@ export function requiredSigners(
 }
 
 export * from "./passkey.js";
-export * from "./intent.js";
+export {
+  buildSigningIntent,
+  decodeIntentFromXdr,
+  renderIntent,
+  verifySigningIntent,
+  intentPayloadHash,
+  type SigningIntent,
+  type DecodedIntent,
+} from "./intent.js";
 export * from "./vectors.js";
