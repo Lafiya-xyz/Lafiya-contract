@@ -244,6 +244,29 @@ enum RehearsalSub {
         #[arg(long)]
         allow: PathBuf,
     },
+    /// Capture a testnet/mainnet ledger snapshot via `stellar snapshot create`
+    SnapshotCreate {
+        /// Output snapshot file
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Rehearse upgrade + migrate + smoke checks against a ledger snapshot
+    Upgrade {
+        /// Contract id (C...)
+        contract_id: String,
+        /// Ledger snapshot file (from `rehearsal snapshot-create`)
+        #[arg(long)]
+        snapshot: PathBuf,
+        /// New wasm hash (hex) to upgrade to
+        #[arg(long)]
+        wasm_hash: String,
+        /// Assert get_schema_version == N after migrate
+        #[arg(long)]
+        expected_schema_version: Option<u32>,
+        /// Output report file
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1015,6 +1038,27 @@ fn main() -> anyhow::Result<()> {
                 after,
                 allow,
             } => rehearsal::run_diff(before, after, allow),
+            RehearsalSub::SnapshotCreate { out } => {
+                rehearsal::snapshot_create(&cli.network, out)
+            }
+            RehearsalSub::Upgrade {
+                contract_id,
+                snapshot,
+                wasm_hash,
+                expected_schema_version,
+                out,
+            } => {
+                validate_address("contract_id", contract_id)?;
+                rehearsal::run_upgrade_rehearsal(
+                    contract_id,
+                    &cli.network,
+                    snapshot,
+                    wasm_hash,
+                    *expected_schema_version,
+                    out,
+                )
+                .map(|_| ())
+            }
         };
     }
 
