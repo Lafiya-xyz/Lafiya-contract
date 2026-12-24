@@ -18,51 +18,56 @@ described against `main`. Record the final value here:
 The on-chain contracts. Test files (`test.rs`, `*_test.rs`) are **not**
 in scope for findings, but auditors should read them as specifications.
 
-| Crate | Path | Code lines¹ | Total lines |
-|---|---|---|---|
-| `attester-registry` | `contracts/attester-registry/src/lib.rs` | 507 | 744 |
-| `attestation-registry` | `contracts/attestation-registry/src/lib.rs` | 339 | 498 |
-| `multisig-account` | `contracts/multisig-account/src/lib.rs` | 116 | 181 |
-| **Total** | | **962** | **1,423** |
+The table below was regenerated at the scoping commit (`5b3d687`). Line
+counts are total lines (`wc -l`); code-line counts are regenerated at freeze.
 
-¹ Non-blank, non-comment lines, as of the scoping commit. Regenerate at
-freeze with:
+| Crate | Files (total lines) | Total lines |
+|---|---|---|
+| `attester-registry` | `contracts/attester-registry/src/`: `lib.rs` (2763), `bond.rs` (793), `probation.rs` (624), `tiers.rs` (230), `storage.rs` (218), `enumeration_spike.rs` (216) | 4,844 |
+| `attestation-registry` | `contracts/attestation-registry/src/`: `lib.rs` (3564), `storage.rs` (301) | 3,865 |
+| `multisig-account` | `contracts/multisig-account/src/lib.rs` (1527) | 1,527 |
+| `incentive-pool` ⚠ confirm in scope | `contracts/incentive-pool/src/`: `lib.rs` (2496), `accounting.rs` (356) | 2,852 |
+| `facility-registry` ⚠ confirm in scope | `contracts/facility-registry/src/lib.rs` (886) | 886 |
+| **Total** | | **13,974** |
+
+⚠ `incentive-pool` and `facility-registry` are deployed contracts in this
+tree but were absent from the earlier scope. Scope owners must confirm or
+exclude them before the freeze; the table above assumes they are in scope.
+
+`enumeration_spike.rs` is a spike module in the tree. Confirm whether it is
+compiled into the audited Wasm before the freeze.
+
+Regenerate code-line counts at freeze with:
 
 ```bash
-tokei contracts/*/src/lib.rs          # or: cloc contracts/*/src/lib.rs
+tokei contracts/*/src            # or: cloc contracts/*/src
 ```
 
-### `attestation-registry` module layout
+### `attestation-registry` layout
 
-`contracts/attestation-registry/src/lib.rs` is a thin `#[contractimpl]`
-surface; the logic lives in cohesive modules. All of the following are in
-scope:
+Logic lives in `contracts/attestation-registry/src/lib.rs` (which holds the
+`#[contractimpl]` surface and the internal helpers) and `storage.rs`. Test
+files (`test.rs`, `*_test.rs`, `fuzz_test.rs`) are out of scope for
+findings. The interface, event, and storage snapshots under
+`scripts/conformance/snapshots` must match the built contract; drift is a
+finding.
 
-| Module | Path | Responsibility |
-|---|---|---|
-| Entry points | `contracts/attestation-registry/src/lib.rs` | `#[contractimpl]` surface only |
-| Admin | `contracts/attestation-registry/src/admin.rs` | Admin, roles, interface metadata, migrations |
-| Consent | `contracts/attestation-registry/src/consent.rs` | Consent grants and revocation |
-| Attestations | `contracts/attestation-registry/src/attest.rs` | Single attestations, versions, scope and coverage |
-| Batches | `contracts/attestation-registry/src/batch.rs` | Batch submission |
-| Quorum | `contracts/attestation-registry/src/quorum.rs` | Quorum attestations |
-| Disputes | `contracts/attestation-registry/src/dispute.rs` | Dispute lifecycle |
-| Status lists | `contracts/attestation-registry/src/status_list.rs` | Bitstring segments, epoch-versioned roots, monotonic revocation and `unrevoke` |
-| Rate limits | `contracts/attestation-registry/src/rate_limit.rs` | Per-caller rate limiting |
+### `attester-registry` session-key, bond, and consent surfaces
 
-The interface, event, and storage snapshots under
-`scripts/conformance/snapshots` must remain byte-identical across this
-layout; drift is a finding.
+In scope within `contracts/attester-registry/src/`:
 
-### `attester-registry` session-key surfaces
+- Session keys (`lib.rs`): `delegate_session_key`, `revoke_session_key`,
+  `revoke_all_sessions`, `list_sessions`, `SessionGeneration(attester)` and
+  the generation check in `is_session_valid` / `resolve_session`,
+  `MAX_SESSIONS_PER_ATTESTER` enforcement.
+- Bonds (`bond.rs`, [ADR 0018](../docs/adr/0018-attester-bond-and-slashing.md)):
+  `post_bond`, withdrawal, slashing, `sweep_slashed`, and `bond_reconcile`.
+- Probation and tiers (`probation.rs`, `tiers.rs`).
 
-In scope within `contracts/attester-registry/src/lib.rs`:
+In scope within `contracts/attestation-registry/src/lib.rs`:
 
-- `SessionGeneration(attester)` storage and the generation check in
-  `is_session_valid` / `resolve_session`.
-- Generation bumps on suspend, remove, rotate, and `revoke_all_sessions`
-  (O(1) mass invalidation of session keys).
-- `MAX_SESSIONS_PER_ATTESTER` enforcement and `list_sessions(attester)`.
+- Consent-token attestation (`attest_with_consent_token`,
+  `consent_token_digest`, `ConsentTokenUsed` replay marker, `consume_consent`).
 
 ### Source size budget
 

@@ -40,7 +40,6 @@ Test paths are relative to `contracts/<crate>/src/`.
 | INV-AR-12 | Probation exit is objective and permissionless: `try_promote(a)` succeeds only when the versioned policy criteria (attestations, tenure, zero upheld disputes, no revocations) are met, and emits `ProbationCompleted`. | `probation_test.rs::try_promote_succeeds_when_criteria_met`, `try_promote_fails_when_criteria_unmet`, `try_promote_is_permissionless`, `admin_can_extend_probation` |
 | INV-AR-13 | Promotion criteria are versioned in a policy struct; changing the policy version does not retroactively alter already-promoted attesters. | `probation_test.rs::policy_version_is_reported`, `promotion_uses_policy_at_promotion_time` |
 | INV-AR-14 | The probation promotion data flow is acyclic: counters are updated through narrow hooks or event-sourced receipts with no circular cross-contract calls. | documented call graph in `docs/specs/attester-probation.md`; `probation_test.rs::promotion_call_graph_has_no_cycles` |
-=======
 
 ## attestation-registry (INV-AT)
 
@@ -59,15 +58,6 @@ Test paths are relative to `contracts/<crate>/src/`.
 | INV-AT-11 | A record's quorum requirement is snapshotted at its first attestation; later policy changes do not alter its verdict until an explicit, event-emitting `reevaluate_record`. | `test.rs::quorum_policy_change_does_not_flip_existing_verdict` |
 | INV-AT-12 | `set_record_class` fails with `RecordClassLocked` once the record has any attestation or co-attestation. | `test.rs::set_record_class_rejected_once_attested` |
 | INV-AT-13 | Version chains: (1) at most one successor per hash; (2) acyclic; (3) a predecessor must be attested, active (not withdrawn) and not revoked at link time; (4) revoking or withdrawing a middle node leaves its successors' links and attestations unchanged, and verifiers walk lineage via the bounded `get_record_lineage`. | `test.rs::version_chain_has_no_forks_or_cycles_and_lineage_is_bounded`, `version_link_rejects_withdrawn_predecessor` |
-
-## incentive-pool (INV-IP)
-
-| ID | Invariant | Checked by |
-|---|---|---|
-| INV-IP-1 | Vesting grants vest linearly after the cliff; `claim_vested` pays exactly the vested-but-unclaimed amount, with rounding never overpaying. | `vesting_test.rs::linear_vesting_after_cliff`, `claim_pays_vested_unclaimed_only`, `rounding_never_overpays`; `fuzz_test.rs::vesting_claim_never_exceeds_vested` |
-| INV-IP-2 | On removal for cause, only the admin/guardian can `forfeit` the unvested remainder, which returns to the pool. | `vesting_test.rs::forfeit_returns_unvested_to_pool`, `forfeit_by_unauthorized_caller_fails` |
-| INV-IP-3 | Reserved liabilities include unvested and unclaimed grant amounts, so `withdraw` cannot drain them and solvency holds. | `vesting_test.rs::withdraw_cannot_drain_reserved_vesting`, `solvency_holds_with_vesting_grants`; `fuzz_test.rs::solvency_holds_with_vesting_over_any_op_sequence` |
-=======
 
 ## multisig-account (INV-MS)
 
