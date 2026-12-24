@@ -112,6 +112,12 @@ pub enum IngestError {
          {actual}; rollback to the common ancestor failed"
     )]
     Reorg { ledger: u32, expected: String, actual: String },
+    #[error(
+        "ledger hash continuity error at ledger {ledger}: expected prev_hash {expected}, \
+         RPC serves {actual}; ingestion halted until the provider is consistent or \
+         `lafiya-indexer rewind --to-ledger N` is run"
+    )]
+    Continuity { ledger: u32, expected: String, actual: String },
     #[error(transparent)]
     Rpc(#[from] RpcError),
     #[error(transparent)]
@@ -130,6 +136,7 @@ impl IngestError {
             Self::RetentionGap { .. }
                 | Self::NoStart
                 | Self::Archive(_)
+                | Self::Continuity { .. }
                 | Self::Store(StoreError::Decode(_))
         )
     }
@@ -162,7 +169,12 @@ pub struct Ingestor<S> {
     /// Detects dropped events from chain-position ordering
     /// `(ledger, tx_index, event_index)` rather than a shared sequence number.
     pub seq_tracker: Mutex<SeqTracker>,
+    /// Optional alert hook invoked on ledger-hash continuity errors.
+    pub alert_hook: Option<Arc<dyn Fn(u32, &str, &str) -> BoxFuture<'static, ()> + Send + Sync>>,
 }
+
+/// Boxed future alias used by the alert hook.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 impl<S: EventSource> Ingestor<S> {
     /// Fetch and apply one page of events.
@@ -244,7 +256,9 @@ impl<S: EventSource> Ingestor<S> {
         let next = store::checkpoint_after(&page.cursor, &page.events, resume);
         // `store::apply_page` decodes `AttesterStateChanged` into a full
         // post-state upsert of the attesters table (see `store::apply_event`),
-        // keeping the derived state in parity with contract storage.
+        // keeping the derived state in parity with contract storage. It also
+        // records each ingested ledger's hash atomically with the events and
+        // checkpoint so continuity checks survive restarts.
         let applied = store::apply_page(&self.pool, &page.events, &next).await?;
 
         self.metrics.events_total.inc_by(applied as u64);
@@ -290,7 +304,109 @@ impl<S: EventSource> Ingestor<S> {
             }
         }
 
+        // Verify that consecutive ledgers within the page chain via
+        // `prev_hash`. A provider that serves a forked or inconsistent history
+        // can return a page whose ledgers do not link up; that must halt
+        // ingestion rather than persist events from a divergent chain.
+        self.verify_page_continuity(&page).await?;
+
         Ok(Some(page))
+    }
+
+    /// Check `prev_hash` continuity across the distinct ledgers in a page and
+    /// against the stored hash of the ledger preceding the page's first ledger.
+    async fn verify_page_continuity(
+        &self,
+        page: &crate::rpc::EventPage,
+    ) -> Result<(), IngestError> {
+        // Collapse the page to one entry per ledger, preserving order.
+        let mut ledgers: Vec<(u32, &str, Option<&str>)> = Vec::new();
+        for event in &page.events {
+            let prev = event.prev_hash.as_deref();
+            match ledgers.last_mut() {
+                Some((ledger, hash, prev_hash)) if *ledger == event.ledger => {
+                    if *hash != event.ledger_hash || *prev_hash != prev {
+                        self.continuity_error(
+                            event.ledger,
+                            prev.unwrap_or("<none>"),
+                            prev.unwrap_or("<none>"),
+                        )
+                        .await?;
+                        return Err(IngestError::Continuity {
+                            ledger: event.ledger,
+                            expected: prev.unwrap_or("<none>").to_string(),
+                            actual: prev.unwrap_or("<none>").to_string(),
+                        });
+                    }
+                }
+                _ => ledgers.push((event.ledger, &event.ledger_hash, prev)),
+            }
+        }
+
+        // Link each ledger to the previous one via `prev_hash`.
+        for pair in ledgers.windows(2) {
+            let (prev_ledger, prev_hash, _) = pair[0];
+            let (ledger, _, prev_hash_of_next) = pair[1];
+            if let Some(prev) = prev_hash_of_next {
+                if prev != prev_hash {
+                    self.continuity_error(ledger, prev_hash, prev).await?;
+                    return Err(IngestError::Continuity {
+                        ledger,
+                        expected: prev_hash.to_string(),
+                        actual: prev.to_string(),
+                    });
+                }
+            } else if ledger == prev_ledger + 1 {
+                // A consecutive ledger without a `prev_hash` cannot be
+                // verified; treat it as a continuity error.
+                self.continuity_error(ledger, prev_hash, "<none>").await?;
+                return Err(IngestError::Continuity {
+                    ledger,
+                    expected: prev_hash.to_string(),
+                    actual: "<none>".to_string(),
+                });
+            }
+        }
+
+        // The first ledger's `prev_hash` must match the stored hash of the
+        // ledger immediately before it, when we have recorded one.
+        if let Some((first_ledger, _, first_prev)) = ledgers.first() {
+            if let Some(prev) = first_prev {
+                if let Some(stored) = store::ledger_hash(&self.pool, first_ledger - 1).await? {
+                    if stored != *prev {
+                        self.continuity_error(*first_ledger, &stored, prev).await?;
+                        return Err(IngestError::Continuity {
+                            ledger: *first_ledger,
+                            expected: stored,
+                            actual: prev.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Record a continuity error: bump the metric, log an alert, and notify
+    /// the configured alert hook.
+    async fn continuity_error(
+        &self,
+        ledger: u32,
+        expected: &str,
+        actual: &str,
+    ) -> Result<(), IngestError> {
+        self.metrics.continuity_errors_total.inc();
+        tracing::error!(
+            ledger,
+            expected,
+            actual,
+            "ledger hash continuity error; halting ingestion"
+        );
+        if let Some(hook) = &self.alert_hook {
+            hook(ledger, expected, actual).await;
+        }
+        Ok(())
     }
 
     /// Roll back derived tables to the common ancestor and record the reorg.
@@ -453,6 +569,17 @@ impl Pruner {
     }
 }
 
+/// Delete derived rows past `to_ledger` in a single transaction and reset the
+/// checkpoint to that ledger, so ingestion can resume from a known-good point.
+///
+/// This is the admin `rewind --to-ledger N` path: it removes events, ledger
+/// hashes, and derived state for ledgers greater than `to_ledger`, then sets
+/// the checkpoint to `to_ledger` with no cursor so the next step re-fetches
+/// from that ledger.
+pub async fn rewind(pool: &PgPool, to_ledger: u32) -> Result<u64, StoreError> {
+    store::rewind_to_ledger(pool, to_ledger).await
+}
+
 /// Load archived events (RPC `getEvents` event objects, one JSON per line)
 /// that precede everything already ingested.
 ///
@@ -521,6 +648,7 @@ mod tests {
             contract_id: contract.to_string(),
             ledger,
             ledger_hash: String::new(),
+            prev_hash: None,
             tx_index: Some(tx),
             event_index: Some(idx),
             topics: Vec::new(),

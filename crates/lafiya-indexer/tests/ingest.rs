@@ -559,3 +559,87 @@ async fn reorg_rolls_back_to_common_ancestor_and_reingests() {
     assert_eq!(statuses(&pool).await, before);
     assert_eq!(ingestor.metrics.reorg_detected_total(), 1);
 }
+
+#[tokio::test]
+async fn forked_history_is_detected_and_recovered_with_rewind() {
+    let Some(pool) = common::test_pool().await else {
+        return;
+    };
+    let source = MockSource::new(scenario(), 1, 110).with_hashes(1, 110);
+    let ingestor = ingestor(&pool, &source);
+    while !ingestor.step().await.unwrap().caught_up {}
+    assert_final_state(&pool).await;
+
+    // The provider fails over to a node whose history forks at ledger 105:
+    // R2 is never attested and A is removed earlier.
+    let forked = vec![
+        attester_event(100, "attester_added", 1),
+        attester_event(101, "attester_added", 2),
+        attester_event(102, "attester_suspended", 2),
+        attested(103, 0xaa, 1, 1_000),
+        revoked(104, 0xaa),
+        attester_event(105, "attester_removed", 1),
+        attester_event(106, "attester_added", 2),
+    ];
+    source.fork_from(105, forked);
+
+    // Ingestion halts on the continuity error and counts it.
+    let err = ingestor.step().await.unwrap_err();
+    assert!(matches!(err, IngestError::Reorg { .. }), "{err}");
+    assert!(err.is_fatal());
+    assert_eq!(ingestor.metrics.continuity_errors_total(), 1);
+
+    // The run loop stops instead of ingesting the forked history.
+    let err = ingestor.run(std::time::Duration::from_millis(1)).await;
+    assert!(matches!(err, IngestError::Reorg { .. }));
+
+    // An operator rewinds to the common ancestor (ledger 104).
+    let deleted = store::rewind_to_ledger(&pool, 104).await.unwrap();
+    assert!(deleted > 0, "rewind must delete derived rows past 104");
+
+    // Rows past the rewind point are gone; rows at or before it remain.
+    let raw: i64 = sqlx::query_scalar("SELECT count(*) FROM raw_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(raw, 5);
+    let hashes: Vec<i64> =
+        sqlx::query_scalar("SELECT ledger FROM ledger_hashes ORDER BY ledger")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(hashes, vec![100, 101, 102, 103, 104]);
+    let attestations: Vec<String> =
+        sqlx::query_scalar("SELECT record_hash FROM attestations ORDER BY event_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(attestations, vec!["aa".repeat(32)]);
+
+    // Re-ingestion from the fork succeeds and converges on the forked state.
+    let restarted = ingestor(&pool, &source);
+    while !restarted.step().await.unwrap().caught_up {}
+
+    let mut expected = vec![
+        (account(1).1, "removed".to_string()),
+        (account(2).1, "suspended".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(statuses(&pool).await, expected);
+    let attestations: Vec<String> =
+        sqlx::query_scalar("SELECT record_hash FROM attestations ORDER BY event_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(attestations, vec!["aa".repeat(32)]);
+    let hashes: Vec<(i64, String)> =
+        sqlx::query_as("SELECT ledger, ledger_hash FROM ledger_hashes ORDER BY ledger")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(hashes.len(), 7);
+    for (ledger, hash) in &hashes {
+        let fork = u8::from(*ledger >= 105);
+        assert_eq!(hash, &ledger_hash(*ledger as u32, fork));
+    }
+}

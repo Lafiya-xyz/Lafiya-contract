@@ -144,6 +144,18 @@ enum Commands {
         #[command(subcommand)]
         sub: TxSub,
     },
+    /// Verify that a deployed contract's Wasm matches a reproducible local build
+    VerifyWasm {
+        /// Deployed contract id (C...)
+        #[arg(long)]
+        contract: String,
+        /// Compare against this local Wasm file instead of rebuilding
+        #[arg(long)]
+        wasm: Option<PathBuf>,
+        /// Emit machine-readable JSON instead of text
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1018,6 +1030,28 @@ fn main() -> anyhow::Result<()> {
         };
     }
 
+    if let Commands::VerifyWasm {
+        contract,
+        wasm,
+        json,
+    } = &cli.command
+    {
+        validate_address("contract", contract)
+            .context("invalid --contract (expected a C... contract id)")?;
+        validate_network_name(&cli.network)
+            .map_err(|e| anyhow::anyhow!("invalid --network value: {e}"))?;
+        let resolved = resolve_network(
+            &cli.network,
+            cli.config.as_deref(),
+            |var| std::env::var(var).ok(),
+            &cli.overrides,
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+        let network_cfg = resolved.config.clone();
+        network_cfg.validate(&cli.network).map_err(|e| anyhow::anyhow!(e))?;
+        return verify_wasm(contract, wasm.as_deref(), &network_cfg, *json);
+    }
+
     if let Commands::Config {
         sub: ConfigSub::Schema,
     } = &cli.command
@@ -1130,6 +1164,7 @@ fn main() -> anyhow::Result<()> {
             }
         },
         Commands::Rehearsal { .. } => {} // handled above
+        Commands::VerifyWasm { .. } => {} // handled above
         Commands::Trust { .. } => {
             anyhow::bail!("`trust` is not available in this build")
         }
@@ -4365,6 +4400,59 @@ mod tests {
             Commands::Attestation {
                 sub: AttestationSub::Dispute { patient, .. },
             } => assert_eq!(patient, ATTESTER_ADDR),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_wasm_parses_contract_and_optional_wasm() {
+        let cli = Cli::try_parse_from([
+            "lafiya-cli",
+            "--network",
+            "testnet",
+            "verify-wasm",
+            "--contract",
+            "CBCRV4OYENAUXO2OXWU3JMKDXD7NGVLGXSHOXC55P7XUSHM2MD6JTFZA",
+            "--wasm",
+            "target/contract.wasm",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::VerifyWasm {
+                contract,
+                wasm,
+                json,
+            } => {
+                assert_eq!(
+                    contract,
+                    "CBCRV4OYENAUXO2OXWU3JMKDXD7NGVLGXSHOXC55P7XUSHM2MD6JTFZA"
+                );
+                assert_eq!(wasm, Some(PathBuf::from("target/contract.wasm")));
+                assert!(!json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_wasm_missing_contract_names_the_argument() {
+        let err = Cli::try_parse_from(["lafiya-cli", "verify-wasm"])
+            .expect_err("expected a missing required argument error");
+        let message = err.to_string();
+        assert!(
+            message.to_uppercase().contains("CONTRACT"),
+            "expected error to name the missing `--contract` argument, got: {message}"
+        );
+    }
+
+    #[test]
+    fn verify_wasm_rejects_malformed_contract_id() {
+        let err = Cli::try_parse_from(["lafiya-cli", "verify-wasm", "--contract", "not-a-contract"])
+            .expect("clap should accept the string; validation happens later");
+        match err.command {
+            Commands::VerifyWasm { contract, .. } => {
+                assert!(validate_address("contract", &contract).is_err());
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }

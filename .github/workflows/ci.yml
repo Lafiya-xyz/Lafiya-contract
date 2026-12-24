@@ -174,8 +174,28 @@ jobs:
             lints/target
           key: dylint-${{ hashFiles('lints/Cargo.lock', 'lints/rust-toolchain') }}
       - run: cargo install cargo-dylint dylint-link --locked
+      # Runs the lint crate's unit tests and the UI fixtures under lints/ui
+      # (positive fixtures must emit the lint, negative ones must not).
       - run: cargo test --manifest-path lints/Cargo.toml
       - run: cargo dylint --path lints --all -- --workspace --all-targets
+
+  # Semgrep rules for Soroban anti-patterns (missing require_auth, narrowing
+  # `as` casts, instance() storage key confusion). The rule test suite runs
+  # against .semgrep/soroban.rs fixtures; the scan fails on any new finding
+  # that is not allowlisted inline with a `semgrep-allow` reason comment.
+  semgrep:
+    name: Semgrep (Soroban anti-patterns)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-python
+      - name: Install semgrep
+        run: python -m pip install --upgrade "semgrep>=1.90,<2"
+      - name: Rule tests (positive + negative fixtures)
+        run: semgrep --test --config .semgrep/soroban.yml .semgrep/soroban.rs
+      - name: Scan contracts
+        run: semgrep scan --config .semgrep/soroban.yml --error --metrics=off contracts/
+=======
 
   # The Rust half of these vectors runs with the workspace tests
   # (crates/lafiya-commitment); this job checks the TypeScript and Python
