@@ -15,6 +15,7 @@
  * `readCeremony`/`writeCeremony` below).
  */
 import { Buffer } from "buffer";
+export * from "./proposal.js";
 import { Keypair, StrKey, hash, nativeToScVal, xdr } from "@stellar/stellar-sdk";
 
 /**
