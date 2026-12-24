@@ -12,6 +12,7 @@ mod audit;
 mod auth_decode;
 mod logging;
 mod signer;
+mod native;
 mod submit;
 
 use anyhow::Context;
@@ -68,6 +69,22 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Append a transaction signature to a reviewed base64 Stellar envelope.
+    SignEnvelope {
+        #[arg(long)]
+        identity: String,
+        #[arg(long)]
+        network_passphrase: String,
+        #[arg(long)]
+        via_stellar_cli: bool,
+        xdr: String,
+    },
+    /// Sign a reviewed, network-bound transaction or Soroban auth digest (hex).
+    SignDigest {
+        #[arg(long)]
+        identity: String,
+        digest: String,
+    },
     /// Verify published trust data (SEP-1 stellar.toml)
     Trust {
         #[command(subcommand)]
@@ -991,6 +1008,31 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let _log_guard = logging::init(cli.log_format, cli.verbose);
 
+    if let Commands::SignEnvelope { identity, network_passphrase, via_stellar_cli, xdr } = &cli.command {
+        if *via_stellar_cli {
+            let status = std::process::Command::new("stellar")
+                .args(["tx", "sign", "--sign-with-key", identity, "--network-passphrase", network_passphrase, xdr])
+                .status()?;
+            anyhow::ensure!(status.success(), "stellar tx sign failed");
+        } else {
+            let key = native::load(identity).map_err(anyhow::Error::msg)?;
+            println!("{}", native::sign_envelope(&key, network_passphrase, xdr)?);
+        }
+        return Ok(());
+    }
+
+    if let Commands::SignDigest { identity, digest } = &cli.command {
+        use signer::Signer;
+        let mut hash = [0u8; 32];
+        hex::decode_to_slice(digest, &mut hash).context("expected 32-byte hex digest")?;
+        let result = signer::LocalSigner::new(identity.as_str()).sign(&hash)?;
+        println!("{}", serde_json::json!({
+            "public_key": hex::encode(result.public_key),
+            "signature": hex::encode(result.signature),
+        }));
+        return Ok(());
+    }
+
     // `audit show` / `audit verify-log` are local and need no network config.
     // `audit export` / `audit verify` need the resolved network + RPC, so they
     // fall through to the main dispatch below.
@@ -1079,6 +1121,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     match cli.command {
+        Commands::SignEnvelope { .. } | Commands::SignDigest { .. } => unreachable!("handled offline above"),
         Commands::Audit { sub } => match sub {
             AuditSub::Show | AuditSub::VerifyLog => {} // handled above
             AuditSub::Export {

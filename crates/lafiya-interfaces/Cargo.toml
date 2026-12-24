@@ -1,0 +1,8 @@
+[package]
+name = "lafiya-interfaces"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+[dependencies]
+soroban-sdk = { workspace = true }
