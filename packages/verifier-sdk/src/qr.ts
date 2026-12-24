@@ -75,6 +75,30 @@ export interface FreshnessOptions {
   clockSkewSeconds?: bigint;
 }
 
+/**
+ * Optional COSE_Sign1 envelope over the v1 payload (qr-payload-v2).
+ *
+ *   lafiya:v2?payload=<base64url(v1 payload)>&sig=<base64url(COSE_Sign1)>
+ *
+ * The COSE_Sign1 structure is a CBOR array of four elements
+ * `[protected, unprotected, payload, signature]` where `protected` is the
+ * bstr-wrapped CBOR map `{1: -8}` (ES256) and `payload` is the exact v1
+ * payload bytes. Verification is done by the caller against a cached
+ * attester snapshot; v1 cards (`lafiya:v1?...`) still decode unchanged.
+ */
+export interface SignedQrEnvelope {
+  /** The decoded v1 payload carried inside the envelope. */
+  payload: QrPayload;
+  /** Raw v1 payload bytes that were signed. */
+  signedBytes: Uint8Array;
+  /** COSE_Sign1 signature bytes (64-byte ES256 r||s). */
+  signature: Uint8Array;
+  /** COSE algorithm id from the protected header (e.g. -8 for ES256). */
+  algorithm: number;
+  /** Attester public key id (hex) claimed by the envelope, when present. */
+  keyId?: string;
+}
+
 export class QrPayloadError extends Error {
   constructor(message: string) {
     super(message);

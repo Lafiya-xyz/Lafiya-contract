@@ -125,6 +125,26 @@ pub fn decode_exact(data: &[u8]) -> Result<CborValue, CborError> {
     Ok(value)
 }
 
+/// Decode exactly one CBOR value and enforce RFC 8949 §4.2 canonical encoding.
+///
+/// This is the entry point for signature-relevant data: it rejects any
+/// non-canonical integer/length encoding (e.g. `0x18 0x01` for `1`), any
+/// non-canonical simple value, and any map whose keys are not in the
+/// canonical (ascending, bytewise) order. Because the encoder in this module
+/// always emits canonical form, a value that round-trips through
+/// `encode_value` must decode identically here.
+pub fn decode_exact_canonical(data: &[u8]) -> Result<CborValue, CborError> {
+    let value = decode_exact(data)?;
+    let mut reencoded = Vec::new();
+    encode_value(&value, &mut reencoded);
+    if reencoded != data {
+        return Err(CborError(
+            "non-canonical CBOR encoding (RFC 8949 §4.2)".into(),
+        ));
+    }
+    Ok(value)
+}
+
 fn decode_value_at_depth(data: &[u8], depth: usize) -> Result<(CborValue, &[u8]), CborError> {
     if depth > MAX_DEPTH {
         return Err(CborError(format!(
@@ -217,6 +237,7 @@ fn decode_value_at_depth(data: &[u8], depth: usize) -> Result<(CborValue, &[u8])
                 )));
             }
             let mut entries: Vec<(u64, CborValue)> = Vec::with_capacity(count as usize);
+            let mut prev_key: Option<u64> = None;
             for _ in 0..count {
                 let (key_val, r) = decode_value_at_depth(rest, depth + 1)?;
                 let key = match key_val {
@@ -227,6 +248,16 @@ fn decode_value_at_depth(data: &[u8], depth: usize) -> Result<(CborValue, &[u8])
                         )))
                     }
                 };
+                // RFC 8949 §4.2: map keys must be in canonical (ascending)
+                // order, with no duplicates.
+                if let Some(prev) = prev_key {
+                    if key <= prev {
+                        return Err(CborError(format!(
+                            "non-canonical CBOR map key order: {key} after {prev}"
+                        )));
+                    }
+                }
+                prev_key = Some(key);
                 let (val, r2) = decode_value_at_depth(r, depth + 1)?;
                 entries.push((key, val));
                 rest = r2;
@@ -260,42 +291,60 @@ fn decode_uint_additional<'a>(
     additional: u8,
     data: &'a [u8],
 ) -> Result<(u64, &'a [u8]), CborError> {
-    match additional {
-        0..=23 => Ok((additional as u64, data)),
+    let (n, rest) = match additional {
+        0..=23 => (additional as u64, data),
         24 => {
             if data.is_empty() {
                 return Err(CborError("truncated: need 1 byte for uint8".into()));
             }
-            Ok((data[0] as u64, &data[1..]))
+            (data[0] as u64, &data[1..])
         }
         25 => {
             if data.len() < 2 {
                 return Err(CborError("truncated: need 2 bytes for uint16".into()));
             }
-            let n = u16::from_be_bytes([data[0], data[1]]) as u64;
-            Ok((n, &data[2..]))
+            (u16::from_be_bytes([data[0], data[1]]) as u64, &data[2..])
         }
         26 => {
             if data.len() < 4 {
                 return Err(CborError("truncated: need 4 bytes for uint32".into()));
             }
-            let n = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as u64;
-            Ok((n, &data[4..]))
+            (
+                u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as u64,
+                &data[4..],
+            )
         }
         27 => {
             if data.len() < 8 {
                 return Err(CborError("truncated: need 8 bytes for uint64".into()));
             }
-            let n = u64::from_be_bytes([
-                data[0], data[1], data[2], data[3],
-                data[4], data[5], data[6], data[7],
-            ]);
-            Ok((n, &data[8..]))
+            (
+                u64::from_be_bytes([
+                    data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+                ]),
+                &data[8..],
+            )
         }
-        _ => Err(CborError(format!(
-            "unsupported CBOR additional value: {additional}"
-        ))),
+        _ => {
+            return Err(CborError(format!(
+                "unsupported CBOR additional value: {additional}"
+            )))
+        }
+    };
+    // RFC 8949 §4.2: the shortest possible argument encoding must be used.
+    let minimal = match n {
+        0..=23 => 0,
+        24..=0xff => 24,
+        0x100..=0xffff => 25,
+        0x1_0000..=0xffff_ffff => 26,
+        _ => 27,
+    };
+    if additional != minimal {
+        return Err(CborError(format!(
+            "non-canonical CBOR argument encoding: additional={additional} for value {n}"
+        )));
     }
+    Ok((n, rest))
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +494,58 @@ mod tests {
         let mut buf = Vec::new();
         encode_type_len(1, u64::MAX, &mut buf);
         assert!(decode_value(&buf).is_err());
+    }
+
+    #[test]
+    fn rejects_non_canonical_uint_encoding() {
+        // 0x18 0x01 encodes 1 in two bytes; canonical form is 0x01.
+        assert!(decode_value(&[0x18, 0x01]).is_err());
+        // 0x19 0x00 0x18 encodes 24 in three bytes; canonical form is 0x18 0x18.
+        assert!(decode_value(&[0x19, 0x00, 0x18]).is_err());
+        // 0x1a 0x00 0x00 0x01 0x00 encodes 256 in five bytes.
+        assert!(decode_value(&[0x1a, 0x00, 0x00, 0x01, 0x00]).is_err());
+        // 0x1b 0x00..0x01 encodes 1 in nine bytes.
+        assert!(decode_value(&[0x1b, 0, 0, 0, 0, 0, 0, 0, 1]).is_err());
+    }
+
+    #[test]
+    fn rejects_non_canonical_length_encoding() {
+        // Byte string of length 1 encoded with the 1-byte length form.
+        assert!(decode_value(&[0x58, 0x01, 0xaa]).is_err());
+        // Text string of length 1 encoded with the 1-byte length form.
+        assert!(decode_value(&[0x78, 0x01, b'a']).is_err());
+        // Array of length 1 encoded with the 1-byte length form.
+        assert!(decode_value(&[0x98, 0x01, 0x00]).is_err());
+    }
+
+    #[test]
+    fn rejects_non_canonical_map_key_order() {
+        // Keys 2 then 1: out of order.
+        assert!(decode_value(&[0xa2, 0x02, 0x00, 0x01, 0x00]).is_err());
+        // Duplicate key 1.
+        assert!(decode_value(&[0xa2, 0x01, 0x00, 0x01, 0x00]).is_err());
+        // Canonical order (1 then 2) is accepted.
+        assert!(decode_value(&[0xa2, 0x01, 0x00, 0x02, 0x00]).is_ok());
+    }
+
+    #[test]
+    fn decode_exact_canonical_accepts_encoder_output() {
+        let v = CborValue::Map(vec![
+            (1, CborValue::Uint(42)),
+            (2, CborValue::Text("test".into())),
+            (3, CborValue::Array(vec![CborValue::Bool(true)])),
+        ]);
+        let mut buf = Vec::new();
+        encode_value(&v, &mut buf);
+        assert_eq!(decode_exact_canonical(&buf).unwrap(), v);
+    }
+
+    #[test]
+    fn decode_exact_canonical_rejects_non_canonical() {
+        // Non-canonical uint 1.
+        assert!(decode_exact_canonical(&[0x18, 0x01]).is_err());
+        // Non-canonical map key order.
+        assert!(decode_exact_canonical(&[0xa2, 0x02, 0x00, 0x01, 0x00]).is_err());
     }
 
     #[test]

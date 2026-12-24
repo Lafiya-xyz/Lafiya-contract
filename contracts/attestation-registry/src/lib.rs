@@ -203,6 +203,34 @@ pub const FEATURES: [&str; 11] = [
     "scope",
 ];
 
+/// Maximum number of history entries returned by a single
+/// `get_attestation_history_page` call. Derived from the read budget: each
+/// entry costs one persistent read, and the history ring holds at most
+/// `MAX_HISTORY` entries.
+pub const MAX_HISTORY_PAGE: u32 = 10;
+
+/// Sort order for paginated history reads.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Order {
+    /// Oldest entry first.
+    Ascending,
+    /// Newest entry first.
+    Descending,
+}
+
+/// One page of attestation history returned by
+/// `get_attestation_history_page`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Page {
+    /// Entries in the requested order.
+    pub items: Vec<Attestation>,
+    /// Cursor to pass as `start_seq` for the next page, or `None` when the
+    /// history is exhausted.
+    pub next: Option<u64>,
+}
+
 /// Interface and capability metadata returned by `get_interface`, so
 /// clients can negotiate features with one call instead of probing.
 #[contracttype]
@@ -2656,11 +2684,99 @@ impl AttestationRegistry {
     /// Look up the retained attestation history for `record_hash`, including
     /// withdrawn and revoked entries, ordered by the first submission of each
     /// retained attester slot. Callable by anyone.
+    ///
+    /// Deprecated: use `get_attestation_history_page` instead. Kept as a
+    /// shim for one interface minor version.
     pub fn get_attestation_history(env: Env, record_hash: BytesN<32>) -> Vec<Attestation> {
         match Self::load_history(&env, &record_hash) {
             Some(ring) => Self::ring_to_vec(&env, &ring),
             None => Vec::new(&env),
         }
+    }
+
+    /// Paginated, bounded variant of `get_attestation_history`.
+    ///
+    /// Returns at most `min(limit, MAX_HISTORY_PAGE)` entries starting at
+    /// sequence `start_seq` (defaults to the oldest retained slot), in the
+    /// requested `order`. `Page::next` is the sequence to pass as `start_seq`
+    /// for the following page, or `None` when the history is exhausted.
+    /// Callable by anyone.
+    pub fn get_attestation_history_page(
+        env: Env,
+        record_hash: BytesN<32>,
+        start_seq: Option<u64>,
+        limit: u32,
+        order: Order,
+    ) -> Page {
+        let mut items = Vec::new(&env);
+        let Some(ring) = Self::load_history(&env, &record_hash) else {
+            return Page { items, next: None };
+        };
+        let sequence: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AttestationSequence(record_hash.clone()))
+            .unwrap_or(0);
+        let first = Self::history_start(sequence);
+        let cap = MAX_HISTORY as u32;
+        let take = limit.min(MAX_HISTORY_PAGE).min(ring.len);
+        if take == 0 || ring.len == 0 {
+            return Page { items, next: None };
+        }
+        // Logical index of the first entry to return, oldest-first.
+        let start_index: u32 = match start_seq {
+            None => 0,
+            Some(seq) => {
+                if seq <= first {
+                    0
+                } else {
+                    let offset = seq - first;
+                    if offset >= ring.len as u64 {
+                        return Page { items, next: None };
+                    }
+                    offset as u32
+                }
+            }
+        };
+        let mut next = None;
+        match order {
+            Order::Ascending => {
+                let end = (start_index + take).min(ring.len);
+                for i in start_index..end {
+                    let idx = (ring.head + i) % cap;
+                    if let Some(attestation) = ring.entries.get(idx) {
+                        items.push_back(attestation);
+                    }
+                }
+                if end < ring.len {
+                    next = Some(first + end as u64);
+                }
+            }
+            Order::Descending => {
+                // Walk backwards from the newest entry at or before
+                // `start_index` (inclusive when a cursor is supplied).
+                let mut cursor = match start_seq {
+                    None => ring.len - 1,
+                    Some(_) => start_index.min(ring.len - 1),
+                };
+                let mut taken = 0u32;
+                loop {
+                    let idx = (ring.head + cursor) % cap;
+                    if let Some(attestation) = ring.entries.get(idx) {
+                        items.push_back(attestation);
+                    }
+                    taken += 1;
+                    if taken >= take || cursor == 0 {
+                        break;
+                    }
+                    cursor -= 1;
+                }
+                if cursor > 0 {
+                    next = Some(first + cursor as u64);
+                }
+            }
+        }
+        Page { items, next }
     }
 
     /// Look up the retained attestation history with expiry status for each
