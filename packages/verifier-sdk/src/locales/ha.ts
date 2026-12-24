@@ -77,4 +77,28 @@ export const catalog: LocaleCatalog = {
     action: "Za ka iya amfani da waɗannan bayanan.",
     provenance: p,
   },
+  archived: {
+    title: "An ajiye katin",
+    guidance: "An ajiye waɗannan bayanan saboda lokacinsu ya wuce. Ba a iya amfani da su ba tukuna.",
+    action: "Kada a yi amfani da su. Tambayi mara lafiyan kai tsaye.",
+    provenance: p,
+  },
+  facility_untrusted: {
+    title: "Ba a amince da asibitin ba",
+    guidance: "An kashe asibitin da ya sa hannu saboda zamba. Ba a amince da waɗannan bayanan ba.",
+    action: "Kada a yi amfani da su. Tambayi mara lafiyan kai tsaye.",
+    provenance: p,
+  },
+  disputed: {
+    title: "Ana jayayya da katin",
+    guidance: "Akwai jayayya kan waɗannan bayanan. Ba a tabbatar da su ba.",
+    action: "Kada a yi amfani da su. Tambayi mara lafiyan kai tsaye.",
+    provenance: p,
+  },
+  quorum_not_met: {
+    title: "Ba a sami isassun shaida ba",
+    guidance: "Ba a sami isassun masu tabbatarwa don tabbatar da waɗannan bayanan ba.",
+    action: "Sake gwadawa. Idan bai yi ba, tambayi mara lafiyan kai tsaye.",
+    provenance: p,
+  },
 };

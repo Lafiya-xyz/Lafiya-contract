@@ -1,4 +1,4 @@
-.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env
+.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env bindings bindings-check
 
 # Crates that are workspace members but not part of the contract wasm build.
 INDEXER_CRATE ?= lafiya-indexer
@@ -71,10 +71,18 @@ test-integration: wasm-contracts
 
 check: fmt-check lint test test-indexer test-qr wasm-contracts deny
 
-bindings: wasm
-	stellar contract bindings typescript --wasm target/wasm32v1-none/release/attester_registry.wasm --output-dir bindings/attester-registry --overwrite
-	stellar contract bindings typescript --wasm target/wasm32v1-none/release/attestation_registry.wasm --output-dir bindings/attestation-registry --overwrite
-	stellar contract bindings typescript --wasm target/wasm32v1-none/release/multisig_account.wasm --output-dir bindings/multisig-account --overwrite
+# Regenerates the committed TypeScript bindings for every contract from its
+# built Wasm. `make bindings-check` regenerates and fails on any drift (CI).
+BINDINGS_CONTRACTS ?= attester-registry attestation-registry multisig-account incentive-pool facility-registry
+
+bindings: wasm-contracts
+	@set -e; for c in $(BINDINGS_CONTRACTS); do \
+		wasm=target/wasm32v1-none/release/$$(echo $$c | tr '-' '_').wasm; \
+		stellar contract bindings typescript --wasm $$wasm --output-dir bindings/$$c --overwrite; \
+	done
+
+bindings-check: bindings
+	git diff --exit-code bindings/
 
 conformance: wasm-contracts
 	python3 scripts/conformance/check_snapshot.py
