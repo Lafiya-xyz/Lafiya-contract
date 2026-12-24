@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **verifier-sdk: on-chain quorum is authoritative (#921).** `ChainReader` gains an
+  optional `getQuorumStatus` returning the contract's `QuorumStatus` (`count`,
+  `required`, `satisfied`, `policyVersion`); the verifier maps `count` to
+  `quorum.distinctAttesters`. Fixes a stray merge marker in `quorum.ts` that broke
+  the module. Docs state which quorum check is authoritative.
+
 - **attestation-registry: bounded, snapshotted attestation expiry (#669, #670).**
   `consent_attestation` rejects `attestation_expires_at > now +
   max_attestation_age` with `InvalidAttestationExpiry`. `attest` stores

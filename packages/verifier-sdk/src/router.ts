@@ -13,7 +13,7 @@ export interface RouterState {
   entries: Record<string, RouterEntry>;
 }
 
-/** Reads the optional stable-address router (docs/adr/0018-stable-address-registry-router.md). */
+/** Reads the optional stable-address router (docs/adr/0033-stable-address-registry-router.md). */
 export interface RouterReader {
   getState(routerId: string): Promise<RouterState>;
 }

@@ -1,5 +1,5 @@
 /**
- * W3C Verifiable Credential verification against on-chain state (ADR-0012,
+ * W3C Verifiable Credential verification against on-chain state (ADR-0022,
  * ADR-0013). `verifyCredential` checks, in order:
  *
  * 1. shape — `@context`, `type`, `issuer`, `credentialSubject`, `proof`;
@@ -46,7 +46,7 @@ export interface VcResult {
   recordCommitment?: string;
 }
 
-/** A W3C VC as exported by the attestation registry (ADR-0012). */
+/** A W3C VC as exported by the attestation registry (ADR-0022). */
 export interface VerifiableCredential {
   "@context": string[] | string;
   type: string[] | string;

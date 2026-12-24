@@ -23,7 +23,7 @@ hard commitment.
 | **CLI** (`lafiya-cli`, `scripts/*.sh`) | SemVer of the `lafiya-cli` crate | Removing or renaming a subcommand or flag; changing output formats that scripts parse | At least **1 minor release** with the old spelling still working and printing a deprecation warning to stderr | `--help` text, stderr warnings, `CHANGELOG.md` |
 | **Native library crates** (`lafiya-commitment`, `lafiya-config`, `lafiya-fraud-scoring`) | Each crate's own `Cargo.toml` version (SemVer, independent of the workspace) | Removing or changing a public item, trait impl, or function signature | None required pre-1.0, but a breaking change needs a `0.MINOR` bump ([CONTRIBUTING.md](../CONTRIBUTING.md#native-crates-miri-sanitizers-and-semver-checks)) | Crate version, `CHANGELOG.md` |
 | **Commitment scheme** (LRC, [ADR-0008](adr/0008-record-commitment-canonicalization.md)) | Version byte inside the commitment preimage (`VERSION_V1`, ...) | Any change to canonicalization or encoding. This always produces a **new version**, never an edit to an existing one | Old versions remain verifiable by every verifier for at least **10 years** (the lifetime of an emergency health card) | ADR-0008 or its successor ADR, new test vectors, `CHANGELOG.md` |
-| **Cryptographic algorithm ids** ([ADR-0019](adr/0019-cryptographic-agility.md), `lafiya-commitment::alg`) | One-byte ids per namespace (hash, signature, KDF) | Reusing, renumbering, or changing the algorithm or parameters behind an id. **Never allowed**. Retired ids stay reserved | Activating a successor opens a dual-hash or hybrid-signature window of at least **2 minor releases**. Old algorithms remain verifiable for the 10-year card lifetime unless actually broken | ADR-0019 registry and playbook, new test vectors, `CHANGELOG.md` |
+| **Cryptographic algorithm ids** ([ADR-0034](adr/0034-cryptographic-agility.md), `lafiya-commitment::alg`) | One-byte ids per namespace (hash, signature, KDF) | Reusing, renumbering, or changing the algorithm or parameters behind an id. **Never allowed**. Retired ids stay reserved | Activating a successor opens a dual-hash or hybrid-signature window of at least **2 minor releases**. Old algorithms remain verifiable for the 10-year card lifetime unless actually broken | ADR-0034 registry and playbook, new test vectors, `CHANGELOG.md` |
 
 Adding things is always allowed without a deprecation window: new functions,
 new events, new trailing error codes, new appended `DataKey` variants, new
@@ -64,7 +64,7 @@ and `get_interface()` all mark the legacy surface deprecated.
 
 ### `multisig-account` upgrade decision
 
-[ADR-0021](adr/0021-multisig-account-upgrade.md) decides whether
+[ADR-0026](adr/0026-multisig-account-upgradeability.md) decides whether
 `multisig-account` is immutable by design or upgradable under guards
 ([#709](https://github.com/Lafiya-xyz/Lafiya-contract/issues/709)). If the
 account is upgradable, `upgrade(new_wasm)` is a contract function and follows

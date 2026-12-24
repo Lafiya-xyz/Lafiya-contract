@@ -120,7 +120,7 @@ See ADR-0025. When present, this is a CBOR map with at minimum:
 
 The following keys are reserved so that algorithm identifiers can be added before the v1
 freeze without colliding with other fields. Values come from the registry in
-[ADR-0019](../adr/0019-cryptographic-agility.md) (`crates/lafiya-commitment/src/alg.rs`).
+[ADR-0034](../adr/0034-cryptographic-agility.md) (`crates/lafiya-commitment/src/alg.rs`).
 Until they are specified, encoders MUST NOT emit them. When absent, the algorithm is the one
 implied by this spec: Ed25519 for signatures, and the hash fixed by `lrc_version` for
 commitments. Decoders that predate these keys ignore them like any unknown key. That fails
@@ -539,14 +539,14 @@ more than the configured `clock_skew_tolerance` (default 300 s), the verifier MU
 payload as suspect and apply the same policy as staleness, with the reason
 `FUTURE_DATED`. This catches clock-skewed or maliciously post-dated cards.
 
-**Offline verifiers with unreliable clocks.** Per ADR-0014, an offline verifier may not have a
+**Offline verifiers with unreliable clocks.** Per ADR-0025, an offline verifier may not have a
 trustworthy clock. The rule is:
 
 1. If the verifier has a trusted time source (network time, secure element), apply the policy
    above normally.
 2. If the verifier has **no** trusted time source, it MUST NOT hard-fail on staleness. It
    downgrades to `warn` and displays "Freshness could not be checked (no trusted clock)".
-3. The offline receipt's `attested_at` and `ledger_seq` (ADR-0014) provide a *relative* bound:
+3. The offline receipt's `attested_at` and `ledger_seq` (ADR-0025) provide a *relative* bound:
    a verifier that knows the current ledger sequence can compare `ledger_seq` against the
    network's current sequence even without a wall clock, and SHOULD prefer this signal when
    available.

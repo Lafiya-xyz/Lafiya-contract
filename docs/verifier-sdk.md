@@ -115,7 +115,7 @@ verdicts are still reported and only a would-be `verified` becomes
 
 `resolveContract(reader, store, routerId, name, { minInterfaceVersion })`
 resolves a contract id through the optional stable-address router
-([ADR-0018](adr/0018-stable-address-registry-router.md)), remembering the
+([ADR-0033](adr/0033-stable-address-registry-router.md)), remembering the
 last-known state and rejecting rollbacks. Direct contract ids in trust anchors
 remain supported.
 
@@ -208,7 +208,16 @@ When the record class has a quorum policy, the result includes:
 result.quorum // { required: number, distinctAttesters: number, satisfied: boolean }
 ```
 
-`distinctAttesters` counts unique attester addresses only; a repeated
+**Authority.** The on-chain `get_quorum_status` result (contract
+`QuorumStatus`, exposed as `QuorumStatus` in `chain.ts`) is the authoritative
+quorum verdict. `ChainReader.getQuorumStatus` is used whenever the reader
+provides it. Client-side logic in `quorum.ts` (provider cross-checks and
+distinct licence/facility checks) is a safety layer for RPC reads and for
+offline snapshots; it never overrides the on-chain verdict. The client-side
+distinctness rule is stricter than the contract, which counts distinct
+addresses only.
+
+`distinctAttesters` (the verdict field) is the contract's `count`; it counts unique attester addresses only; a repeated
 co-attestation from the same attester does not increase the count. Quorum
 is evaluated after revocation and supersession, so revoking one attester's
 co-attestation can drop a record below quorum and flip the verdict to

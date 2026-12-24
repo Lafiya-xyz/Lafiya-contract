@@ -95,7 +95,7 @@ All three core registry contracts are implemented and unit-tested (target milest
 
 ## Smart Contract Layer
 
-Four Soroban contracts, each in its own crate under `contracts/`.
+Four Soroban contracts, each in its own crate under `contracts/`. The generated [function tables](docs/api.md#function-tables) give each function's auth requirement, pause behaviour, events and rustdoc summary.
 
 **Design principle:** no personal health data ever touches the blockchain. Personal data lives in `lafiya-web`'s encrypted, access-controlled off-chain database. Stellar holds only hashes, attestations, and payments. This is what keeps Lafiya both privacy-respecting and regulator-compatible.
 
@@ -104,28 +104,28 @@ Four Soroban contracts, each in its own crate under `contracts/`.
 | Function | Description |
 | --- | --- |
 | `__constructor(admin: Address)` | Sets the admin atomically at deployment; the supplied admin must authorize the deployment. |
-| `rotate_attester(previous_attester: Address, new_attester: Address)` | See the contract rustdoc for details. |
+| `rotate_attester(previous_attester: Address, new_attester: Address)` | Rotates an allowlisted attester key without losing metadata or enrollment history. Both the old and new addresses must authorize. |
 | `revoke_attester(attester: Address)` | Allows an attester to revoke its own key by authorizing as `attester`. Removes it from the allowlist, clears suspension state, and decrements the count. Available while paused. Emits `AttesterRevoked`. |
-| `get_attester_rotation(attester: Address) -> Option<Address>` | See the contract rustdoc for details. |
+| `get_attester_rotation(attester: Address) -> Option<Address>` | Returns the latest address to which `attester` was rotated, if any. |
 | `get_admin() -> Result<Address, Error>` | Returns the current admin address. |
-| `grant_role(role: Role, account: Address)` | See the contract rustdoc for details. |
-| `revoke_role(role: Role, account: Address)` | See the contract rustdoc for details. |
-| `has_role(role: Role, account: Address) -> bool` | See the contract rustdoc for details. |
-| `set_regional_registrar(registrar: Address, region: String, quota: u32)` | See the contract rustdoc for details. |
-| `revoke_regional_registrar(registrar: Address)` | See the contract rustdoc for details. |
-| `get_regional_registrar(registrar: Address) -> Option<RegionalRegistrarInfo>` | See the contract rustdoc for details. |
-| `get_regional_registrar_count(registrar: Address) -> u32` | See the contract rustdoc for details. |
+| `grant_role(role: Role, account: Address)` | Grants a registrar or guardian capability. Only the owner may change roles. |
+| `revoke_role(role: Role, account: Address)` | Revokes a registrar or guardian capability. Only the owner may change roles. |
+| `has_role(role: Role, account: Address) -> bool` | Whether `account` holds `role`. |
+| `set_regional_registrar(registrar: Address, region: String, quota: u32)` | Assigns a delegated registrar to one region with a concurrent enrollment quota. Only the owner may create or update this assignment. |
+| `revoke_regional_registrar(registrar: Address)` | Revokes a delegated registrar assignment. Existing enrollments stay attributed to the registrar. |
+| `get_regional_registrar(registrar: Address) -> Option<RegionalRegistrarInfo>` | Returns a registrar's current regional assignment, if any. |
+| `get_regional_registrar_count(registrar: Address) -> u32` | Number of enrolled attesters attributed to `registrar`. |
 | `propose_admin(new_admin: Address)` | Proposes a new admin. Requires admin auth. |
 | `accept_admin()` | Finalizes the admin transfer. Requires proposed/pending admin auth. Emits `AdminTransferred`. |
-| `cancel_admin_proposal()` | See the contract rustdoc for details. |
+| `cancel_admin_proposal()` | Cancels the pending admin transfer. Requires the current admin's authorization. |
 | `pause(guardian: Address)` | Blocks `add_attester`, `add_attester_with_info`, `remove_attester`, `suspend_attester`, and `reinstate_attester` until unpaused. Self-revocation remains available while paused. Requires admin auth. Emits `Paused`. |
 | `unpause()` | Restores normal operation after `pause`. Requires admin auth. Emits `Unpaused`. |
 | `is_paused() -> bool` | Whether the contract is currently paused. Callable while paused. |
 | `add_attester(registrar: Address, attester: Address)` | Allowlists `attester`. Requires admin auth. Blocked while paused (`Error::ContractPaused`). Emits `AttesterAdded`. |
 | `add_attester_with_info(registrar: Address, attester: Address, license_hash: Option<BytesN<32>>, region: Option<String>, valid_from: Option<u64>, valid_until: Option<u64>)` | Allowlists `attester` with optional metadata. `region`, when present, must be an uppercase ISO 3166-2 code such as `NG-LA`. Requires admin auth. Blocked while paused (`Error::ContractPaused`). Emits `AttesterAdded`. |
 | `update_attester_info(registrar: Address, attester: Address, license_hash: Option<BytesN<32>>, region: Option<String>, valid_from: Option<u64>, valid_until: Option<u64>)` | Updates metadata for an already-allowlisted `attester`. Regions use uppercase ISO 3166-2 codes such as `NG-LA`. Requires admin auth. Blocked while paused (`Error::ContractPaused`). Fails with `Error::AttesterNotFound` if `attester` isn't currently allowlisted. Emits `AttesterInfoUpdated`, distinguishable from enrollment's `AttesterAdded`. |
-| `add_attesters(registrar: Address, attesters: Vec<Address>)` | See the contract rustdoc for details. |
-| `remove_attesters(registrar: Address, attesters: Vec<Address>)` | See the contract rustdoc for details. |
+| `add_attesters(registrar: Address, attesters: Vec<Address>)` | Allowlists several attesters at once. Already-allowlisted addresses are skipped, and the call fails if the new total would exceed `max_attesters`. Emits one `AttesterAdded` per newly added address. |
+| `remove_attesters(registrar: Address, attesters: Vec<Address>)` | Removes several attesters at once, up to `REGIONAL_REMOVE_BATCH_LIMIT` per call. Addresses not allowlisted are skipped. Emits one `AttesterRemoved` per address actually removed. |
 | `remove_attester(registrar: Address, attester: Address)` | Removes `attester` from the allowlist. Requires admin auth. Blocked while paused (`Error::ContractPaused`). Emits `AttesterRemoved`. |
 | `set_max_attesters(max_attesters: u32)` | Sets the soft cap on the number of allowlisted attesters. Requires admin auth. Does not evict existing attesters if lowered below the current count. |
 | `get_max_attesters() -> u32` | The current soft cap on the number of allowlisted attesters. |
@@ -134,10 +134,10 @@ Four Soroban contracts, each in its own crate under `contracts/`.
 | `suspend_attester_with_reason(registrar: Address, attester: Address, reason: Symbol)` | Suspends an allowlisted attester with an explicit status reason (for example `misconduct` or `license_pending`). |
 | `reinstate_attester(registrar: Address, attester: Address)` | Reinstates a suspended attester. Requires admin auth. Blocked while paused (`Error::ContractPaused`). Emits `AttesterReinstated`. |
 | `is_attester(attester: Address) -> bool` | Whether `attester` is currently allowlisted (and not suspended). Open to any caller, including other contracts. Callable while paused. |
-| `is_attester_at(attester: Address, timestamp: u64) -> bool` | See the contract rustdoc for details. |
-| `is_attester_for_region(attester: Address, region: String) -> bool` | See the contract rustdoc for details. |
+| `is_attester_at(attester: Address, timestamp: u64) -> bool` | Whether `attester` was trusted at `timestamp`. For a rotated-away key, true before the rotation and false from the rotation onward. |
+| `is_attester_for_region(attester: Address, region: String) -> bool` | Whether `attester` is active and authorized for `region`. Attesters without a configured region are globally scoped. |
 | `get_attester_info(attester: Address) -> Option<AttesterInfo>` | Returns stored metadata for an allowlisted attester. Callable while paused. |
-| `get_attester_trust_revoked_after(attester: Address) -> Option<u64>` | See the contract rustdoc for details. |
+| `get_attester_trust_revoked_after(attester: Address) -> Option<u64>` | First timestamp from which attestations by this attester stopped being trusted, if any. |
 | `get_attester_status(attester: Address) -> Option<AttesterStatus>` | Returns `attester`'s metadata together with its current suspension state in one call. `None` if `attester` isn't currently allowlisted (never added, or since removed). Callable while paused. |
 | `get_interface() -> InterfaceInfo` | Contract kind, interface version, enabled features, and storage/event schema versions for runtime compatibility negotiation (see [docs/releasing.md](docs/releasing.md#interface-version-and-runtime-negotiation)). Open to any caller. |
 | `get_schema_version() -> u32` | Storage schema version recorded for the instance. Open to any caller. |
@@ -210,50 +210,50 @@ mechanical steps are automated by [`scripts/upgrade.sh`](scripts/upgrade.sh).
 
 | Function | Description |
 | --- | --- |
-| `__constructor(admin: Address, attester_registry: Address)` | See the contract rustdoc for details. |
-| `cancel_admin_proposal()` | See the contract rustdoc for details. |
-| `get_admin() -> Result<Address, Error>` | See the contract rustdoc for details. |
-| `grant_role(role: Role, account: Address)` | See the contract rustdoc for details. |
-| `revoke_role(role: Role, account: Address)` | See the contract rustdoc for details. |
-| `has_role(role: Role, account: Address) -> bool` | See the contract rustdoc for details. |
-| `get_attester_registry() -> Result<Address, Error>` | See the contract rustdoc for details. |
-| `get_schema_version() -> u32` | See the contract rustdoc for details. |
-| `migrate()` | See the contract rustdoc for details. |
-| `upgrade(new_wasm_hash: BytesN<32>)` | See the contract rustdoc for details. |
-| `propose_admin(new_admin: Address)` | See the contract rustdoc for details. |
-| `accept_admin()` | See the contract rustdoc for details. |
-| `set_attester_registry(new_registry: Address)` | See the contract rustdoc for details. |
-| `pause(guardian: Address)` | See the contract rustdoc for details. |
-| `unpause()` | See the contract rustdoc for details. |
-| `is_paused() -> bool` | See the contract rustdoc for details. |
-| `set_max_attestation_age(max_age: u64)` | See the contract rustdoc for details. |
-| `get_max_attestation_age() -> u64` | See the contract rustdoc for details. |
-| `consent_attestation(patient: Address, attester: Address, record_hash: BytesN<32>, attestation_expires_at: u64)` | See the contract rustdoc for details. |
-| `attest(attester: Address, patient: Address, record_hash: BytesN<32>) -> Result<Attestation, Error>` | See the contract rustdoc for details. |
-| `attest_versioned(attester: Address, patient: Address, record_hash: BytesN<32>, commitment_version: u32) -> Result<Attestation, Error>` | See the contract rustdoc for details. |
-| `attest_version(attester: Address, patient: Address, record_hash: BytesN<32>, previous_record_hash: BytesN<32>) -> Result<Attestation, Error>` | See the contract rustdoc for details. |
-| `batch_attest(requests: Vec<AttestationRequest>) -> Result<Vec<Attestation>, Error>` | See the contract rustdoc for details. |
-| `anchor_batch(attester: Address, root: BytesN<32>, leaf_count: u32) -> Result<AttestationBatch, Error>` | See the contract rustdoc for details. |
-| `get_attestation_batch(root: BytesN<32>) -> Option<AttestationBatch>` | See the contract rustdoc for details. |
-| `revoke_attestation(revoker: Address, record_hash: BytesN<32>, reason: Symbol)` | See the contract rustdoc for details. |
-| `withdraw_attestation(attester: Address, record_hash: BytesN<32>)` | See the contract rustdoc for details. |
-| `is_verified(record_hash: BytesN<32>) -> Result<bool, Error>` | See the contract rustdoc for details. |
-| `is_attestation_trusted(record_hash: BytesN<32>) -> bool` | See the contract rustdoc for details. |
-| `get_attestation(record_hash: BytesN<32>) -> Option<Attestation>` | See the contract rustdoc for details. |
-| `get_attestations(record_hashes: Vec<BytesN<32>>) -> Vec<Option<Attestation>>` | See the contract rustdoc for details. |
-| `get_attestation_status(record_hash: BytesN<32>) -> Option<AttestationStatus>` | See the contract rustdoc for details. |
-| `get_record_status(record_hash: BytesN<32>) -> RecordStatus` | See the contract rustdoc for details. |
-| `get_attester_attestation_status(record_hash: BytesN<32>, attester: Address) -> AttesterAttestationStatus` | See the contract rustdoc for details. |
-| `get_previous_record_hash(record_hash: BytesN<32>) -> Option<BytesN<32>>` | See the contract rustdoc for details. |
-| `get_next_record_hash(record_hash: BytesN<32>) -> Option<BytesN<32>>` | See the contract rustdoc for details. |
-| `get_interface() -> InterfaceInfo` | See the contract rustdoc for details. |
-| `get_attestation_history(record_hash: BytesN<32>) -> Vec<Attestation>` | See the contract rustdoc for details. |
-| `get_attestation_history_status(record_hash: BytesN<32>) -> Vec<AttestationStatus>` | See the contract rustdoc for details. |
-| `set_attestation_rate_limit(max_per_window: u32, window_ledgers: u32)` | See the contract rustdoc for details. |
-| `get_attestation_rate_limit() -> Option<RateLimit>` | See the contract rustdoc for details. |
-| `set_attester_rate_limit(attester: Address, max_per_window: u32)` | See the contract rustdoc for details. |
-| `remove_attester_rate_limit(attester: Address)` | See the contract rustdoc for details. |
-| `get_rate_limit_retry_after(attester: Address) -> Option<u32>` | See the contract rustdoc for details. |
+| `__constructor(admin: Address, attester_registry: Address)` | Sets the admin and the `attester-registry` address at deployment. Performs a best-effort check that the address implements the expected interface; it does not prove the deployment is canonical. |
+| `cancel_admin_proposal()` | Cancels the pending admin transfer. Requires the current admin's authorization. |
+| `get_admin() -> Result<Address, Error>` | Returns the current admin address. |
+| `grant_role(role: Role, account: Address)` | Grants a guardian or revoker capability. Only the owner may change roles. |
+| `revoke_role(role: Role, account: Address)` | Revokes a guardian or revoker capability. Only the owner may change roles. |
+| `has_role(role: Role, account: Address) -> bool` | Whether `account` holds `role`. |
+| `get_attester_registry() -> Result<Address, Error>` | Returns the configured `attester-registry` contract address. |
+| `get_schema_version() -> u32` | Returns the storage schema version recorded for the instance. |
+| `migrate()` | Runs the pending storage-schema migration. Lazily converts history on first access per record. Requires admin auth. |
+| `upgrade(new_wasm_hash: BytesN<32>)` | Replaces the contract code with the uploaded wasm at `new_wasm_hash`. Requires owner auth; storage is untouched. |
+| `propose_admin(new_admin: Address)` | Proposes a new admin. Requires the current admin's authorization. |
+| `accept_admin()` | Finalizes the admin transfer. Requires pending-admin authorization. |
+| `set_attester_registry(new_registry: Address)` | Changes the attester registry consulted for allowlist checks. Requires admin auth and a compatible regional interface. Emits `AttesterRegistryRepointed`. |
+| `pause(guardian: Address)` | Blocks `attest` until unpaused. Requires the Guardian role. |
+| `unpause()` | Resumes normal operation after `pause`. Requires owner auth. |
+| `is_paused() -> bool` | Whether the contract is currently paused. |
+| `set_max_attestation_age(max_age: u64)` | Sets how long, in seconds, attestations recorded from now on remain current. Prospective only: existing attestations keep their snapshotted expiry. Emits `MaxAttestationAgeChanged`. |
+| `get_max_attestation_age() -> u64` | Returns the maximum age in seconds for which an attestation is current. Defaults to 365 days. |
+| `consent_attestation(patient: Address, attester: Address, record_hash: BytesN<32>, attestation_expires_at: u64)` | Records the patient's consent for a later `attest` by `attester`, and when that attestation expires. `attestation_expires_at` must satisfy `now < attestation_expires_at <= now + get_max_attestation_age()`, otherwise `InvalidAttestationExpiry`. |
+| `attest(attester: Address, patient: Address, record_hash: BytesN<32>) -> Result<Attestation, Error>` | Records `attester`'s verification of `record_hash` for `patient`. A relayer may submit it under the attester's authorization. Blocked while paused. |
+| `attest_versioned(attester: Address, patient: Address, record_hash: BytesN<32>, commitment_version: u32) -> Result<Attestation, Error>` | As `attest`, with an explicit commitment scheme version (`0` legacy, `1` LRC-1). |
+| `attest_version(attester: Address, patient: Address, record_hash: BytesN<32>, previous_record_hash: BytesN<32>) -> Result<Attestation, Error>` | Records a verification and links `record_hash` to `previous_record_hash`, which must already have attestations. |
+| `batch_attest(requests: Vec<AttestationRequest>) -> Result<Vec<Attestation>, Error>` | Records up to `BATCH_LIMIT` attestations in one transaction. Each attester must authorize its own requests; allowlist status is checked once per distinct attester. |
+| `anchor_batch(attester: Address, root: BytesN<32>, leaf_count: u32) -> Result<AttestationBatch, Error>` | Anchors a Merkle batch root with its leaf count, stored as one persistent entry. Requires `attester`'s authorization. See [merkle batch attestations](docs/merkle-batch-attestations.md). |
+| `get_attestation_batch(root: BytesN<32>) -> Option<AttestationBatch>` | Returns metadata for a Merkle batch root anchored by its attester. |
+| `revoke_attestation(revoker: Address, record_hash: BytesN<32>, reason: Symbol)` | Revokes all attestations for `record_hash` without erasing history. Requires the Revoker role. Emits `AttestationRevoked`. |
+| `withdraw_attestation(attester: Address, record_hash: BytesN<32>)` | Withdraws `attester`'s active attestations for `record_hash`. Other attesters' attestations are unaffected. |
+| `is_verified(record_hash: BytesN<32>) -> Result<bool, Error>` | Deprecated projection of `get_verification_state` that also checks expiry and attester status. See [canonical verification read](docs/api.md#canonical-verification-read). |
+| `is_attestation_trusted(record_hash: BytesN<32>) -> bool` | Deprecated. `false` for `NeverAttested`, `Withdrawn` or `Revoked`; otherwise checks the attester's trust cutoff. |
+| `get_attestation(record_hash: BytesN<32>) -> Option<Attestation>` | Returns the latest active attestation for `record_hash`. Open to any caller. |
+| `get_attestations(record_hashes: Vec<BytesN<32>>) -> Vec<Option<Attestation>>` | Returns the latest active attestation for each hash, in input order; `None` where missing. Open to any caller. |
+| `get_attestation_status(record_hash: BytesN<32>) -> Option<AttestationStatus>` | Deprecated. `None` for `NeverAttested`, `Withdrawn` or `Revoked`; otherwise adds the stored expiry. |
+| `get_record_status(record_hash: BytesN<32>) -> RecordStatus` | Deprecated projection of `get_verification_state` with `Disputed` collapsed into `Verified`. |
+| `get_attester_attestation_status(record_hash: BytesN<32>, attester: Address) -> AttesterAttestationStatus` | Deprecated per-attester view of `get_verification_state`. |
+| `get_previous_record_hash(record_hash: BytesN<32>) -> Option<BytesN<32>>` | Returns the explicitly linked previous record version, if any. |
+| `get_next_record_hash(record_hash: BytesN<32>) -> Option<BytesN<32>>` | Returns the explicitly linked next record version, if any. |
+| `get_interface() -> InterfaceInfo` | Contract kind, interface version, enabled features, and storage/event schema versions for runtime compatibility negotiation. Open to any caller. |
+| `get_attestation_history(record_hash: BytesN<32>) -> Vec<Attestation>` | Returns the retained history for `record_hash`, including withdrawn and revoked entries. Open to any caller. |
+| `get_attestation_history_status(record_hash: BytesN<32>) -> Vec<AttestationStatus>` | As `get_attestation_history`, with expiry status per entry. Entries without an expiry are treated as stale. |
+| `set_attestation_rate_limit(max_per_window: u32, window_ledgers: u32)` | Caps each attester at `max_per_window` attestations per `window_ledgers` ledgers (`0` disables). Requires admin auth. |
+| `get_attestation_rate_limit() -> Option<RateLimit>` | Returns the global rate limit, if one is configured. |
+| `set_attester_rate_limit(attester: Address, max_per_window: u32)` | Overrides `max_per_window` for one attester; the global window length still applies. Requires admin auth. |
+| `remove_attester_rate_limit(attester: Address)` | Removes an attester's override, reverting to the global limit. Requires admin auth. |
+| `get_rate_limit_retry_after(attester: Address) -> Option<u32>` | If the attester's window is full, returns the first ledger at which it may attest again. |
 | `attest_with_scope(attester: Address, patient: Address, record_hash: BytesN<32>, class: Option<Symbol>, facility_id: Option<u64>)` | Attests under an attestation class (tier-checked) and/or facility (affiliation-checked). |
 | `get_attestation_scope(record_hash: BytesN<32>)` | Class and facility of the latest active attestation. |
 | `set_facility_registry(facility_registry: Address)` | Points facility-scoped attestations at a facility registry (admin). |
@@ -275,40 +275,40 @@ mechanical steps are automated by [`scripts/upgrade.sh`](scripts/upgrade.sh).
 
 | Function | Description |
 | --- | --- |
-| `initialize(admin: Address, approver: Address, token: Address, attester_registry: Address, max_per_claim: i128, max_per_attester: i128)` | See the contract rustdoc for details. |
-| `get_admin() -> Result<Address, Error>` | See the contract rustdoc for details. |
-| `get_approver() -> Result<Address, Error>` | See the contract rustdoc for details. |
-| `get_token() -> Result<Address, Error>` | See the contract rustdoc for details. |
-| `get_attester_registry() -> Result<Address, Error>` | See the contract rustdoc for details. |
-| `get_max_per_claim() -> Result<i128, Error>` | See the contract rustdoc for details. |
-| `get_max_per_attester() -> Result<i128, Error>` | See the contract rustdoc for details. |
-| `get_total_deposited() -> Result<i128, Error>` | See the contract rustdoc for details. |
-| `get_total_paid() -> Result<i128, Error>` | See the contract rustdoc for details. |
-| `is_work_item_approved(work_item_id: BytesN<32>) -> bool` | See the contract rustdoc for details. |
-| `is_work_item_claimed(work_item_id: BytesN<32>) -> bool` | See the contract rustdoc for details. |
-| `get_work_item(work_item_id: BytesN<32>) -> Option<WorkItem>` | See the contract rustdoc for details. |
-| `get_attester_total_claimed(attester: Address) -> i128` | See the contract rustdoc for details. |
-| `propose_admin(new_admin: Address)` | See the contract rustdoc for details. |
-| `accept_admin()` | See the contract rustdoc for details. |
-| `set_approver(new_approver: Address)` | See the contract rustdoc for details. |
-| `set_attester_registry(new_registry: Address)` | See the contract rustdoc for details. |
-| `set_max_per_claim(max: i128)` | See the contract rustdoc for details. |
-| `set_max_per_attester(max: i128)` | See the contract rustdoc for details. |
-| `fund(amount: i128)` | See the contract rustdoc for details. |
-| `withdraw(to: Address, amount: i128)` | See the contract rustdoc for details. |
-| `approve_work_item(work_item_id: BytesN<32>, attester: Address, payout_amount: i128)` | See the contract rustdoc for details. |
-| `approve_scheduled_work_item(work_item_id: BytesN<32>, attester: Address, work_type: u32, region_class: u32)` | See the contract rustdoc for details. |
-| `get_work_item_schedule_version(work_item_id: BytesN<32>) -> u32` | See the contract rustdoc for details. |
-| `propose_payout_rate(work_type: u32, region_class: u32, amount: i128)` | See the contract rustdoc for details. |
-| `apply_payout_rate(work_type: u32, region_class: u32) -> Result<u32, Error>` | See the contract rustdoc for details. |
-| `get_payout_rate(work_type: u32, region_class: u32) -> Option<PayoutRate>` | See the contract rustdoc for details. |
-| `get_pending_payout_rate(work_type: u32, region_class: u32) -> Option<PendingPayoutRate>` | See the contract rustdoc for details. |
-| `get_schedule_version() -> u32` | See the contract rustdoc for details. |
-| `claim(work_item_id: BytesN<32>)` | See the contract rustdoc for details. |
-| `pause()` | See the contract rustdoc for details. |
-| `unpause()` | See the contract rustdoc for details. |
-| `can_receive(address: Address) -> Result<bool, Error>` | See the contract rustdoc for details. |
-| `is_paused() -> bool` | See the contract rustdoc for details. |
+| `initialize(admin: Address, approver: Address, token: Address, attester_registry: Address, max_per_claim: i128, max_per_attester: i128)` | Configures the pool once at deployment. Requires `admin`'s authorization; the token and attester registry are checked best-effort. |
+| `get_admin() -> Result<Address, Error>` | Returns the current admin address. |
+| `get_approver() -> Result<Address, Error>` | Returns the approver address authorized to approve work items. |
+| `get_token() -> Result<Address, Error>` | Returns the configured token contract address. |
+| `get_attester_registry() -> Result<Address, Error>` | Returns the configured attester-registry contract address. |
+| `get_max_per_claim() -> Result<i128, Error>` | Returns the per-claim payout cap. |
+| `get_max_per_attester() -> Result<i128, Error>` | Returns the per-attester cumulative claim cap. |
+| `get_total_deposited() -> Result<i128, Error>` | Returns the cumulative amount deposited into the pool. |
+| `get_total_paid() -> Result<i128, Error>` | Returns the cumulative amount paid out of the pool. |
+| `is_work_item_approved(work_item_id: BytesN<32>) -> bool` | Whether a work item has been approved. |
+| `is_work_item_claimed(work_item_id: BytesN<32>) -> bool` | Whether a work item has been claimed. |
+| `get_work_item(work_item_id: BytesN<32>) -> Option<WorkItem>` | Returns the work item if approved. Legacy items report `expires_at = approved_at + DEFAULT_APPROVAL_TTL_SECS`. |
+| `get_attester_total_claimed(attester: Address) -> i128` | Returns the cumulative amount claimed by an attester. |
+| `propose_admin(new_admin: Address)` | Proposes a new admin. Requires admin auth. |
+| `accept_admin()` | Accepts the proposed admin transfer. Requires pending-admin auth. |
+| `set_approver(new_approver: Address)` | Sets the approver authorized to approve work items. Requires admin auth. |
+| `set_attester_registry(new_registry: Address)` | Changes the attester-registry contract. Requires admin auth. |
+| `set_max_per_claim(max: i128)` | Sets the per-claim payout cap. Requires admin auth. |
+| `set_max_per_attester(max: i128)` | Sets the per-attester cumulative claim cap. Requires admin auth. |
+| `fund(amount: i128)` | Credits only the token balance change actually observed, so fee-on-transfer tokens cannot inflate `TotalDeposited`. A mismatch emits `BalanceMismatch` and blocks `claim` until the admin calls `resolve_drift`. Blocked while paused. |
+| `withdraw(to: Address, amount: i128)` | Withdraws `amount` to `to`, the recovery path for excess or misallocated funds. Requires admin auth. Reserved liabilities are excluded. Blocked while paused. |
+| `approve_work_item(work_item_id: BytesN<32>, attester: Address, payout_amount: i128)` | Approves a work item for `attester`, derived from the attestation's `record_hash`. Requires the approver's auth; the attestation must be active, the attester allowlisted, and the amount within the per-claim cap and epoch budget. Blocked while paused. |
+| `approve_scheduled_work_item(work_item_id: BytesN<32>, attester: Address, work_type: u32, region_class: u32)` | Approves a work item priced from the payout schedule entry for (`work_type`, `region_class`). Requires the approver's auth and records the schedule version used. |
+| `get_work_item_schedule_version(work_item_id: BytesN<32>) -> u32` | Schedule version used to price a work item (`0` for the override path or items approved before the schedule existed). |
+| `propose_payout_rate(work_type: u32, region_class: u32, amount: i128)` | Proposes a payout amount for a schedule entry; it takes effect only after the timelock, via `apply_payout_rate`. Requires admin auth. Emits `PayoutRateProposed`. |
+| `apply_payout_rate(work_type: u32, region_class: u32) -> Result<u32, Error>` | Applies a pending schedule change once its timelock has elapsed. Callable by anyone. Returns the new schedule version and emits `PayoutRateApplied`. |
+| `get_payout_rate(work_type: u32, region_class: u32) -> Option<PayoutRate>` | Returns the active schedule entry for the pair, if any. |
+| `get_pending_payout_rate(work_type: u32, region_class: u32) -> Option<PendingPayoutRate>` | Returns the pending (timelocked) schedule change for the pair, if any. |
+| `get_schedule_version() -> u32` | Returns the current payout-schedule version (`0` before any change is applied). |
+| `claim(work_item_id: BytesN<32>)` | Pays out an approved work item. Blocked while paused. If the attester has rotated its key, the claim fails with `AttesterNotAllowlisted` and the approver must re-approve under the successor key. |
+| `pause()` | Blocks `fund`, `withdraw`, `approve_work_item` and `claim` until `unpause`. Requires admin auth. |
+| `unpause()` | Resumes normal operation after `pause`. Requires admin auth. |
+| `can_receive(address: Address) -> Result<bool, Error>` | Preflight check that `address` can receive the pool token. For Stellar Asset Contracts, checks that a trustline exists and is authorized. |
+| `is_paused() -> bool` | Whether the contract is currently paused. |
 
 ### `multisig-account`
 
@@ -349,7 +349,7 @@ Bounded USDC payout/escrow contract for the M2 milestone. Donors fund the pool, 
 | `is_work_item_approved(id) / is_work_item_claimed(id) / get_work_item(id)` | Work-item state getters. |
 | `get_attester_total_claimed(attester)` | Per-attester cumulative claim getter. |
 
-`incentive-pool` calls `attester-registry` through the same local `#[contractclient]` interface pattern used by `attestation-registry` (see [ADR-0002](docs/adr/0002-cross-contract-interfaces.md)).
+`incentive-pool` calls `attester-registry` through the same local `#[contractclient]` interface pattern used by `attestation-registry` (see [ADR-0002](docs/adr/0002-contractclient-boundary.md)).
 
 ## Repository Structure
 

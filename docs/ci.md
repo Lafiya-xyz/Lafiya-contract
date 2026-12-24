@@ -29,6 +29,16 @@ to its `needs` list.
 
 Docs-only PRs skip the Rust jobs; `ci-success` still reports.
 
+## Mutation testing (nightly)
+
+`.github/workflows/mutants-nightly.yml` runs `cargo mutants` once per contract (one job each).
+`scripts/check_mutants_ratchet.py` computes the kill score
+`(caught + timeout) / (caught + timeout + missed)` and fails the job if it is below the
+contract's entry in `.github/mutants-baseline.json`. Surviving mutants are written to the job
+summary and uploaded as the `mutants-<contract>` artifact. Baselines only move up: raise an entry
+in a reviewed commit after a nightly run reports a higher score. A contract with no entry warns
+until one is seeded.
+
 ## ScVal round-trip suite (#727)
 
 The `roundtrip` job guards the language boundary between the Rust contracts and the
