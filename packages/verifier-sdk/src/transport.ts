@@ -131,3 +131,42 @@ export async function callWithPolicy<T>(
     }
   }
 }
+
+export interface QuorumRead {
+  n: number;
+  k: number;
+}
+
+export interface ReadProvider<T> {
+  id: string;
+  latest(signal: AbortSignal): Promise<number>;
+  read(ledger: number, signal: AbortSignal): Promise<{ ledger: number; value: T }>;
+}
+
+/** Pin independent providers to their latest common ledger. A fresh dissent
+ * fails closed, matching the Rust verifier's conservative quorum policy.
+ * Use canonical values (e.g. base64 XDR) for non-primitive results. */
+export async function readQuorum<T extends string | boolean | number>(
+  providers: readonly ReadProvider<T>[],
+  { n, k }: QuorumRead,
+  options: CallOptions = {},
+): Promise<T> {
+  if (!Number.isInteger(k) || k < 1 || k > n || n !== providers.length ||
+      providers.some(p => !p.id.trim()) || new Set(providers.map(p => p.id.trim())).size !== n) {
+    throw new RangeError("Invalid quorum or duplicate provider");
+  }
+  const policy = { ...options, timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS, idempotent: true };
+  const heads = await Promise.allSettled(providers.map(p => callWithPolicy(s => p.latest(s), policy)));
+  const live = heads.flatMap((h, i) =>
+    h.status === "fulfilled" && Number.isSafeInteger(h.value) && h.value > 0
+      ? [{ provider: providers[i]!, ledger: h.value }] : []);
+  if (live.length < k) throw new Error("Insufficient providers");
+  // A lagging minority cannot force verification against an old ledger.
+  const ledger = live.map(h => h.ledger).sort((a, b) => b - a)[k - 1]!;
+  const reads = await Promise.allSettled(live.filter(h => h.ledger >= ledger)
+    .map(h => callWithPolicy(s => h.provider.read(ledger, s), policy)));
+  const votes = reads.flatMap(r => r.status === "fulfilled" && r.value.ledger === ledger
+    ? [r.value.value] : []);
+  if (votes.length < k || votes.some(v => v !== votes[0])) throw new Error("Inconsistent");
+  return votes[0]!;
+}
