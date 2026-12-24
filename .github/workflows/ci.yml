@@ -256,12 +256,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: nextest-archive
-      - run: >-
-          cargo nextest run --profile ci
-          --archive-file nextest-archive.tar.zst
-          --workspace-remap .
-          --partition count:${{ matrix.partition }}/2
-          -E 'not test(fuzz_test)'
+      - run: |
+          # Log the proptest seed first so any failure can be replayed.
+          seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+          echo "proptest seed: $seed (replay with PROPTEST_RNG_SEED=$seed)"
+          PROPTEST_RNG_SEED="$seed" cargo nextest run --profile ci \
+            --archive-file nextest-archive.tar.zst \
+            --workspace-remap . \
+            --partition count:${{ matrix.partition }}/2 \
+            -E 'not test(fuzz_test)'
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -279,11 +282,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: nextest-archive
-      - run: >-
-          cargo nextest run --profile ci
-          --archive-file nextest-archive.tar.zst
-          --workspace-remap .
-          -E 'test(fuzz_test)' --no-capture
+      - run: |
+          # Log the proptest seed first so any failure can be replayed.
+          seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+          echo "proptest seed: $seed (replay with PROPTEST_RNG_SEED=$seed)"
+          PROPTEST_RNG_SEED="$seed" cargo nextest run --profile ci \
+            --archive-file nextest-archive.tar.zst \
+            --workspace-remap . \
+            -E 'test(fuzz_test)' --no-capture
         env:
           PROPTEST_CASES: 256
 
@@ -607,7 +613,9 @@ jobs:
   ci-success:
     name: ci-success
     if: always()
-    needs: [shell-lint, changes, workspace-lint, msrv, fmt, clippy, build-tests, test, test-report, crates-build, crates-clippy, crates-test, cli-cross-platform, crates-deny, bindings-drift, build-wasm, docs-checks]
+    # Every blocking job must be listed here. `fuzz` is intentionally absent
+    # (continue-on-error, non-blocking).
+    needs: [shell-lint, changes, loop-bounds, dashboard, dylint, commitment-vectors, workspace-lint, msrv, fmt, clippy, build-tests, test, test-report, crates-build, crates-clippy, crates-test, cli-cross-platform, crates-deny, bindings-drift, build-wasm, build-qr-wasm, qr-vector-parity, docs-checks, fraud-scoring-eval, qr-robustness]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate results

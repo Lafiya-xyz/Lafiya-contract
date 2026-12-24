@@ -99,6 +99,14 @@ jobs:
           cp security/vex/vex.cdx.json dist/vex.cdx.json
           python3 scripts/validate_sboms.py --vex dist/vex.cdx.json dist/*.sbom.cdx.json
 
+      # Keyless Sigstore signature per SBOM, recorded in Rekor; the attestation
+      # is verified with `gh attestation verify` (docs/releasing.md#sboms-and-vex).
+      - name: Attest SBOMs (Sigstore)
+        if: env.DRY_RUN != 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: "dist/*.sbom.cdx.json"
+
       - name: Generate + validate release manifest
         run: |
           python3 scripts/generate_release_manifest.py --pretty \
