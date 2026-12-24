@@ -77,6 +77,28 @@ def test_each_rule_fires(root: pathlib.Path, changes: dict[str, Any], expected: 
     assert any(expected in e for e in errors), errors
 
 
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"mitigation": None}, "missing mitigation"),
+        ({"mitigation": "   "}, "missing mitigation"),
+        ({"mitigation_ref": None}, "missing mitigation reference"),
+        ({"mitigation_ref": "src/lib.rs::absent"}, "'absent' not found in src/lib.rs"),
+        ({"mitigation_ref": "src/gone.rs::guard"}, "src/gone.rs does not exist"),
+        ({"mitigation_ref": "src/lib.rs"}, "must be `path::name`"),
+        ({"tests": ["src/lib.rs::never_written"]}, "'never_written' not found in src/lib.rs"),
+        ({"tests": ["test/app.test.ts::never written"]}, "'never written' not found"),
+    ],
+)
+def test_strict_rules_fire(root: pathlib.Path, changes: dict[str, Any], expected: str) -> None:
+    errors = errors_for(root, **changes)
+    assert any(expected in e for e in errors), errors
+
+
+def test_mitigation_reference_resolves(root: pathlib.Path) -> None:
+    assert errors_for(root, mitigation_ref="src/lib.rs::guard") == []
+
+
 def test_threat_missing_from_doc(root: pathlib.Path) -> None:
     (root / "model.md").write_text(DOC.replace("T-901", "T-902"))
     errors, _ = ctt.check({"threats": {"T-901": ENTRY}}, root)

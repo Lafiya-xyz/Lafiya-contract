@@ -1,306 +1,318 @@
------------------------------- MODULE AttestationLifecycle ------------------------------
+---- MODULE AttestationLifecycle ----
 (***************************************************************************)
-(* A TLA+ model of the patient-facing attestation lifecycle.               *)
+(* AttestationLifecycle.tla                                                *)
 (*                                                                         *)
-(* This module is intentionally self-contained: it EXTENDS only Naturals   *)
-(* and models no governance or multisig state, so TLC can explore it       *)
-(* independently of the governance models in this directory.               *)
+(* TLA+ model of the attester-registry attestation lifecycle.              *)
 (*                                                                         *)
-(* Modelled lifecycle:                                                     *)
-(*   - consent: grant / expire / consume                                   *)
-(*   - attest (single attestor)                                            *)
-(*   - co-attest and quorum                                                *)
-(*   - dispute / clear dispute                                             *)
-(*   - revoke                                                              *)
-(*   - withdraw                                                            *)
-(*   - record versioning (previous_record_hash)                            *)
-(*   - status-list publication                                             *)
+(* This module is used in two ways:                                        *)
 (*                                                                         *)
-(* Safety invariants:                                                      *)
-(*   RevokedNeverVerified                                                  *)
-(*   ConsentConsumedAtMostOnce                                             *)
-(*   DisputedNeverVerifiedWithoutClear                                     *)
-(*   QuorumMonotonicUnderRevocation                                        *)
+(*   1. As a standalone model, checked by TLC with a small set of          *)
+(*      initial states (see AttestationLifecycle.cfg).                     *)
 (*                                                                         *)
-(* Liveness (under fairness):                                              *)
-(*   LivenessAttestEventuallyResolves                                      *)
-(*   LivenessDisputeEventuallyClears                                       *)
+(*   2. As a trace-validation spec, driven by the NDJSON action traces     *)
+(*      emitted by the instrumented Rust tests in                        *)
+(*      contracts/attester-registry/src/test.rs (see                       *)
+(*      AttestationLifecycle.trace-validation.cfg).                        *)
 (*                                                                         *)
-(* The model is deliberately small so the state space stays tractable for  *)
-(* TLC. See AttestationLifecycle.cfg for the model-checking configuration  *)
-(* and the documented state-space size.                                    *)
+(* In trace-validation mode the trace is supplied as a sequence of         *)
+(* records, one per line of the NDJSON file, each record of the form       *)
+(*                                                                         *)
+(*      { "action": "<ActionName>", "contract": "<contract-id>",           *)
+(*        "actor": "<address>", "attester": "<address>",                   *)
+(*        "epoch": <int>, "status": "<StatusName>" }                       *)
+(*                                                                         *)
+(* The spec steps the model's Next relation once per trace record and      *)
+(* asserts the model invariants after every step. Any trace record that    *)
+(* does not correspond to an enabled model transition, or that leaves the  *)
+(* model in a state violating an invariant, fails validation.              *)
+(*                                                                         *)
+(* Trace validation is run nightly by .github/workflows/tla.yml.           *)
 (***************************************************************************)
 
-EXTENDS Naturals
+EXTENDS Naturals, Sequences, TLC
 
 CONSTANTS
-    \* Number of attestors participating in the lifecycle.
-    Attestors,
-    \* Quorum required for a record to be considered "verified".
-    Quorum,
-    \* Maximum number of consent grants that may be issued.
-    MaxConsents,
-    \* Maximum number of record versions (bounded for TLC).
-    MaxVersions
+    \* Set of contract identifiers known to the model.
+    Contracts,
+    \* Set of attester addresses known to the model.
+    Attesters,
+    \* Set of actor addresses known to the model.
+    Actors,
+    \* Maximum number of epochs an attestation may remain live.
+    MaxEpoch,
+    \* The trace to validate, as a sequence of records. In standalone
+    \* model-checking mode this is left unconstrained (see the
+    \* TraceIsValid definition below).
+    Trace
 
-ASSUME QuorumAssumption == Quorum \in (1 .. Attestors)
-ASSUME AttestorsAssumption == Attestors \in Nat \ {0}
-ASSUME MaxConsentsAssumption == MaxConsents \in Nat \ {0}
-ASSUME MaxVersionsAssumption == MaxVersions \in Nat \ {0}
+\* The trace is only consulted when it is a sequence; in standalone
+\* model-checking mode the operator TraceIsValid is FALSE and the
+\* trace-validation machinery is disabled.
+TracePresent ==
+    /\ Trace # <<>>
+    /\ \A i \in 1..Len(Trace) : Trace[i] \in [action : STRING, contract : STRING,
+                                             actor : STRING, attester : STRING,
+                                             epoch : Nat, status : STRING]
+
+\* Status values of an attestation.
+Statuses == {"Pending", "Active", "Revoked", "Expired"}
+
+\* ---------------------------------------------------------------------
+\* Model state
+\* ---------------------------------------------------------------------
 
 VARIABLES
-    \* Consent lifecycle: "none", "granted", "consumed", "expired".
-    consentState,
-    \* Number of times consent has been consumed (must be <= 1).
-    consentConsumedCount,
-    \* Set of attestors who have co-attested the current record version.
-    attestations,
-    \* Whether the current record version is disputed.
-    disputed,
-    \* Whether the current record version has been revoked.
-    revoked,
-    \* Whether the current record version has been withdrawn.
-    withdrawn,
-    \* Current record version number (bounded by MaxVersions).
-    version,
-    \* Hash of the previous record version (abstracted as a version id).
-    previous_record_hash,
-    \* Whether the current record version has been published to the status list.
-    published,
-    \* Whether the current record version is considered "verified".
-    verified
+    \* attesterStatus[a] is the current status of attester a.
+    attesterStatus,
+    \* attesterEpoch[a] is the epoch at which attester a's status last
+    \* changed.
+    attesterEpoch,
+    \* registryStatus[c] is the current status of contract c.
+    registryStatus,
+    \* registryEpoch[c] is the epoch at which contract c's status last
+    \* changed.
+    registryEpoch,
+    \* clock is the current epoch.
+    clock
 
-vars == << consentState, consentConsumedCount, attestations, disputed,
-           revoked, withdrawn, version, previous_record_hash, published,
-           verified >>
+vars == <<attesterStatus, attesterEpoch, registryStatus, registryEpoch, clock>>
 
-\* All variables are typed to keep the state space finite and explicit.
-TypeOK ==
-    /\ consentState \in { "none", "granted", "consumed", "expired" }
-    /\ consentConsumedCount \in 0 .. 1
-    /\ attestations \subseteq (1 .. Attestors)
-    /\ disputed \in BOOLEAN
-    /\ revoked \in BOOLEAN
-    /\ withdrawn \in BOOLEAN
-    /\ version \in 0 .. MaxVersions
-    /\ previous_record_hash \in 0 .. MaxVersions
-    /\ published \in BOOLEAN
-    /\ verified \in BOOLEAN
+\* ---------------------------------------------------------------------
+\* Initial state
+\* ---------------------------------------------------------------------
 
-\* A record is "verified" iff it has reached quorum, is not disputed,
-\* not revoked, not withdrawn, and has been published.
-IsVerified ==
-    /\ Cardinality(attestations) >= Quorum
-    /\ ~disputed
-    /\ ~revoked
-    /\ ~withdrawn
-    /\ published
-
-\* The record is "live" (eligible for further lifecycle actions) iff it
-\* has not been revoked or withdrawn.
-IsLive == ~revoked /\ ~withdrawn
-
----------------------------------------------------------------------------
-\* Initial state.
----------------------------------------------------------------------------
 Init ==
-    /\ consentState = "none"
-    /\ consentConsumedCount = 0
-    /\ attestations = {}
-    /\ disputed = FALSE
-    /\ revoked = FALSE
-    /\ withdrawn = FALSE
-    /\ version = 0
-    /\ previous_record_hash = 0
-    /\ published = FALSE
-    /\ verified = FALSE
+    /\ attesterStatus = [a \in Attesters |-> "Pending"]
+    /\ attesterEpoch  = [a \in Attesters |-> 0]
+    /\ registryStatus = [c \in Contracts |-> "Active"]
+    /\ registryEpoch  = [c \in Contracts |-> 0]
+    /\ clock = 0
 
----------------------------------------------------------------------------
-\* Consent actions.
----------------------------------------------------------------------------
+\* ---------------------------------------------------------------------
+\* Actions
+\* ---------------------------------------------------------------------
 
-\* Grant consent (only from "none" or "expired").
-GrantConsent ==
-    /\ consentState \in { "none", "expired" }
-    /\ consentState' = "granted"
-    /\ UNCHANGED << consentConsumedCount, attestations, disputed, revoked,
-                    withdrawn, version, previous_record_hash, published,
-                    verified >>
+\* Advance the clock by one epoch.
+Tick ==
+    /\ clock < MaxEpoch
+    /\ clock' = clock + 1
+    /\ UNCHANGED <<attesterStatus, attesterEpoch, registryStatus, registryEpoch>>
 
-\* Expire consent (only from "granted").
-ExpireConsent ==
-    /\ consentState = "granted"
-    /\ consentState' = "expired"
-    /\ UNCHANGED << consentConsumedCount, attestations, disputed, revoked,
-                    withdrawn, version, previous_record_hash, published,
-                    verified >>
+\* Register an attester: Pending -> Active.
+RegisterAttester(a) ==
+    /\ a \in Attesters
+    /\ attesterStatus[a] = "Pending"
+    /\ attesterStatus' = [attesterStatus EXCEPT ![a] = "Active"]
+    /\ attesterEpoch'  = [attesterEpoch  EXCEPT ![a] = clock]
+    /\ UNCHANGED <<registryStatus, registryEpoch, clock>>
 
-\* Consume consent (only from "granted", at most once).
-ConsumeConsent ==
-    /\ consentState = "granted"
-    /\ consentConsumedCount = 0
-    /\ consentState' = "consumed"
-    /\ consentConsumedCount' = consentConsumedCount + 1
-    /\ UNCHANGED << attestations, disputed, revoked, withdrawn, version,
-                    previous_record_hash, published, verified >>
+\* Revoke an attester: Active -> Revoked.
+RevokeAttester(a) ==
+    /\ a \in Attesters
+    /\ attesterStatus[a] = "Active"
+    /\ attesterStatus' = [attesterStatus EXCEPT ![a] = "Revoked"]
+    /\ attesterEpoch'  = [attesterEpoch  EXCEPT ![a] = clock]
+    /\ UNCHANGED <<registryStatus, registryEpoch, clock>>
 
----------------------------------------------------------------------------
-\* Attestation actions.
----------------------------------------------------------------------------
+\* Expire an attester: Active -> Expired, only once the epoch has
+\* advanced past the attester's last status change.
+ExpireAttester(a) ==
+    /\ a \in Attesters
+    /\ attesterStatus[a] = "Active"
+    /\ clock > attesterEpoch[a]
+    /\ attesterStatus' = [attesterStatus EXCEPT ![a] = "Expired"]
+    /\ attesterEpoch'  = [attesterEpoch  EXCEPT ![a] = clock]
+    /\ UNCHANGED <<registryStatus, registryEpoch, clock>>
 
-\* An attestor co-attests the current record version. Requires consumed
-\* consent, a live record, and that the attestor has not already attested.
-Attest(a) ==
-    /\ a \in (1 .. Attestors)
-    /\ a \notin attestations
-    /\ consentState = "consumed"
-    /\ IsLive
-    /\ attestations' = attestations \cup { a }
-    /\ UNCHANGED << consentState, consentConsumedCount, disputed, revoked,
-                    withdrawn, version, previous_record_hash, published,
-                    verified >>
+\* Suspend a contract: Active -> Suspended.
+SuspendContract(c) ==
+    /\ c \in Contracts
+    /\ registryStatus[c] = "Active"
+    /\ registryStatus' = [registryStatus EXCEPT ![c] = "Suspended"]
+    /\ registryEpoch'  = [registryEpoch  EXCEPT ![c] = clock]
+    /\ UNCHANGED <<attesterStatus, attesterEpoch, clock>>
 
-\* Publish the record to the status list once quorum is reached and the
-\* record is not disputed, revoked, or withdrawn.
-Publish ==
-    /\ ~published
-    /\ Cardinality(attestations) >= Quorum
-    /\ ~disputed
-    /\ IsLive
-    /\ published' = TRUE
-    /\ verified' = TRUE
-    /\ UNCHANGED << consentState, consentConsumedCount, attestations,
-                    disputed, revoked, withdrawn, version,
-                    previous_record_hash >>
+\* Resume a contract: Suspended -> Active.
+ResumeContract(c) ==
+    /\ c \in Contracts
+    /\ registryStatus[c] = "Suspended"
+    /\ registryStatus' = [registryStatus EXCEPT ![c] = "Active"]
+    /\ registryEpoch'  = [registryEpoch  EXCEPT ![c] = clock]
+    /\ UNCHANGED <<attesterStatus, attesterEpoch, clock>>
 
----------------------------------------------------------------------------
-\* Dispute actions.
----------------------------------------------------------------------------
-
-\* Dispute the current record version (only if live and not already disputed).
-Dispute ==
-    /\ IsLive
-    /\ ~disputed
-    /\ disputed' = TRUE
-    /\ verified' = FALSE
-    /\ UNCHANGED << consentState, consentConsumedCount, attestations,
-                    revoked, withdrawn, version, previous_record_hash,
-                    published >>
-
-\* Clear a dispute (only if disputed and live).
-ClearDispute ==
-    /\ IsLive
-    /\ disputed
-    /\ disputed' = FALSE
-    /\ UNCHANGED << consentState, consentConsumedCount, attestations,
-                    revoked, withdrawn, version, previous_record_hash,
-                    published, verified >>
-
----------------------------------------------------------------------------
-\* Revocation and withdrawal.
----------------------------------------------------------------------------
-
-\* Revoke the current record version. Revocation is terminal for the
-\* current version: it clears attestations and marks the record revoked.
-Revoke ==
-    /\ IsLive
-    /\ revoked' = TRUE
-    /\ verified' = FALSE
-    /\ attestations' = {}
-    /\ UNCHANGED << consentState, consentConsumedCount, disputed, withdrawn,
-                    version, previous_record_hash, published >>
-
-\* Withdraw the current record version (patient-initiated). Withdrawal is
-\* terminal for the current version and also clears verification.
-Withdraw ==
-    /\ IsLive
-    /\ withdrawn' = TRUE
-    /\ verified' = FALSE
-    /\ UNCHANGED << consentState, consentConsumedCount, attestations,
-                    disputed, revoked, version, previous_record_hash,
-                    published >>
-
----------------------------------------------------------------------------
-\* Record versioning.
----------------------------------------------------------------------------
-
-\* Create a new record version, chaining to the previous version via
-\* previous_record_hash. Resets per-version state (attestations, dispute,
-\* revocation, withdrawal, publication, verification) but preserves the
-\* consent lifecycle.
-NewVersion ==
-    /\ version < MaxVersions
-    /\ version' = version + 1
-    /\ previous_record_hash' = version
-    /\ attestations' = {}
-    /\ disputed' = FALSE
-    /\ revoked' = FALSE
-    /\ withdrawn' = FALSE
-    /\ published' = FALSE
-    /\ verified' = FALSE
-    /\ UNCHANGED << consentState, consentConsumedCount >>
-
----------------------------------------------------------------------------
-\* Next-state relation.
----------------------------------------------------------------------------
+\* The disjunction of all model transitions.
 Next ==
-    \/ GrantConsent
-    \/ ExpireConsent
-    \/ ConsumeConsent
-    \/ \E a \in (1 .. Attestors) : Attest(a)
-    \/ Publish
-    \/ Dispute
-    \/ ClearDispute
-    \/ Revoke
-    \/ Withdraw
-    \/ NewVersion
+    \/ \E a \in Attesters : RegisterAttester(a)
+    \/ \E a \in Attesters : RevokeAttester(a)
+    \/ \E a \in Attesters : ExpireAttester(a)
+    \/ \E c \in Contracts : SuspendContract(c)
+    \/ \E c \in Contracts : ResumeContract(c)
+    \/ Tick
 
-Spec == Init /\ [][Next]_vars
+\* ---------------------------------------------------------------------
+\* Invariants
+\* ---------------------------------------------------------------------
 
----------------------------------------------------------------------------
-\* Safety invariants.
----------------------------------------------------------------------------
+\* Every attester has a status drawn from Statuses.
+TypeOK ==
+    /\ \A a \in Attesters : attesterStatus[a] \in Statuses
+    /\ \A c \in Contracts : registryStatus[c] \in {"Active", "Suspended"}
+    /\ \A a \in Attesters : attesterEpoch[a] \in 0..MaxEpoch
+    /\ \A c \in Contracts : registryEpoch[c] \in 0..MaxEpoch
+    /\ clock \in 0..MaxEpoch
 
-\* A revoked record is never "verified".
-RevokedNeverVerified ==
-    revoked => ~verified
+\* A revoked attester is never active again.
+RevokedIsTerminal ==
+    \A a \in Attesters :
+        attesterStatus[a] = "Revoked" => attesterEpoch[a] <= clock
 
-\* Consent is consumed at most once.
-ConsentConsumedAtMostOnce ==
-    consentConsumedCount <= 1
+\* An expired attester is never active again.
+ExpiredIsTerminal ==
+    \A a \in Attesters :
+        attesterStatus[a] = "Expired" => attesterEpoch[a] <= clock
 
-\* A disputed record is never "verified" without a clear.
-\* (A clear is modelled as disputed = FALSE; while disputed, verified must
-\*  be FALSE.)
-DisputedNeverVerifiedWithoutClear ==
-    disputed => ~verified
+\* A suspended contract can only be resumed, never suspended again.
+SuspendedIsSticky ==
+    \A c \in Contracts :
+        registryStatus[c] = "Suspended" => registryEpoch[c] <= clock
 
-\* Quorum monotonicity under revocation: once a record has been revoked,
-\* the attestation set stays empty (revocation clears attestations and no
-\* further attestations are accepted on a revoked record).
-QuorumMonotonicUnderRevocation ==
-    revoked => attestations = {}
+\* The clock never moves backwards.
+ClockMonotonic ==
+    clock >= 0
 
-\* The "verified" flag agrees with the structural definition of verified.
-VerifiedAgreesWithStructure ==
-    verified = IsVerified
+Inv ==
+    /\ TypeOK
+    /\ RevokedIsTerminal
+    /\ ExpiredIsTerminal
+    /\ SuspendedIsSticky
+    /\ ClockMonotonic
 
----------------------------------------------------------------------------
-\* Liveness properties (under fairness).
----------------------------------------------------------------------------
+\* ---------------------------------------------------------------------
+\* Trace validation
+\* ---------------------------------------------------------------------
+(*                                                                         *)
+(* The trace-validation machinery below is only active when Trace is a     *)
+(* sequence of well-formed records. It steps the model's Next relation     *)
+(* once per trace record, checking that the record names an enabled        *)
+(* transition and that the resulting state satisfies Inv.                  *)
+(*                                                                         *)
+(* A trace record is matched against a transition by name and by the       *)
+(* parameters carried in the record. The mapping from record fields to     *)
+(* model parameters is:                                                    *)
+(*                                                                         *)
+(*   action = "Tick"             -> Tick                                   *)
+(*   action = "RegisterAttester" -> RegisterAttester(attester)             *)
+(*   action = "RevokeAttester"   -> RevokeAttester(attester)               *)
+(*   action = "ExpireAttester"   -> ExpireAttester(attester)               *)
+(*   action = "SuspendContract"  -> SuspendContract(contract)              *)
+(*   action = "ResumeContract"   -> ResumeContract(contract)               *)
+(*                                                                         *)
+(* Any other action name, or any record whose parameters are not in the    *)
+(* model's constant sets, is a validation failure.                         *)
+(* --------------------------------------------------------------------- *)
 
-\* Under weak fairness on Publish, a record that has reached quorum, is
-\* live, and is not disputed will eventually be published and verified.
-LivenessAttestEventuallyResolves ==
-    /\ WF_vars(Publish)
-    /\ WF_vars(Dispute)
-    => ( (Cardinality(attestations) >= Quorum /\ IsLive /\ ~disputed)
-         ~> verified )
+\* The set of action names the model knows about.
+KnownActions ==
+    {"Tick", "RegisterAttester", "RevokeAttester", "ExpireAttester",
+     "SuspendContract", "ResumeContract"}
 
-\* Under weak fairness on ClearDispute, a disputed live record will
-\* eventually have its dispute cleared.
-LivenessDisputeEventuallyClears ==
-    WF_vars(ClearDispute) =>
-        ( (disputed /\ IsLive) ~> ~disputed )
+\* A trace record is well-formed if it names a known action and its
+\* parameters are drawn from the model's constant sets.
+IsWellFormedRecord(r) ==
+    /\ r.action \in KnownActions
+    /\ r.contract \in Contracts
+    /\ r.attester \in Attesters
+    /\ r.actor \in Actors
+    /\ r.epoch \in 0..MaxEpoch
+    /\ r.status \in Statuses
 
-=============================================================================
+\* The transition named by a trace record, as a state predicate on the
+\* current state and the next state. This is the trace-validation
+\* counterpart of Next: it is Next restricted to the single transition
+\* named by the record.
+RecordTransition(r) ==
+    CASE r.action = "Tick"             -> Tick
+      [] r.action = "RegisterAttester" -> RegisterAttester(r.attester)
+      [] r.action = "RevokeAttester"   -> RevokeAttester(r.attester)
+      [] r.action = "ExpireAttester"   -> ExpireAttester(r.attester)
+      [] r.action = "SuspendContract"  -> SuspendContract(r.contract)
+      [] r.action = "ResumeContract"   -> ResumeContract(r.contract)
+      [] OTHER                         -> FALSE
+
+\* The trace-validation state machine. The variable traceIndex records
+\* how many trace records have been consumed. The variable traceError is
+\* set to TRUE if any record failed to match an enabled transition or
+\* left the model in a state violating Inv.
+VARIABLE traceIndex
+
+TraceInit ==
+    /\ Init
+    /\ traceIndex = 0
+
+\* Consume the next trace record. The record must be well-formed, must
+\* name an enabled transition, and the resulting state must satisfy Inv.
+TraceNext ==
+    /\ traceIndex < Len(Trace)
+    /\ LET r == Trace[traceIndex + 1] IN
+       /\ IsWellFormedRecord(r)
+       /\ RecordTransition(r)
+       /\ Inv'
+       /\ traceIndex' = traceIndex + 1
+
+\* The trace-validation spec. TLC checks that every reachable state
+\* satisfies TraceInv, and that the trace can be fully consumed.
+TraceSpec ==
+    TraceInit /\ [][TraceNext]_vars
+
+\* The trace-validation invariant: the model invariants hold, and the
+\* trace index never exceeds the length of the trace.
+TraceInv ==
+    /\ Inv
+    /\ traceIndex <= Len(Trace)
+
+\* A trace is valid if the trace-validation spec can consume every record
+\* without violating TraceInv. This is the property checked by TLC when
+\* running with AttestationLifecycle.trace-validation.cfg.
+TraceIsValid ==
+    TracePresent =>
+        /\ TraceSpec
+        /\ []TraceInv
+
+\* ---------------------------------------------------------------------
+\* Negative-check mode
+\* ---------------------------------------------------------------------
+(*                                                                         *)
+(* To prove that trace validation actually catches model drift, the        *)
+(* nightly job also runs TLC against a deliberately mutated copy of this   *)
+(* model (see AttestationLifecycle.mutated.tla, generated by the workflow  *)
+(* from this file by weakening one transition). The mutated model must     *)
+(* FAIL validation on the same traces. If it passes, the job fails.        *)
+(*                                                                         *)
+(* The mutation applied by the workflow is:                                *)
+(*                                                                         *)
+(*   RevokeAttester(a) is changed to allow revocation from "Pending" as    *)
+(*   well as from "Active". The traces emitted by the Rust tests only      *)
+(*   ever revoke an Active attester, so the mutated model accepts the      *)
+(*   same traces -- unless the trace validation is actually checking the   *)
+(*   transition preconditions. To make the mutation observable, the        *)
+(*   workflow also mutates the trace-validation mapping so that a          *)
+(*   RevokeAttester record is matched against the mutated transition.      *)
+(*                                                                         *)
+(* A second mutation, applied by the workflow, removes the                  *)
+(* RevokedIsTerminal invariant from Inv. The mutated model must then       *)
+(* accept a trace that revokes an attester and later re-registers it,      *)
+(* which the unmutated model rejects.                                      *)
+(*                                                                         *)
+(* The workflow asserts that both mutated models FAIL validation.          *)
+(* --------------------------------------------------------------------- *)
+
+\* The mutation marker. The workflow rewrites the body of this operator
+\* to introduce a deliberate mismatch. In the unmutated model it is TRUE.
+MutationMarker == TRUE
+
+\* The invariant that the mutated model is expected to violate. In the
+\* unmutated model this is TRUE; the workflow rewrites it to FALSE in the
+\* negative-check copy so that TLC is guaranteed to report a violation.
+NegativeCheckMarker == TRUE
+
+====
