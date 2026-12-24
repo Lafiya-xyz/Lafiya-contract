@@ -157,6 +157,9 @@ pub enum Error {
     InputTooLong = 11,
     /// A String input contains characters outside its allowed set.
     InvalidInputCharset = 12,
+    /// The configuration would require more secp256r1 (passkey) verifications
+    /// than fit in the per-transaction instruction budget.
+    PasskeyBudgetExceeded = 13,
 }
 
 /// Maximum length, in bytes, of a role symbol name accepted in a policy.
@@ -207,7 +210,28 @@ pub const EVENT_VERSION: u32 = 1;
 /// the transaction CPU limit in `config/network-limits.json`. The worst case
 /// is dominated by secp256r1 verification, so the bound is chosen against an
 /// all-passkey set. Re-derive with `lafiya-bench` before changing.
+///
+/// Note that `MAX_SIGNERS` bounds the *number* of signatures only; the number
+/// of secp256r1 verifications is separately bounded by
+/// [`MAX_PASSKEY_SIGNERS`], which is what actually keeps `__check_auth`
+/// (plus the heaviest registry admin call) inside the per-transaction
+/// instruction limit.
 pub const MAX_SIGNERS: u32 = 16;
+
+/// Maximum number of secp256r1 (passkey) signers that may be configured, and
+/// therefore the maximum number of secp256r1 verifications a single
+/// `__check_auth` can perform.
+///
+/// secp256r1 verification costs roughly an order of magnitude more CPU than
+/// ed25519. Benchmarks in `docs/benchmarks.md` show that an all-passkey
+/// authorization at `MAX_SIGNERS` combined with the heaviest registry admin
+/// call exceeds the per-transaction instruction limit, so the passkey count is
+/// capped here. Configurations whose effective threshold cannot be met without
+/// more than this many passkey verifications are rejected at `set_policy`,
+/// `set_signers`, `replace_signer`, and the constructors.
+///
+/// Re-derive with `lafiya-bench` before changing.
+pub const MAX_PASSKEY_SIGNERS: u32 = 8;
 
 /// Maximum length, in bytes, of WebAuthn client data accepted per signature.
 ///
@@ -856,6 +880,10 @@ impl MultisigAccount {
                 role: None,
             });
         }
+        // `set_signers` only configures ed25519 keys, so the passkey budget is
+        // trivially satisfied; the check is still run so the rejection rule is
+        // uniform across every configuration entry point.
+        Self::validate_passkey_budget(&configs, threshold, threshold, &Vec::new(&env))?;
         let role_requirements = Vec::new(&env);
         Self::set_policy(env, configs, threshold, threshold, role_requirements, false)
     }
@@ -1005,6 +1033,87 @@ impl MultisigAccount {
         Ok(())
     }
 
+    /// Reject configurations whose effective threshold cannot be satisfied
+    /// without more than [`MAX_PASSKEY_SIGNERS`] secp256r1 verifications.
+    ///
+    /// The effective threshold is the largest number of signatures a valid
+    /// authorization may be forced to carry: `minimum_signers`, or the number
+    /// of signers needed to reach `weight_threshold` when weights are not
+    /// uniform. Because signatures are ordered by key type, an authorization
+    /// that includes any passkey must include all passkeys that sort before
+    /// the last one it uses, so the worst case is bounded by the total number
+    /// of configured passkeys. We therefore require that the number of
+    /// configured passkeys does not exceed the budget, and that the effective
+    /// threshold does not exceed the budget either.
+    fn validate_passkey_budget(
+        signers: &Vec<SignerConfig>,
+        weight_threshold: u32,
+        minimum_signers: u32,
+        role_requirements: &Vec<RoleRequirement>,
+    ) -> Result<(), Error> {
+        let mut passkey_count = 0u32;
+        // loop-bound: MAX_SIGNERS -- bounded by the policy signer cap
+        for signer in signers.iter() {
+            if matches!(signer.public_key, SignerKey::Secp256r1(_)) {
+                passkey_count += 1;
+            }
+        }
+        if passkey_count > MAX_PASSKEY_SIGNERS {
+            return Err(Error::PasskeyBudgetExceeded);
+        }
+
+        // Effective threshold: the smallest number of signers that can meet
+        // the weight and count minimums. If that exceeds the passkey budget
+        // and the set contains passkeys, an authorization may be forced to
+        // verify more passkeys than the budget allows.
+        let mut effective_threshold = minimum_signers;
+        if weight_threshold > 0 {
+            let mut sorted_weights = Vec::new(&signers.env());
+            // loop-bound: MAX_SIGNERS -- bounded by the policy signer cap
+            for signer in signers.iter() {
+                sorted_weights.push_back(signer.weight);
+            }
+            // Insertion sort descending; the set is tiny (<= MAX_SIGNERS).
+            let len = sorted_weights.len();
+            // loop-bound: MAX_SIGNERS -- bounded by the policy signer cap
+            for i in 1..len {
+                let value = sorted_weights.get_unchecked(i);
+                let mut j = i;
+                while j > 0 && sorted_weights.get_unchecked(j - 1) < value {
+                    sorted_weights.set(j, sorted_weights.get_unchecked(j - 1));
+                    j -= 1;
+                }
+                sorted_weights.set(j, value);
+            }
+            let mut accumulated = 0u32;
+            let mut needed = 0u32;
+            // loop-bound: MAX_SIGNERS -- bounded by the policy signer cap
+            for weight in sorted_weights.iter() {
+                if accumulated >= weight_threshold {
+                    break;
+                }
+                accumulated = accumulated.saturating_add(weight);
+                needed += 1;
+            }
+            if needed > effective_threshold {
+                effective_threshold = needed;
+            }
+        }
+
+        // Role requirements can also force additional signers.
+        // loop-bound: ACCEPTED(admin) -- iterates the admin-configured role requirements
+        for requirement in role_requirements.iter() {
+            if requirement.minimum > effective_threshold {
+                effective_threshold = requirement.minimum;
+            }
+        }
+
+        if passkey_count > 0 && effective_threshold > MAX_PASSKEY_SIGNERS {
+            return Err(Error::PasskeyBudgetExceeded);
+        }
+        Ok(())
+    }
+
     fn validate_policy(
         signers: &Vec<SignerConfig>,
         weight_threshold: u32,
@@ -1068,6 +1177,13 @@ impl MultisigAccount {
                 return Err(Error::InvalidPolicy);
             }
         }
+
+        Self::validate_passkey_budget(
+            signers,
+            weight_threshold,
+            minimum_signers,
+            role_requirements,
+        )?;
         Ok(())
     }
 
@@ -1377,6 +1493,18 @@ impl CustomAccountInterface for MultisigAccount {
 
         if signatures.len() > MAX_SIGNERS {
             return Err(Error::SignerLimitExceeded);
+        }
+
+        // Bound the number of secp256r1 verifications to the measured budget.
+        let mut passkey_signatures = 0u32;
+        // loop-bound: MAX_SIGNERS -- bounded by the signature cap above
+        for signature in signatures.iter() {
+            if matches!(signature.public_key, SignerKey::Secp256r1(_)) {
+                passkey_signatures += 1;
+            }
+        }
+        if passkey_signatures > MAX_PASSKEY_SIGNERS {
+            return Err(Error::PasskeyBudgetExceeded);
         }
 
         if signatures.len() < policy.minimum_signers {

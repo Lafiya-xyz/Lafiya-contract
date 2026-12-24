@@ -2,10 +2,13 @@
 
 use soroban_sdk::{Env, IntoVal, Val};
 
+use crate::migration::MigrationState;
+
 /// Error types for pause operations.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PauseError {
     ContractPaused,
+    MigrationInProgress,
 }
 
 /// Trait for providing contract-specific pause storage key.
@@ -44,5 +47,36 @@ impl Pausable {
             return Err(PauseError::ContractPaused);
         }
         Ok(())
+    }
+
+    /// Check whether a storage migration is currently in progress.
+    ///
+    /// A migration is considered in progress when a `MigrationState` is stored in
+    /// instance storage and has not yet been marked `done`.
+    pub fn is_migration_in_progress(env: &Env) -> bool {
+        match env.storage().instance().get::<_, MigrationState>(&MigrationState::storage_key()) {
+            Some(state) => !state.done,
+            None => false,
+        }
+    }
+
+    /// Require that no storage migration is in progress.
+    ///
+    /// Returns `PauseError::MigrationInProgress` while a migration is unfinished.
+    pub fn require_not_migrating(env: &Env) -> Result<(), PauseError> {
+        if Self::is_migration_in_progress(env) {
+            return Err(PauseError::MigrationInProgress);
+        }
+        Ok(())
+    }
+
+    /// Guard for state-changing entrypoints: blocks both when the contract is
+    /// paused and while a storage migration is in progress.
+    ///
+    /// Read-only entrypoints should not call this guard so that reads remain
+    /// available mid-migration.
+    pub fn require_not_paused_or_migrating<K: PausableKeys>(env: &Env) -> Result<(), PauseError> {
+        Self::require_not_paused::<K>(env)?;
+        Self::require_not_migrating(env)
     }
 }
