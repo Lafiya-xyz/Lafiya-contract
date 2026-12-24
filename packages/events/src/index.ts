@@ -1,4 +1,5 @@
 export * from "./generated.js";
+export { webhookSignature, verifyWebhookSignature } from "./webhook.js";
 export type { EventSpec, FieldSpec, SpecType } from "./spec.js";
 export {
   decodeEvent,
