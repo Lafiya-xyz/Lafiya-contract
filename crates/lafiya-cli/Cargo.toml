@@ -12,6 +12,9 @@ name = "lafiya-cli"
 path = "src/main.rs"
 
 [dependencies]
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+stellar-strkey = "0.0.18"
+zeroize = "1"
 lafiya-config = { path = "../lafiya-config" }
 lafiya-rpc-resilience = { path = "../lafiya-rpc-resilience" }
 lafiya-qr = { path = "../lafiya-qr" }

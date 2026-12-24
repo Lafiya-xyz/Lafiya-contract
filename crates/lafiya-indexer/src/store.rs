@@ -117,7 +117,7 @@ pub struct Subscription {
 }
 
 /// A delivery claimed for sending.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Delivery {
     pub id: i64,
     pub subscription_id: i64,
