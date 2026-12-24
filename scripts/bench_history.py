@@ -15,6 +15,13 @@ Usage:
     scripts/bench_history.py backfill --history DIR [--count 50] [--ref main]
     scripts/bench_history.py alerts   --history DIR [--json PATH] [--markdown PATH]
     scripts/bench_history.py render   --history DIR --out PATH
+    scripts/bench_history.py measure  --commit SHA --out FILE
+    scripts/bench_history.py diff     --base FILE --head FILE [--markdown PATH] [--allow-increase]
+
+`diff` is the PR gate. Contract budgets are deterministic, so any increase in
+a tracked metric is a change, not noise: it fails unless the PR carries the
+`budget-change-approved` label (passed here as --allow-increase). Decreases
+and metrics that appear or disappear are reported but never fail.
 
 Alerting (budgets/trend.json) uses hysteresis to keep noise down. A metric
 raises once it is more than `tolerance` above the median of its previous
@@ -352,6 +359,64 @@ def render_page(entries: list[Json], cfg: Json) -> str:
     return PAGE.replace("__SUMMARY__", summary).replace("__DATA__", blob)
 
 
+@dataclass
+class Change:
+    metric: str
+    base: float | None
+    head: float | None
+
+    @property
+    def increased(self) -> bool:
+        return self.base is not None and self.head is not None and self.head > self.base
+
+
+def budget_changes(base: Json, head: Json, cfg: Json) -> list[Change]:
+    """Tracked metrics whose value differs between two measurements."""
+    wanted = set(cfg["metrics"])
+    base_m, head_m = base.get("metrics", {}), head.get("metrics", {})
+    changes = []
+    for key in sorted(set(base_m) | set(head_m)):
+        if key.rsplit("/", 1)[-1] not in wanted:
+            continue
+        b = None if key not in base_m else float(base_m[key])
+        h = None if key not in head_m else float(head_m[key])
+        if b != h:
+            changes.append(Change(key, b, h))
+    return changes
+
+
+def _status(c: Change) -> str:
+    if c.base is None:
+        return "added"
+    if c.head is None:
+        return "removed"
+    return "increase" if c.increased else "decrease"
+
+
+def diff_markdown(changes: list[Change], allow_increase: bool) -> str:
+    if not changes:
+        return "Contract budgets unchanged.\n"
+    lines = [
+        "Contract budget changes against the PR base (see docs/benchmarks.md).",
+        "",
+        "| Metric | Base | Head | Change | Status |",
+        "| --- | ---: | ---: | ---: | --- |",
+    ]
+    for c in changes:
+        base = "–" if c.base is None else f"{c.base:,.0f}"
+        head = "–" if c.head is None else f"{c.head:,.0f}"
+        pct = "–" if c.base is None or c.head is None else f"{ratio(c.head, c.base):+.2%}"
+        status = _status(c)
+        if status == "increase":
+            status = (
+                "increase (approved)"
+                if allow_increase
+                else "**increase: needs `budget-change-approved`**"
+            )
+        lines.append(f"| `{c.metric}` | {base} | {head} | {pct} | {status} |")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", type=Path, default=ROOT)
@@ -378,10 +443,46 @@ def main(argv: list[str] | None = None) -> int:
     ren.add_argument("--history", type=Path, required=True)
     ren.add_argument("--out", type=Path, required=True)
 
+    ms = sub.add_parser("measure", help="measure one commit into a metrics file")
+    ms.add_argument("--commit", required=True)
+    ms.add_argument("--out", type=Path, required=True)
+    ms.add_argument("--measure-cmd", default=DEFAULT_MEASURE)
+
+    df = sub.add_parser("diff", help="gate budget changes against a base measurement")
+    df.add_argument("--base", type=Path, required=True)
+    df.add_argument("--head", type=Path, required=True)
+    df.add_argument("--markdown", type=Path)
+    df.add_argument(
+        "--allow-increase",
+        action="store_true",
+        help="the PR carries the budget-change-approved label",
+    )
+
     args = parser.parse_args(argv)
     cfg: Json = json.loads(args.config.read_text())
 
-    if args.command == "record":
+    if args.command == "measure":
+        result = measure(args.repo, args.commit, args.measure_cmd)
+        if result is None:
+            print(f"cannot measure {args.commit}", file=sys.stderr)
+            return 1
+        args.out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    elif args.command == "diff":
+        changes = budget_changes(
+            json.loads(args.base.read_text()), json.loads(args.head.read_text()), cfg
+        )
+        table = diff_markdown(changes, args.allow_increase)
+        if args.markdown:
+            args.markdown.write_text(table)
+        sys.stdout.write(table)
+        blocked = [c.metric for c in changes if c.increased]
+        if blocked and not args.allow_increase:
+            print(
+                f"budget increase without budget-change-approved: {', '.join(blocked)}",
+                file=sys.stderr,
+            )
+            return 1
+    elif args.command == "record":
         print(record(args.history, args.repo, args.commit, json.loads(args.metrics.read_text())))
     elif args.command == "backfill":
         commits = git(
