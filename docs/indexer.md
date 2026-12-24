@@ -85,6 +85,11 @@ final; data at or below it will not be rolled back by a reorg.
 | `LAFIYA_ATTESTATION_REGISTRY` | required | `C...` contract ID. |
 | `LAFIYA_INCENTIVE_POOL` | none | `C...` contract ID of the incentive pool. Pool events are indexed only when set. |
 | `LAFIYA_START_LEDGER` | none | First ledger to ingest on an empty database: the ledger the contracts were deployed in. Ignored once a checkpoint exists. |
+| `LAFIYA_ARCHIVE_URL` | none | Galexie data lake root (`s3://...` or `gs://...`). Enables the archive source for backfill. |
+| `LAFIYA_ARCHIVE_CONCURRENCY` | `4` | Ledger ranges fetched and decoded in parallel by the archive source. |
+| `LAFIYA_ARCHIVE_RANGE_LEDGERS` | `100000` | Ledgers per parallel range. |
+| `LAFIYA_ARCHIVE_BATCH_LEDGERS` | `64` | Ledgers per ordered commit batch. |
+| `LAFIYA_ARCHIVE_MAX_IN_FLIGHT` | `8` | Decoded batches buffered ahead of the ordered committer. |
 | `LAFIYA_LISTEN` | `0.0.0.0:8080` | API listen address. |
 | `LAFIYA_POLL_INTERVAL_SECS` | `5` | Delay between polls once caught up. |
 | `LAFIYA_PAGE_LIMIT` | `200` | `getEvents` page size. |
@@ -242,6 +247,34 @@ predates the RPC retention window. The indexer models this as an
 the same event objects as `getEvents`, so the archive and live RPC paths share
 one ingestion pipeline.
 
+### Archive source: Galexie data lake
+
+`ArchiveSource` (`crates/lafiya-indexer/src/ingest.rs`) reads
+`LedgerCloseMeta` records from a Galexie data lake on S3 or GCS and extracts
+the contract events for the configured contract IDs. It is selected with
+`LAFIYA_ARCHIVE_URL` (for example `s3://my-bucket/galexie/` or
+`gs://my-bucket/galexie/`); credentials come from the standard cloud SDK
+environment (`AWS_*` / `GOOGLE_APPLICATION_CREDENTIALS`), never from indexer
+configuration. Each object is streamed, not downloaded whole, and the
+extracted events are shaped exactly like `getEvents` results so they flow
+through the same decoding and storage path.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LAFIYA_ARCHIVE_URL` | none | Data lake root (`s3://...` or `gs://...`). Enables `ArchiveSource`. |
+| `LAFIYA_ARCHIVE_CONCURRENCY` | `4` | Number of ledger ranges fetched and decoded in parallel. |
+| `LAFIYA_ARCHIVE_RANGE_LEDGERS` | `100000` | Size of each parallel ledger range. |
+| `LAFIYA_ARCHIVE_BATCH_LEDGERS` | `64` | Ledgers per commit batch (one checkpoint interval). |
+| `LAFIYA_ARCHIVE_MAX_IN_FLIGHT` | `8` | Maximum decoded batches buffered ahead of the ordered committer. |
+
+Throughput is bounded by `LAFIYA_ARCHIVE_CONCURRENCY` and
+`LAFIYA_ARCHIVE_MAX_IN_FLIGHT`; raise them until the database write path
+saturates. Decoding is parallel, but **commits are ordered**: batches are
+applied to Postgres strictly in ledger order, and a batch is only committed
+once every earlier ledger has been committed. A slow or failed range therefore
+stalls the committer rather than letting later ledgers overtake it, and a
+crash leaves the database at the last contiguous committed ledger.
+
 ### Choosing and trusting a data source
 
 An archive is only usable if its data can be **verified against checkpoint
@@ -307,7 +340,8 @@ database and backfill again.
 Backfill is **resumable**: progress is recorded per ledger range, so an
 interrupted backfill continues from the last committed range instead of
 restarting. It is also **parallelizable by ledger range**: split the export
-into contiguous ranges (for example 100k ledgers each) and backfill them
+into contiguous ranges (for example 100k ledgers each, or
+`LAFIYA_ARCHIVE_RANGE_LEDGERS` for the archive source) and backfill them
 concurrently. Ranges are applied in chain order per range; the checkpoint is
 only advanced across a range once every earlier range is complete, so a
 partially backfilled database is never treated as caught up.
@@ -320,6 +354,16 @@ the backfill's `--through-ledger N` must be at or before the RPC's current
 verifies that the archive's last ledger and the RPC's first served ledger are
 contiguous (no gap, no overlap) before it begins live ingestion. If the
 boundary cannot be verified, it refuses to hand off and exits non-zero.
+
+The handoff is recorded as a checkpoint, so a restart after the switch resumes
+from RPC without re-reading the archive. Verification compares the ledger hash
+of the last archived ledger (from the archive's checkpoint metadata) with the
+hash the RPC reports for the same ledger; a mismatch aborts the handoff with a
+`handoff hash mismatch` error naming the ledger, and nothing is committed past
+the last verified ledger. The archive's checkpoint hashes are also checked
+against the network's published history-archive checkpoints (every 64 ledgers)
+as ranges are committed, so an archive that disagrees with the network is
+refused with an `unverifiable archive` error.
 
 ### Cost of a full backfill
 

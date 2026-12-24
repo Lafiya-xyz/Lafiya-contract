@@ -6,9 +6,18 @@
     "lib": ["ES2022", "DOM"],
     "strict": true,
     "declaration": true,
-    "outDir": "dist",
+    "declarationMap": true,
+    "sourceMap": true,
+    "outDir": "dist/esm",
     "rootDir": "src",
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "isolatedModules": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "resolveJsonModule": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["dist", "node_modules"]
 }

@@ -4,6 +4,7 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::decode::{cursor_ledger, decode, DecodeError, LafiyaEvent, RawEvent};
+use crate::metrics;
 
 /// Default number of rows deleted per batch by [`prune`].
 pub const PRUNE_BATCH_SIZE: i64 = 500;
@@ -51,6 +52,16 @@ pub enum StoreError {
         ledger: u32,
         stored: String,
         observed: String,
+    },
+    /// An event carried a (contract, topic, version) triple that the generated
+    /// schema does not recognize. It is quarantined in `raw_events_unknown`
+    /// rather than dropped; this error is only returned when the quarantine
+    /// write itself fails.
+    #[error("failed to quarantine unknown event {event_id}: {source}")]
+    Quarantine {
+        event_id: String,
+        #[source]
+        source: sqlx::Error,
     },
 }
 
@@ -284,7 +295,22 @@ pub async fn apply_page(
     }
     let mut applied = 0;
     for raw in events.iter().filter(|e| e.in_successful_contract_call) {
-        let event = decode_versioned(raw)?;
+        let event = match decode_versioned(raw) {
+            Ok(event) => event,
+            Err(DecodeError::UnknownEvent { .. }) => {
+                // Unknown (contract, topic, version) triples are quarantined
+                // instead of dropped, atomically with the page and checkpoint.
+                quarantine_unknown_event(&mut tx, raw).await.map_err(|source| {
+                    StoreError::Quarantine {
+                        event_id: raw.id.clone(),
+                        source,
+                    }
+                })?;
+                metrics::record_unknown_event_quarantined(&raw.contract_id);
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
         // `raw_events` is partitioned by ledger range; make sure the target
         // partition exists before inserting into it.
         ensure_raw_events_partition(&mut tx, raw.ledger).await?;
@@ -329,6 +355,32 @@ pub async fn apply_page(
     .await?;
     tx.commit().await?;
     Ok(applied)
+}
+
+/// Quarantine an event whose (contract, topic, version) triple is not in the
+/// generated schema. Idempotent by `(id, ledger)` so page replays do not
+/// duplicate rows.
+async fn quarantine_unknown_event(
+    tx: &mut Transaction<'_, Postgres>,
+    raw: &RawEvent,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO raw_events_unknown
+             (id, contract_id, ledger, ledger_closed_at, tx_hash, topics, value, reason)
+         VALUES ($1, $2, $3, $4::text::timestamptz, $5, $6, $7, $8)
+         ON CONFLICT (id, ledger) DO NOTHING",
+    )
+    .bind(&raw.id)
+    .bind(&raw.contract_id)
+    .bind(i64::from(raw.ledger))
+    .bind(&raw.ledger_closed_at)
+    .bind(&raw.tx_hash)
+    .bind(&raw.topic)
+    .bind(&raw.value)
+    .bind("unknown_event_version")
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Record the hash of an ingested ledger. Returns `Err(StoreError::Reorg)` if a
@@ -1125,6 +1177,63 @@ mod tests {
             Some("root1".to_string())
         );
         assert_eq!(latest_status_list_epoch(&pool).await?, Some(1));
+        Ok(())
+    }
+
+    /// An event with an unknown (contract, topic, version) triple is
+    /// quarantined in `raw_events_unknown` instead of being dropped, and the
+    /// page checkpoint still advances.
+    #[sqlx::test]
+    async fn unknown_event_version_is_quarantined(pool: PgPool) -> sqlx::Result<()> {
+        MIGRATOR.run(&pool).await.unwrap();
+        let raw = RawEvent {
+            id: "evt-unknown".into(),
+            contract_id: "C".into(),
+            ledger: 7,
+            ledger_closed_at: "2024-01-01T00:00:00Z".into(),
+            tx_hash: "tx".into(),
+            topic: vec!["lafiya".into(), "future_event".into(), "v99".into()],
+            value: Value::String("opaque".into()),
+            in_successful_contract_call: true,
+        };
+        let next = Checkpoint {
+            cursor: Some("cursor-7".into()),
+            ledger: 7,
+            checkpoint_hash: None,
+            fencing_token: 0,
+        };
+        let applied = apply_page(&pool, std::slice::from_ref(&raw), &next).await?;
+        assert_eq!(applied, 0);
+
+        let (contract_id, topics, value, reason): (String, Vec<String>, Value, String) =
+            sqlx::query_as(
+                "SELECT contract_id, topics, value, reason
+                 FROM raw_events_unknown WHERE id = $1 AND ledger = $2",
+            )
+            .bind(&raw.id)
+            .bind(i64::from(raw.ledger))
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(contract_id, "C");
+        assert_eq!(topics, raw.topic);
+        assert_eq!(value, raw.value);
+        assert_eq!(reason, "unknown_event_version");
+
+        // Replaying the same page does not duplicate the quarantined row.
+        apply_page(&pool, std::slice::from_ref(&raw), &next).await?;
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM raw_events_unknown WHERE id = $1 AND ledger = $2",
+        )
+        .bind(&raw.id)
+        .bind(i64::from(raw.ledger))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(count, 1);
+
+        // The checkpoint still advanced past the quarantined event.
+        let stored = checkpoint(&pool).await?.expect("checkpoint stored");
+        assert_eq!(stored.ledger, 7);
+        assert_eq!(stored.cursor.as_deref(), Some("cursor-7"));
         Ok(())
     }
 
