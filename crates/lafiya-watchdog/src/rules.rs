@@ -127,6 +127,18 @@ pub fn default_rules() -> Vec<EventRule> {
             &["work_item_proposed", "work_item_endorsed"],
             Severity::Info,
         ),
+        // incentive-pool: payout-address binding changes must alert the CHW
+        // over SMS so a stolen session key cannot silently redirect funds (#850).
+        rule(
+            "payout_address_scheduled",
+            &["payout_address_scheduled"],
+            Severity::High,
+        ),
+        rule(
+            "payout_address_cancelled",
+            &["payout_address_cancelled"],
+            Severity::Info,
+        ),
         // incentive-pool: multi-asset, push disbursement, approval voiding,
         // and per-identity caps.
         rule(

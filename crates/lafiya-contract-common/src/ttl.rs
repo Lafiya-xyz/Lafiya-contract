@@ -326,3 +326,15 @@ mod tests {
         assert!(INSTANCE_LIFETIME_THRESHOLD < MAX_TTL_HORIZON);
     }
 }
+
+/// Config-entry TTL policy: rarely rewritten, so entries are bumped to the
+/// long config horizon rather than the short instance bump.
+pub const CONFIG_LIFETIME_THRESHOLD: u32 = INSTANCE_LIFETIME_THRESHOLD;
+pub const CONFIG_BUMP_AMOUNT: u32 = MAX_TTL_HORIZON;
+/// Retention applied to superseded status-list epochs once a newer epoch is
+/// promoted, so in-flight verifications that already read the old root can
+/// still fetch the matching segments.
+pub const STATUS_LIST_EPOCH_RETENTION: u32 = MAX_TTL_HORIZON;
+/// Minimum retention a superseded status-list epoch may be given; requests
+/// below it are rejected so old epochs cannot be dropped early.
+pub const MIN_STATUS_LIST_EPOCH_RETENTION: u32 = INSTANCE_BUMP_AMOUNT;
