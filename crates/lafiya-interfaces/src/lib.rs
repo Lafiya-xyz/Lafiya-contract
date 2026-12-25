@@ -1,5 +1,4 @@
 #![no_std]
-
 //! Shared cross-contract interface traits for the Lafiya contracts.
 //!
 //! This crate is the single source of truth for cross-contract client traits.
@@ -12,32 +11,54 @@
 //! exported interface matches the shared trait (see the `impl` checks in each
 //! provider crate).
 
-use soroban_sdk::{contractclient, Address, Env, Vec};
+use soroban_sdk::{contractclient, contracttype, Address, Env, Vec};
 
-/// Client trait for the `attestation-registry` contract.
+/// Client trait for the `attester-registry` contract.
 ///
-/// Mirrors the public interface of `contracts/attestation-registry`. The
-/// provider crate must implement this trait (or otherwise assert conformance)
+/// Mirrors the public interface of `contracts/attester-registry`. The
+/// provider crate implements this trait (or otherwise asserts conformance)
 /// so that signature drift is caught at build time.
 #[contractclient(name = "AttesterRegistryClient")]
 pub trait AttesterRegistry {
     /// Register a new attester with the given metadata.
     fn register_attester(env: Env, attester: Address, metadata: Vec<u8>);
-
     /// Revoke an attester's registration.
     fn revoke_attester(env: Env, attester: Address);
-
     /// Returns `true` if `attester` is currently registered and active.
     fn is_attester(env: Env, attester: Address) -> bool;
-
     /// Returns `true` if the given session is valid for `attester`.
     fn is_session_valid(env: Env, attester: Address, session_id: u64) -> bool;
-
     /// Create a new session for `attester`, returning the session id.
     fn create_session(env: Env, attester: Address) -> u64;
-
     /// Invalidate an existing session.
     fn invalidate_session(env: Env, attester: Address, session_id: u64);
+    /// Returns the successor key `attester` was rotated to, if any.
+    fn get_attester_rotation(env: Env, attester: Address) -> Option<Address>;
+}
+
+/// Client trait for the `attestation-registry` contract.
+///
+/// Consumers (the incentive pool) consult it for proof-of-work checks.
+#[contractclient(name = "AttestationRegistryClient")]
+pub trait AttestationRegistry {
+    /// Status of the attestation `attester` recorded for `record_hash`.
+    fn get_attester_attestation_status(
+        env: Env,
+        record_hash: soroban_sdk::BytesN<32>,
+        attester: Address,
+    ) -> AttesterAttestationStatus;
+}
+
+/// Lifecycle of one attestation, as seen by the attestation-registry.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AttesterAttestationStatus {
+    /// Recorded and not yet revoked or withdrawn.
+    Active,
+    /// Revoked by the attester or an operator.
+    Revoked,
+    /// Withdrawn by the attester.
+    Withdrawn,
 }
 
 /// Client trait for the `incentive-pool` contract.
@@ -46,44 +67,29 @@ pub trait AttesterRegistry {
 /// contracts use this trait instead of a hand-copied definition.
 #[contractclient(name = "IncentivePoolClient")]
 pub trait IncentivePool {
-    /// Deposit `amount` of the pool token from `from`.
-    fn deposit(env: Env, from: Address, amount: i128);
-
+    /// Deposit `amount` of the pool token from the admin into the pool.
+    fn fund(env: Env, amount: i128);
     /// Withdraw `amount` of the pool token to `to`.
     fn withdraw(env: Env, to: Address, amount: i128);
-
-    /// Claim accrued incentives for `claimant`.
-    fn claim(env: Env, claimant: Address) -> i128;
-
-    /// Returns the claimable balance for `claimant`.
-    fn claimable(env: Env, claimant: Address) -> i128;
-
-    /// Returns the total balance held by the pool.
+    /// Claim the payout of an approved work item.
+    fn claim(env: Env, work_item_id: soroban_sdk::BytesN<32>);
+    /// Returns the pool's token custody balance.
     fn total_balance(env: Env) -> i128;
 }
 
 /// Client trait for the `health-records` contract.
-///
-/// Mirrors the public interface of `contracts/health-records`. Consuming
-/// contracts use this trait instead of a hand-copied definition.
 #[contractclient(name = "HealthRecordsClient")]
 pub trait HealthRecords {
     /// Grant `grantee` read access to the record owned by `owner`.
     fn grant_access(env: Env, owner: Address, grantee: Address);
-
     /// Revoke `grantee`'s read access to the record owned by `owner`.
     fn revoke_access(env: Env, owner: Address, grantee: Address);
-
     /// Returns `true` if `grantee` may read `owner`'s record.
     fn has_access(env: Env, owner: Address, grantee: Address) -> bool;
-
-    /// Store an encrypted record blob for `owner`, returning its id.
-    fn put_record(env: Env, owner: Address, payload: Vec<u8>) -> u64;
-
-    /// Fetch the encrypted record blob with `record_id` for `owner`.
-    fn get_record(env: Env, owner: Address, record_id: u64) -> Vec<u8>;
 }
 
+pub use AttestationRegistryClient;
+pub use AttesterAttestationStatus;
 pub use AttesterRegistryClient;
 pub use HealthRecordsClient;
 pub use IncentivePoolClient;
