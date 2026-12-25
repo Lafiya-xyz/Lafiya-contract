@@ -294,3 +294,34 @@ its checkpoint, a leader killed mid-page leaves no partial effect and the new
 leader re-processes that page exactly once. Failover time is bounded by the
 lease TTL and is measured and documented in the deployment guide, which also
 includes a Kubernetes example (leader-elected Deployment plus read replicas).
+
+### `incentive-pool` events (interface v2)
+
+The incentive pool publishes the following events after the interface-v2
+changes (#846–#849). Indexers should consume them alongside the pool's
+funding, approval, payout and vesting activity:
+
+- `AdminTransferred`, `Initialized`, `Paused`, `Unpaused` (`incentive-pool`)
+- `PoolFunded`, `PoolWithdrawn` (`incentive-pool`)
+- `BalanceMismatch` (`incentive-pool`) — a funding balance delta differed
+  from the requested amount (fee-on-transfer behaviour)
+- `DriftResolved` (`incentive-pool`) — the admin accepted an observed custody
+  drift as the new accounting baseline
+- `ClawbackObserved` (`incentive-pool`) — the accepted drift was negative,
+  i.e. custody decreased without a pool operation (issuer clawback) (#847)
+- `WorkItemApproved` (`incentive-pool`)
+- `PayoutRateProposed`, `PayoutRateApplied` (`incentive-pool`)
+- `PayoutClaimed` (`incentive-pool`)
+- `PayoutAddressScheduled` (`incentive-pool`)
+- `AttesterRegistryRepointed` (`incentive-pool`)
+- `AttestationRegistryRepointed` (`incentive-pool`)
+- `EpochConfigProposed` (`incentive-pool`) — carries `effective_at`, the
+  earliest apply time of the proposal
+- `EpochConfigApplied` (`incentive-pool`) — carries `effective_from`, the
+  first epoch boundary at which the applied config governs (#846)
+- `WorkItemHeld` (`incentive-pool`) — a payout was parked because its backing
+  attestation record is disputed (#849)
+- `WorkItemHeldReleased` (`incentive-pool`) — a held payout resumed after the
+  dispute cleared (#849)
+- `VestingGrantCreated`, `VestingClaimed`, `VestingForfeited`
+  (`incentive-pool`)

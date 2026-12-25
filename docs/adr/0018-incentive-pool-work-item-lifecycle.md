@@ -90,3 +90,50 @@ balance checks and by `resolve_drift`, not by runtime panics.
   so `catalog/*.json` and `@lafiya/events` do not cover it. Registering it
   (snapshot, bindings) and indexer/watchdog handling of the new events are
   follow-ups.
+
+## Update: attestation-linked payouts and the Held state (#849)
+
+Approvals derived from an attestation (`approve_attested_work_item`,
+`approve_work_items`) persist a work-item id to `record_hash` link. `claim`
+re-validates that link at payout time:
+
+- `get_attester_attestation_status(record_hash, attester)` must report
+  `Active`; `Revoked` and `Withdrawn` attestations fail the claim with
+  `AttestationNotActive`, so an attestation revoked between approval and
+  claim can no longer be paid.
+- `get_verification_state(record_hash)` gates the record-level overlay:
+  `Disputed` parks the payout in a Held state (`WorkItemHeld` flag,
+  `WorkItemHeld` event) and fails the claim with `WorkItemHeld`; once the
+  dispute clears, the unchanged claim succeeds and publishes
+  `WorkItemHeldReleased`. `NeverAttested`, `Withdrawn` and `Revoked` record
+  states fail like their per-attester counterparts.
+- The override and scheduled approval paths intentionally carry no
+  `record_hash`, so they keep the pre-existing lifecycle; the gate binds only
+  attest-backed payouts.
+- A registry that traps or returns unexpected types fails closed with
+  `DependencyError`; an unconfigured attestation registry disables the gate
+  rather than blocking every payout.
+
+## Update: reservation split (#848 bookkeeping)
+
+`TotalReserved` (`get_total_reserved`) remains the union liability gating
+`withdraw`, but is now maintained as the sum of two persistent counters:
+`VestingReserved` (`get_reserved_vesting`, also exposed as
+`get_total_vesting_reserved` and `get_reserved_liabilities`) for live grant
+reserves, and `ItemReserved` for approved-but-unclaimed work items. Grants
+reserve on creation and release on payout or forfeiture; item approvals
+reserve and release on claim or sweep. The split lets the solvency invariant
+and property harnesses reason about grant liabilities independently of
+approval promises.
+
+## Update: vesting precision (#848)
+
+`get_vested_amount` delegates to the pure `accounting::vested_amount`, which
+computes the floored linear share with a multiplication-free decomposition
+(`total / duration * elapsed + total % duration * elapsed / duration`). Every
+intermediate is bounded by `total`, so the documented maximum supported grant
+size is `i128::MAX` with no overflow path (previously the overflowing product
+saturated to the full grant early). Creation additionally rejects a cliff
+longer than the duration, and requires an allowlisted attester. A proptest
+drives random claim schedules and asserts that cumulative claims never exceed
+the vested amount at any time and total exactly `total` once vesting ends.

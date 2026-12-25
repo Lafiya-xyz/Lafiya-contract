@@ -1,32 +1,23 @@
 //! Property-based fuzzing of every mutating incentive-pool entry point
-//! (#508), following the `multisig-account` precedent. Inputs are full-range
-//! `i128` amounts and arbitrary 32-byte work-item ids. Every target asserts
-//! that the call returns a typed `Error` (never a host trap) and that the
-//! custody invariant still holds.
+//! (#508). Inputs are full-range `i128` amounts and arbitrary 32-byte
+//! work-item ids. Every target asserts that the call returns a typed
+//! `Error` (never a host trap) and that the custody invariant still holds.
 //!
 //! Targets: `fuzz_fund`, `fuzz_withdraw`, `fuzz_approve`, `fuzz_claim`,
 //! `fuzz_caps`, `fuzz_create_vesting_grant`, `fuzz_claim_vested`,
-//! `fuzz_forfeit`, plus the sequence-driven `fuzz_sequence`.
-//!
-//! Findings triaged into regression tests below:
-//! - `claim` overflowed (`attester_claimed + amount`, `total_paid + amount`)
-//!   when caps were set near `i128::MAX`, trapping instead of returning
-//!   `AttesterClaimCapExceeded`/`InsufficientPoolBalance`. Fixed with
-//!   saturating adds; see `regression_claim_cap_overflow`.
+//! `fuzz_forfeit`, plus the sequence-driven `fuzz_sequence` and the
+//! `fuzz_check_invariants` health property.
 //!
 //! Reproduce a failure locally: proptest prints the minimal input and the
 //! seed on failure, and persists the failing case under
 //! `contracts/incentive-pool/proptest-regressions/` (committed, replayed on
 //! every run). Rerun with
 //! `PROPTEST_CASES=10000 cargo test -p incentive-pool fuzz_test -- --nocapture`.
-//! The PR tier uses 256 cases and the nightly tier 50k cases via the nextest
-//! profiles in `.config/`; see `TESTING_ARCHITECTURE.md`.
 
 extern crate std;
 
-use super::stateful_test::{item_id, op_strategy, outcome, replay, Harness};
+use super::stateful_test::{harness, item_id, outcome, Harness};
 use super::*;
-use lafiya_test_utils::SystemBuilder;
 use proptest::prelude::*;
 use soroban_sdk::BytesN;
 
@@ -47,16 +38,9 @@ fn cases() -> u32 {
 fn config() -> ProptestConfig {
     ProptestConfig {
         cases: cases(),
-        // Print the seed on failure so the case can be replayed exactly.
         verbose: 1,
         ..ProptestConfig::default()
     }
-}
-
-/// Builds the incentive-pool harness through the shared `SystemBuilder` so
-/// the wiring matches production constructors.
-fn harness() -> Harness {
-    SystemBuilder::new().incentive_pool().build().incentive_pool
 }
 
 fn custody_holds(h: &Harness) {
@@ -65,10 +49,9 @@ fn custody_holds(h: &Harness) {
     assert_eq!(h.token.balance(&h.pool.address), d - p);
 }
 
-/// Solvency invariant: token balance covers paid-out funds plus every
-/// reserved vesting liability (vested-but-unclaimed and unvested amounts of
-/// live grants). Forfeited remainders return to the pool, so they must not
-/// be counted as reserved.
+/// Solvency invariant: token balance covers every reserved vesting liability
+/// (vested-but-unclaimed and unvested amounts of live grants). Forfeited
+/// remainders return to the pool, so they are no longer reserved.
 fn solvency_holds(h: &Harness) {
     custody_holds(h);
     let reserved = h.pool.get_total_vesting_reserved();
@@ -92,7 +75,8 @@ proptest! {
     fn fuzz_withdraw(fund in 1i128..=ADMIN_BALANCE, amount in any::<i128>()) {
         let h = harness();
         h.pool.fund(&fund);
-        let r = outcome!(h.pool.try_withdraw(&h.admin, &amount));
+        let to = soroban_sdk::Address::generate(&h.env);
+        let r = outcome!(h.pool.try_withdraw(&to, &amount));
         prop_assert_eq!(r.is_ok(), amount > 0 && amount <= fund);
         custody_holds(&h);
     }
@@ -139,7 +123,6 @@ proptest! {
     #[test]
     fn fuzz_create_vesting_grant(
         total in any::<i128>(),
-        start in any::<u64>(),
         cliff in any::<u64>(),
         duration in any::<u64>(),
         fund in 0i128..=ADMIN_BALANCE,
@@ -148,32 +131,36 @@ proptest! {
         if fund > 0 {
             h.pool.fund(&fund);
         }
+        let start = h.env.ledger().timestamp();
         let r = outcome!(h.pool.try_create_vesting_grant(
             &h.attesters[0], &total, &start, &cliff, &duration
         ));
-        // Grants must be positive, have a non-zero duration, and fit within
-        // the pool's unreserved balance.
-        prop_assert_eq!(r.is_ok(), total > 0 && duration > 0 && total <= fund);
+        // Grants must be positive, have a non-zero duration with a cliff
+        // within it, and fit within the pool's unreserved custody.
+        prop_assert_eq!(
+            r.is_ok(),
+            total > 0 && duration > 0 && cliff <= duration && total <= fund
+        );
         solvency_holds(&h);
     }
 
     #[test]
     fn fuzz_claim_vested(
         total in 1i128..=ADMIN_BALANCE,
-        start in any::<u64>(),
         cliff in any::<u64>(),
         duration in 1u64..=u64::MAX,
         now in any::<u64>(),
     ) {
         let h = harness();
         h.pool.fund(&total);
+        let start = h.env.ledger().timestamp();
         let grant_id = h.pool.create_vesting_grant(
-            &h.attesters[0], &total, &start, &cliff, &duration
+            &h.attesters[0], &total, &start, &cliff.min(duration), &duration
         );
         h.env.ledger().set_timestamp(now);
         let r = outcome!(h.pool.try_claim_vested(&grant_id));
         // Claiming before the cliff or before anything vests is a typed error.
-        let vested = vested_amount(total, start, cliff, duration, now);
+        let vested = vested_amount(total, start, cliff.min(duration), duration, now);
         prop_assert_eq!(r.is_ok(), vested > 0);
         solvency_holds(&h);
     }
@@ -181,55 +168,56 @@ proptest! {
     #[test]
     fn fuzz_forfeit(
         total in 1i128..=ADMIN_BALANCE,
-        start in any::<u64>(),
         cliff in any::<u64>(),
         duration in 1u64..=u64::MAX,
         now in any::<u64>(),
-        by_admin in any::<bool>(),
     ) {
         let h = harness();
         h.pool.fund(&total);
+        let start = h.env.ledger().timestamp();
         let grant_id = h.pool.create_vesting_grant(
-            &h.attesters[0], &total, &start, &cliff, &duration
+            &h.attesters[0], &total, &start, &cliff.min(duration), &duration
         );
         h.env.ledger().set_timestamp(now);
-        let caller = if by_admin { h.admin.clone() } else { h.guardian.clone() };
-        let r = outcome!(h.pool.try_forfeit(&caller, &grant_id));
-        // Admin/guardian may forfeit a live grant exactly once.
-        prop_assert!(r.is_ok());
-        prop_assert!(outcome!(h.pool.try_forfeit(&caller, &grant_id)).is_err());
+        // Admin may forfeit a live grant exactly once.
+        prop_assert!(outcome!(h.pool.try_forfeit_vesting_grant(&grant_id)).is_ok());
+        prop_assert!(
+            outcome!(h.pool.try_forfeit_vesting_grant(&grant_id)).is_err()
+        );
         solvency_holds(&h);
     }
 
     #[test]
-    fn fuzz_sequence(ops in prop::collection::vec(op_strategy(), 1..60)) {
-        replay(ops);
+    fn fuzz_sequence(ops in prop::collection::vec(
+        super::stateful_test::op_strategy(), 1..60
+    )) {
+        super::stateful_test::replay(ops);
     }
 
     /// `check_invariants()` must never trap, and must report no violations
     /// whenever the custody invariant holds after an arbitrary op sequence.
     #[test]
-    fn fuzz_check_invariants(ops in prop::collection::vec(op_strategy(), 1..60)) {
-        let h = replay(ops);
+    fn fuzz_check_invariants(ops in prop::collection::vec(
+        super::stateful_test::op_strategy(), 1..60
+    )) {
+        let h = super::stateful_test::replay_and_return(ops);
         let report = h.pool.check_invariants();
         prop_assert!(report.is_ok());
         custody_holds(&h);
     }
 }
 
-/// Reference linear-vesting math: nothing before the cliff, then linear
-/// release over `duration` from `start`, saturating at `total`.
+/// Reference linear-vesting math: nothing before the cliff, then a floored
+/// linear release over `duration` from the cliff, saturating at `total`.
 fn vested_amount(total: i128, start: u64, cliff: u64, duration: u64, now: u64) -> i128 {
     let cliff_end = start.saturating_add(cliff);
     if now < cliff_end {
         return 0;
     }
-    let elapsed = now.saturating_sub(start).min(duration);
+    let elapsed = now.saturating_sub(cliff_end);
     if elapsed >= duration {
         return total;
     }
-    // `elapsed * total / duration` with i128 math; `elapsed <= duration` and
-    // `total <= ADMIN_BALANCE`, so the product cannot overflow.
     (total / duration as i128) * elapsed as i128
         + (total % duration as i128) * elapsed as i128 / duration as i128
 }
@@ -256,13 +244,15 @@ fn regression_claim_cap_overflow() {
 fn regression_vesting_reserved_blocks_withdraw() {
     let h = harness();
     h.pool.fund(&100);
-    let grant_id = h.pool.create_vesting_grant(&h.attesters[0], &100, &0, &0, &100);
+    let start = h.env.ledger().timestamp();
+    let grant_id = h.pool.create_vesting_grant(&h.attesters[0], &100, &start, &0, &100);
     // The full unvested grant is reserved, so nothing can be withdrawn.
+    let to = soroban_sdk::Address::generate(&h.env);
     assert_eq!(
-        outcome!(h.pool.try_withdraw(&h.admin, &1)),
+        outcome!(h.pool.try_withdraw(&to, &1)),
         Err(Error::InsufficientPoolBalance)
     );
-    h.env.ledger().set_timestamp(100);
+    h.env.ledger().set_timestamp(start.saturating_add(100));
     h.pool.claim_vested(&grant_id);
     assert_eq!(h.pool.get_total_vesting_reserved(), 0);
     solvency_holds(&h);

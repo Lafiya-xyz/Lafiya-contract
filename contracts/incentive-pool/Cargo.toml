@@ -11,12 +11,13 @@ crate-type = ["cdylib", "rlib"]
 doctest = false
 
 [dependencies]
+lafiya-contract-common = { path = "../../crates/lafiya-contract-common" }
+lafiya-interfaces = { path = "../../crates/lafiya-interfaces" }
 soroban-sdk = { workspace = true }
 
 [dev-dependencies]
 lafiya-test-utils = { path = "../../crates/lafiya-test-utils" }
 soroban-sdk = { workspace = true, features = ["testutils"] }
-attester-registry = { path = "../attester-registry", features = ["testutils"] }
 proptest = "1"
 
 [features]
