@@ -14,6 +14,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **incentive-pool: epoch-budget changes take effect only at the next epoch
+  boundary (#846).** `apply_epoch_config` records the first epoch-start at
+  which the new config governs; the in-flight epoch keeps being capped by the
+  superseded config. `get_epoch_config_effective_at(epoch_start)` exposes the
+  governing config for any epoch start. `EpochConfigApplied` carries a new
+  `effective_from` field. `EpochConfigBoundary` and `EpochConfigPrev` storage
+  keys appended (storage-compatible). Closes #846.
+
+- **incentive-pool: SEP-41 non-standard token hardening (#847).** `claim` and
+  `claim_vested` preflight the recipient with `can_receive`, fail with
+  `RecipientCannotReceive` before any state change, verify the observed balance
+  delta after the transfer, and fail with `TokenBalanceMismatch` on mismatch.
+  `set_payout_address` runs the same preflight. `resolve_drift` now publishes
+  `ClawbackObserved` before `DriftResolved` when the accepted drift is negative.
+  New error codes `RecipientCannotReceive = 33`, `WorkItemHeld = 34`. Closes #847.
+
+- **incentive-pool: vesting precision and overflow safety (#848).** Vesting
+  math delegates to `accounting::vested_amount`, an overflow-safe decomposed
+  formula (`total / duration * elapsed + total % duration * elapsed / duration`)
+  valid up to the documented maximum grant size of `i128::MAX`. `create_vesting_grant`
+  rejects a cliff longer than the duration and requires an allowlisted attester.
+  Proptest `vesting_schedule_property` runs 10 000 cases: cumulative claims never
+  exceed the vested amount, and equal `total` exactly after the schedule ends.
+  Kani harness `vested_amount_exact_and_bounded` proves the formula is exact and
+  bounded for the full `i128` range. Closes #848.
+
+- **incentive-pool: attestation-linked payouts (#849).** `approve_attested_work_item`
+  and batch `approve_work_items` link approvals to their backing `record_hash`.
+  `claim` re-checks `get_attester_attestation_status` and `get_verification_state`
+  at payout time: revoked/withdrawn attestations fail with `AttestationNotActive`;
+  disputed records park payouts in a Held state (`WorkItemHeld` event, resumes on
+  `WorkItemHeldReleased` once the dispute clears). The override and scheduled
+  approval paths carry no attestation link and skip the gate. `set_attestation_registry`
+  accepts `Option<Address>` for the registry, `None` disables the gate.
+  New error code `AttestationNotActive = 35`. Closes #849.
+
+- **incentive-pool: reservation split.** `TotalReserved` is now maintained as the
+  sum of `VestingReserved` (grant liabilities) and `ItemReserved` (approved-but-unclaimed
+  work items), exposed through `get_reserved_vesting` / `get_total_vesting_reserved` /
+  `get_reserved_liabilities`. `VestingReserved` is the custody floor in `check_invariants`
+  and all property harnesses.
+
+- **incentive-pool: test harness rewritten with mock cross-contract contracts.**
+  `MockAttesterRegistry` and `MockAttestationRegistry` replace the dependency on the
+  non-compiling `attester-registry` crate (see #02 in `issues/`). All tests are
+  self-contained and do not require a Rust toolchain capable of building the full
+  workspace.
+
+- **`lafiya-interfaces` crate rewritten.** Exports `AttesterRegistryClient`,
+  `AttestationRegistryClient`, `AttesterAttestationStatus`, and `VerificationState`
+  with the correct cross-contract signatures for `incentive-pool` and
+  `attestation-registry`. Previous stub re-exports removed.
+
+- **`lafiya-contract-common`: add `CloseTime`, `TimeBound` to `time` module.**
+  `validate.rs` now re-exports `bounded_ascii`, `bounded_bytes`, and `region_code`
+  from `storage::validate`, resolving an `incentive-pool` import path.
+  `invariants.rs` exports `InvariantReport::with_env` for contracts that build
+  the report in a no-`std` environment.
+
+
+
 - **verifier-sdk: on-chain quorum is authoritative (#921).** `ChainReader` gains an
   optional `getQuorumStatus` returning the contract's `QuorumStatus` (`count`,
   `required`, `satisfied`, `policyVersion`); the verifier maps `count` to

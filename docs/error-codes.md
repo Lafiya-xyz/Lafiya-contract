@@ -125,11 +125,24 @@ For programmatic decoding, use the generated [`catalog/errors.json`](../catalog/
 | `22` | `ReconciliationRequired` | The pool's token balance diverged from internal accounting; `claim` is blocked until the admin calls `resolve_drift`. |
 | `23` | `TokenBalanceMismatch` | A token transfer moved a different amount than requested. |
 | `24` | `VestingGrantNotFound` | No vesting grant exists for the supplied grant id. |
-| `25` | `VestingNotStarted` | `claim_vested` was called before the grant's cliff has elapsed; nothing is claimable yet. |
-| `26` | `VestingNothingToClaim` | `claim_vested` was called but the vested amount has already been fully claimed. |
-| `27` | `VestingGrantForfeited` | The grant was forfeited (e.g. attester removed for cause) and can no longer be claimed. |
-| `28` | `InvalidVestingSchedule` | The vesting schedule is invalid: zero total, zero duration, or a cliff longer than the duration. |
-| `29` | `VestingReservedLiability` | The requested withdrawal would drain tokens reserved for unvested or unclaimed vesting grants. |
-| `30` | `InputTooLong` | A `String` or `Bytes` parameter exceeds its documented maximum length (see `docs/storage-cost.md`). |
-| `31` | `InvalidInputCharset` | A `String` parameter contains characters outside its allowed set. |
-| `32` | `EmptyInput` | A `String` or `Bytes` parameter that must be non-empty was supplied empty. |
+| `26` | `NothingToClaim` | Nothing has vested yet, or the vested amount was already fully claimed (#848). |
+| `27` | `VestingGrantForfeited` | The grant was forfeited (e.g. attester removed for cause) and its unvested remainder can no longer be claimed. |
+| `28` | `InvalidVestingSchedule` | The vesting schedule is invalid: zero total, zero duration, a cliff longer than the duration, or a start in the past. |
+| `30` | `InputTooLong` | A `String` or `Bytes` parameter exceeds its documented maximum length (`MAX_METADATA_BYTES`, see `docs/storage-cost.md`). |
+| `31` | `InvalidInputCharset` | A `String` or `Bytes` parameter contains characters outside printable ASCII. |
+| `33` | `RecipientCannotReceive` | The payout recipient cannot currently receive the pool token (revoked trustline authorization); see `can_receive` (#847). |
+| `34` | `WorkItemHeld` | The payout is held pending dispute resolution over its backing attestation; it resumes once the dispute clears (#849). |
+| `35` | `AttestationNotActive` | The attester has no active (unrevoked, unwithdrawn) attestation for the record hash backing the work item (#849). |
+| `36` | `EpochBudgetExceeded` | The approval would exceed the epoch-budget cap in force for the current epoch (#846). |
+| `37` | `InvalidEpochConfig` | Epoch length or budget is invalid (zero / negative). |
+| `38` | `NoPendingEpochConfig` | No pending epoch configuration exists. |
+| `39` | `DelayNotElapsed` | The admin delay for the pending epoch change has not elapsed. |
+| `40` | `BatchSizeInvalid` | The batch is empty or larger than `MAX_BATCH_APPROVALS`. |
+| `41` | `DuplicateWorkItemInBatch` | The same work item appears twice in one batch. |
+| `42` | `ScheduleEntryNotFound` | No payout-rate entry exists for the requested schedule cell. |
+| `43` | `NoPendingScheduleChange` | No pending payout-rate change exists for the schedule cell. |
+| `44` | `TimelockNotElapsed` | The payout-rate timelock has not elapsed yet. |
+| `45` | `PayoutNotEligible` | The attester is allowlisted but currently ineligible for payouts (probation). |
+| `46` | `TouchTooSoon` | `touch` was called within `TOUCH_MIN_INTERVAL` of the previous call. |
+| `47` | `DependencyError` | A cross-contract dependency trapped or returned an unexpected type. |
+| `48` | `WorkItemAttesterRotated` | The work item was approved for a rotated-away key; re-approve it under the successor key via `reapprove_rotated_work_item` (#675). |

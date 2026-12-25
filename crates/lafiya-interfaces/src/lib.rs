@@ -1,89 +1,89 @@
 #![no_std]
-
 //! Shared cross-contract interface traits for the Lafiya contracts.
 //!
-//! This crate is the single source of truth for cross-contract client traits.
-//! Consuming contracts (e.g. `incentive-pool`, `attestation-registry`) depend on
-//! this crate instead of hand-copying `#[contractclient]` traits, so a change to
-//! a provider's signature becomes a compile error (or a conformance failure)
-//! rather than a runtime host error.
+//! This crate is the single source of truth for cross-contract client traits
+//! and the shared status types they exchange. Consuming contracts (e.g.
+//! `incentive-pool`, `attestation-registry`) depend on this crate instead of
+//! hand-copying `#[contractclient]` traits, so a change to a provider's
+//! signature becomes a compile error (or a conformance failure) rather than a
+//! runtime host error.
 //!
-//! Provider contracts should also depend on this crate and assert that their
-//! exported interface matches the shared trait (see the `impl` checks in each
-//! provider crate).
+//! Storage-compatibility note: the status enums below are shared `contracttype`
+//! mirrors of the provider contract's own enums. Their variant order must stay
+//! identical to the provider's (`attestation-registry`) declaration so the XDR
+//! encodings line up across contracts.
 
-use soroban_sdk::{contractclient, Address, Env, Vec};
+use soroban_sdk::{contractclient, contracttype, Address, BytesN, Env};
+
+/// Status of one attester's verification for a record hash, as surfaced by the
+/// `attestation-registry`.
+///
+/// Variant order mirrors `attestation_registry::AttesterAttestationStatus`.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttesterAttestationStatus {
+    /// The attester never attested to this record hash.
+    NeverAttested,
+    /// The attester holds an active (unrevoked, unwithdrawn) attestation.
+    Active,
+    /// The attester withdrew its attestation.
+    Withdrawn,
+    /// The attestation was revoked.
+    Revoked,
+}
+
+/// Canonical record-level verification state, including the dispute overlay,
+/// as surfaced by the `attestation-registry`.
+///
+/// Variant order mirrors `attestation_registry::VerificationState`.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VerificationState {
+    /// No attestation exists for the record hash.
+    NeverAttested,
+    /// At least one active attestation covers the record.
+    Verified,
+    /// The record is currently under dispute.
+    Disputed,
+    /// Every covering attestation was withdrawn.
+    Withdrawn,
+    /// The record was revoked.
+    Revoked,
+}
+
+/// Client trait for the `attester-registry` contract.
+///
+/// Mirrors the read surface that consumers (`incentive-pool`,
+/// `attestation-registry`) call cross-contract. The provider crate must keep
+/// its exported interface compatible with this trait; signature drift is
+/// expected to be caught as a build or conformance failure, never as a
+/// runtime host error.
+#[contractclient(name = "AttesterRegistryClient")]
+pub trait AttesterRegistry {
+    /// Returns `true` if `attester` is currently allowlisted and not
+    /// suspended.
+    fn is_attester(env: Env, attester: Address) -> bool;
+    /// Returns `true` if `attester` may receive incentive payouts right now
+    /// (allowlisted, not suspended, not on payout probation).
+    fn is_payout_eligible(env: Env, attester: Address) -> bool;
+}
 
 /// Client trait for the `attestation-registry` contract.
 ///
-/// Mirrors the public interface of `contracts/attestation-registry`. The
-/// provider crate must implement this trait (or otherwise assert conformance)
-/// so that signature drift is caught at build time.
-#[contractclient(name = "AttesterRegistryClient")]
-pub trait AttesterRegistry {
-    /// Register a new attester with the given metadata.
-    fn register_attester(env: Env, attester: Address, metadata: Vec<u8>);
-
-    /// Revoke an attester's registration.
-    fn revoke_attester(env: Env, attester: Address);
-
-    /// Returns `true` if `attester` is currently registered and active.
-    fn is_attester(env: Env, attester: Address) -> bool;
-
-    /// Returns `true` if the given session is valid for `attester`.
-    fn is_session_valid(env: Env, attester: Address, session_id: u64) -> bool;
-
-    /// Create a new session for `attester`, returning the session id.
-    fn create_session(env: Env, attester: Address) -> u64;
-
-    /// Invalidate an existing session.
-    fn invalidate_session(env: Env, attester: Address, session_id: u64);
+/// Mirrors the canonical verification reads consumed by `incentive-pool` when
+/// linking approvals and payouts to attestations (issue #849).
+#[contractclient(name = "AttestationRegistryClient")]
+pub trait AttestationRegistry {
+    /// Per-attester attestation status for `record_hash`.
+    fn get_attester_attestation_status(
+        env: Env,
+        record_hash: BytesN<32>,
+        attester: Address,
+    ) -> AttesterAttestationStatus;
+    /// Canonical record-level verification state for `record_hash`,
+    /// including the dispute overlay.
+    fn get_verification_state(env: Env, record_hash: BytesN<32>) -> VerificationState;
 }
 
-/// Client trait for the `incentive-pool` contract.
-///
-/// Mirrors the public interface of `contracts/incentive-pool`. Consuming
-/// contracts use this trait instead of a hand-copied definition.
-#[contractclient(name = "IncentivePoolClient")]
-pub trait IncentivePool {
-    /// Deposit `amount` of the pool token from `from`.
-    fn deposit(env: Env, from: Address, amount: i128);
-
-    /// Withdraw `amount` of the pool token to `to`.
-    fn withdraw(env: Env, to: Address, amount: i128);
-
-    /// Claim accrued incentives for `claimant`.
-    fn claim(env: Env, claimant: Address) -> i128;
-
-    /// Returns the claimable balance for `claimant`.
-    fn claimable(env: Env, claimant: Address) -> i128;
-
-    /// Returns the total balance held by the pool.
-    fn total_balance(env: Env) -> i128;
-}
-
-/// Client trait for the `health-records` contract.
-///
-/// Mirrors the public interface of `contracts/health-records`. Consuming
-/// contracts use this trait instead of a hand-copied definition.
-#[contractclient(name = "HealthRecordsClient")]
-pub trait HealthRecords {
-    /// Grant `grantee` read access to the record owned by `owner`.
-    fn grant_access(env: Env, owner: Address, grantee: Address);
-
-    /// Revoke `grantee`'s read access to the record owned by `owner`.
-    fn revoke_access(env: Env, owner: Address, grantee: Address);
-
-    /// Returns `true` if `grantee` may read `owner`'s record.
-    fn has_access(env: Env, owner: Address, grantee: Address) -> bool;
-
-    /// Store an encrypted record blob for `owner`, returning its id.
-    fn put_record(env: Env, owner: Address, payload: Vec<u8>) -> u64;
-
-    /// Fetch the encrypted record blob with `record_id` for `owner`.
-    fn get_record(env: Env, owner: Address, record_id: u64) -> Vec<u8>;
-}
-
+pub use AttestationRegistryClient;
 pub use AttesterRegistryClient;
-pub use HealthRecordsClient;
-pub use IncentivePoolClient;
