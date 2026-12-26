@@ -29,7 +29,7 @@ const VECTORS_PATH: &str = "../../vectors/multisig-auth.json";
 
 /// Number of vectors in `vectors/multisig-auth.json`. Both the Rust and the
 /// TypeScript suites assert this count so CI fails if either side skips one.
-const EXPECTED_VECTOR_COUNT: usize = 12;
+const EXPECTED_VECTOR_COUNT: usize = 20;
 
 const RP_ID: &str = "localhost";
 const ORIGIN: &str = "http://localhost:5173";
@@ -268,7 +268,36 @@ fn webauthn_vectors_verify_over_the_assertion_digest_only() {
         assert!(check_auth(&env, &account, &payload, &public_key, &normalized).is_err());
         checked += 1;
     }
-    assert_eq!(checked, 6, "webauthn vector count drifted");
+    assert_eq!(checked, 14, "webauthn vector count drifted");
+}
+
+/// Strict clientDataJSON / authenticatorData parsing: every adversarial
+/// vector must be rejected even though its signature is valid over the
+/// digest it carries. These pin the WebAuthn L3 §7.2 checks (exact `type`,
+/// exact base64url challenge, no duplicate keys, no nested `challenge`,
+/// `crossOrigin` handling) and the authenticatorData flag checks (UP and UV).
+#[test]
+fn adversarial_webauthn_vectors_are_rejected() {
+    let file = vectors();
+    let public_key: [u8; 65] = hex_bytes(&file["public_key_uncompressed_hex"]);
+    let mut checked = 0;
+    for vector in vector_list(&file) {
+        if vector["kind"] != "webauthn" || expected_accept(vector) {
+            continue;
+        }
+        let env = Env::default();
+        let account = register_p256_account(&env, &public_key);
+        let digest: [u8; 32] = hex_bytes(&vector["signed_digest_hex"]);
+        let normalized: [u8; 64] = hex_bytes(&vector["normalized_compact_hex"]);
+
+        assert!(
+            check_auth(&env, &account, &digest, &public_key, &normalized).is_err(),
+            "{}: adversarial vector must be rejected",
+            vector["name"]
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 12, "adversarial webauthn vector count drifted");
 }
 
 fn signature_pair(key: &SigningKey, digest: &[u8; 32]) -> (P256Signature, P256Signature) {
@@ -399,7 +428,26 @@ fn generate_passkey_vectors() {
 
     // Negative WebAuthn vectors: each signs a digest that does not match the
     // assertion the contract reconstructs, so verification must fail.
-    let negatives: [(&str, std::vec::Vec<u8>, String); 2] = [
+    let challenge = base64url(&payload);
+    let up_only_data = {
+        let mut data = Sha256::digest(RP_ID.as_bytes()).to_vec();
+        data.push(0x01); // UP only, UV flag missing
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data
+    };
+    let no_up_data = {
+        let mut data = Sha256::digest(RP_ID.as_bytes()).to_vec();
+        data.push(0x04); // UV only, UP flag missing
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data
+    };
+    let wrong_rp_data = {
+        let mut data = Sha256::digest(b"evil.example").to_vec();
+        data.push(0x05);
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data
+    };
+    let negatives: [(&str, std::vec::Vec<u8>, String); 9] = [
         (
             "webauthn-wrong-challenge",
             authenticator_data.clone(),
@@ -410,23 +458,56 @@ fn generate_passkey_vectors() {
         ),
         (
             "webauthn-missing-uv",
-            {
-                let mut data = Sha256::digest(RP_ID.as_bytes()).to_vec();
-                data.push(0x01); // UP only, UV flag missing
-                data.extend_from_slice(&1u32.to_be_bytes());
-                data
-            },
+            up_only_data,
             client_data_json.clone(),
         ),
         (
             "webauthn-wrong-rp-id",
-            {
-                let mut data = Sha256::digest(b"evil.example").to_vec();
-                data.push(0x05);
-                data.extend_from_slice(&1u32.to_be_bytes());
-                data
-            },
+            wrong_rp_data,
             client_data_json.clone(),
+        ),
+        (
+            "webauthn-duplicate-challenge",
+            authenticator_data.clone(),
+            std::format!(
+                r#"{{"type":"webauthn.get","challenge":"{}","challenge":"{}","origin":"{ORIGIN}","crossOrigin":false}}"#,
+                challenge,
+                base64url(&Sha256::digest(b"wrong challenge"))
+            ),
+        ),
+        (
+            "webauthn-nested-challenge",
+            authenticator_data.clone(),
+            std::format!(
+                r#"{{"type":"webauthn.get","nested":{{"challenge":"{challenge}"}},"origin":"{ORIGIN}","crossOrigin":false}}"#
+            ),
+        ),
+        (
+            "webauthn-wrong-type",
+            authenticator_data.clone(),
+            std::format!(
+                r#"{{"type":"webauthn.create","challenge":"{challenge}","origin":"{ORIGIN}","crossOrigin":false}}"#
+            ),
+        ),
+        (
+            "webauthn-mismatched-challenge",
+            authenticator_data.clone(),
+            std::format!(
+                r#"{{"type":"webauthn.get","challenge":"{}","origin":"{ORIGIN}","crossOrigin":false}}"#,
+                base64url(&Sha256::digest(b"mismatched challenge"))
+            ),
+        ),
+        (
+            "webauthn-missing-up",
+            no_up_data,
+            client_data_json.clone(),
+        ),
+        (
+            "webauthn-cross-origin",
+            authenticator_data.clone(),
+            std::format!(
+                r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"{ORIGIN}","crossOrigin":true}}"#
+            ),
         ),
     ];
     for (name, auth_data, client_json) in negatives {

@@ -40,6 +40,22 @@ const P256_SPKI_PREFIX = Buffer.from(
 const FLAG_USER_PRESENT = 0x01;
 const FLAG_USER_VERIFIED = 0x04;
 
+/** Maximum accepted `clientDataJSON` length, mirrored from the contract. */
+export const MAX_CLIENT_DATA_LEN = 1024;
+
+/** The only `clientDataJSON.type` a passkey assertion may carry. */
+const EXPECTED_CLIENT_DATA_TYPE = "webauthn.get";
+
+/** Top-level keys a WebAuthn L3 §7.2 `clientDataJSON` may contain. */
+const ALLOWED_CLIENT_DATA_KEYS = new Set([
+  "type",
+  "challenge",
+  "origin",
+  "crossOrigin",
+  "topOrigin",
+]);
+=======
+
 function toBigInt(bytes: Uint8Array): bigint {
   return BigInt("0x" + (Buffer.from(bytes).toString("hex") || "0"));
 }
@@ -189,6 +205,8 @@ export interface PasskeyVector {
   rpId?: string;
   /** Expected origin, when the vector pins one. */
   origin?: string;
+  /** Whether the vector expects a `crossOrigin: true` assertion to be allowed. */
+  allowCrossOrigin?: boolean;
   /** Whether the vector is expected to verify. */
   valid: boolean;
   /** For negative vectors: the reason the check must fail. */
@@ -218,6 +236,183 @@ export function passkeyVectorCount(): number {
 function base64UrlDecode(value: string): Uint8Array {
   const padded = value.replace(/-/g, "+").replace(/_/g, "/");
   return Uint8Array.from(Buffer.from(padded, "base64"));
+}
+
+/**
+ * Strictly parse `clientDataJSON` (WebAuthn L3 §7.2).
+ *
+ * Rejects, rather than silently accepting:
+ * - non-object JSON (arrays, primitives, `null`);
+ * - duplicate keys at any nesting level (a classic parser-differential bug);
+ * - nested objects/arrays, so a `challenge` hidden inside a sub-object can
+ *   never be mistaken for the top-level one;
+ * - unknown top-level keys;
+ * - a `type` other than `"webauthn.get"`;
+ * - a `challenge` that is not an exact base64url match of the expected value;
+ * - a missing/non-string `origin`;
+ * - a non-boolean `crossOrigin` (and `crossOrigin: true` unless explicitly
+ *   allowed by the caller).
+ */
+function parseClientDataJSON(
+  clientDataJSON: Uint8Array,
+  expectedChallenge: string,
+  options: PasskeyAssertionOptions,
+): { origin: string; crossOrigin: boolean } {
+  if (clientDataJSON.length === 0) {
+    throw new Error("passkey assertion: clientDataJSON is empty");
+  }
+  if (clientDataJSON.length > MAX_CLIENT_DATA_LEN) {
+    throw new Error(
+      `passkey assertion: clientDataJSON too long (${clientDataJSON.length} > ${MAX_CLIENT_DATA_LEN})`,
+    );
+  }
+  const text = Buffer.from(clientDataJSON).toString("utf8");
+  if (text.length === 0 || text.charCodeAt(0) !== 0x7b /* "{" */) {
+    throw new Error("passkey assertion: clientDataJSON must be a JSON object");
+  }
+
+  // Tokenize the top-level object by hand so duplicate keys, nesting and
+  // non-string values are all rejected before any value is trusted.
+  let pos = 0;
+  const skipWs = (): void => {
+    while (pos < text.length) {
+      const c = text.charCodeAt(pos);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) pos++;
+      else break;
+    }
+  };
+  const fail = (why: string): never => {
+    throw new Error(`passkey assertion: invalid clientDataJSON (${why})`);
+  };
+  const readString = (): string => {
+    if (text.charCodeAt(pos) !== 0x22 /* '"' */) fail("expected string");
+    pos++;
+    let out = "";
+    while (pos < text.length) {
+      const c = text.charCodeAt(pos);
+      if (c === 0x22) {
+        pos++;
+        return out;
+      }
+      if (c === 0x5c /* "\\" */) {
+        pos++;
+        const esc = text[pos++];
+        switch (esc) {
+          case '"':
+          case "\\":
+          case "/":
+            out += esc;
+            break;
+          case "b":
+            out += "\b";
+            break;
+          case "f":
+            out += "\f";
+            break;
+          case "n":
+            out += "\n";
+            break;
+          case "r":
+            out += "\r";
+            break;
+          case "t":
+            out += "\t";
+            break;
+          case "u": {
+            const hex = text.slice(pos, pos + 4);
+            if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail("bad unicode escape");
+            out += String.fromCharCode(parseInt(hex, 16));
+            pos += 4;
+            break;
+          }
+          default:
+            fail("bad escape");
+        }
+        continue;
+      }
+      if (c < 0x20) fail("control character in string");
+      out += text[pos++];
+    }
+    return fail("unterminated string");
+  };
+  const readLiteral = (): string => {
+    const start = pos;
+    while (pos < text.length && /[A-Za-z0-9]/.test(text[pos])) pos++;
+    return text.slice(start, pos);
+  };
+
+  skipWs();
+  if (text.charCodeAt(pos) !== 0x7b) fail("expected object");
+  pos++;
+  skipWs();
+
+  const seen = new Set<string>();
+  let type: string | undefined;
+  let challenge: string | undefined;
+  let origin: string | undefined;
+  let crossOrigin: boolean | undefined;
+
+  if (text.charCodeAt(pos) === 0x7d /* "}" */) {
+    pos++;
+  } else {
+    for (;;) {
+      skipWs();
+      const key = readString();
+      if (seen.has(key)) fail(`duplicate key "${key}"`);
+      seen.add(key);
+      if (!ALLOWED_CLIENT_DATA_KEYS.has(key)) fail(`unexpected key "${key}"`);
+      skipWs();
+      if (text.charCodeAt(pos) !== 0x3a /* ":" */) fail("expected ':'");
+      pos++;
+      skipWs();
+      const c = text.charCodeAt(pos);
+      if (c === 0x7b || c === 0x5b) fail(`nested value for "${key}"`);
+      if (c === 0x22) {
+        const value = readString();
+        if (key === "type") type = value;
+        else if (key === "challenge") challenge = value;
+        else if (key === "origin") origin = value;
+        else fail(`unexpected string value for "${key}"`);
+      } else if (c === 0x74 || c === 0x66) {
+        const literal = readLiteral();
+        if (literal !== "true" && literal !== "false") fail("bad literal");
+        if (key !== "crossOrigin") fail(`unexpected boolean value for "${key}"`);
+        crossOrigin = literal === "true";
+      } else {
+        fail(`unsupported value for "${key}"`);
+      }
+      skipWs();
+      const sep = text.charCodeAt(pos);
+      if (sep === 0x2c /* "," */) {
+        pos++;
+        continue;
+      }
+      if (sep === 0x7d /* "}" */) {
+        pos++;
+        break;
+      }
+      fail("expected ',' or '}'");
+    }
+  }
+  skipWs();
+  if (pos !== text.length) fail("trailing data");
+
+  if (type !== EXPECTED_CLIENT_DATA_TYPE) {
+    throw new Error(`passkey assertion: unexpected clientData.type ${String(type)}`);
+  }
+  if (challenge !== expectedChallenge) {
+    throw new Error("passkey assertion: challenge does not match this auth payload");
+  }
+  if (typeof origin !== "string" || origin.length === 0) {
+    throw new Error("passkey assertion: clientData.origin missing");
+  }
+  if (crossOrigin === undefined) {
+    throw new Error("passkey assertion: clientData.crossOrigin missing");
+  }
+  if (crossOrigin && !options.allowCrossOrigin) {
+    throw new Error("passkey assertion: crossOrigin assertions are not allowed");
+  }
+  return { origin, crossOrigin };
 }
 
 export interface PasskeyVectorResult {
@@ -260,6 +455,7 @@ export function runPasskeyVectors(): PasskeyVectorResult[] {
         origin: vector.origin,
         rpId: vector.rpId,
         requireUserVerification: true,
+        allowCrossOrigin: vector.allowCrossOrigin === true,
       });
       normalized = parsed.normalized;
     } catch {
@@ -290,6 +486,11 @@ export interface PasskeyAssertionOptions {
   rpId?: string;
   /** Require the UV flag (PIN/biometric), not just user presence. */
   requireUserVerification?: boolean;
+  /**
+   * Allow `clientData.crossOrigin === true`. Defaults to `false`: a
+   * cross-origin assertion is rejected unless the caller opts in.
+   */
+  allowCrossOrigin?: boolean;
 }
 
 export interface ParsedPasskeyAssertion {
@@ -301,6 +502,7 @@ export interface ParsedPasskeyAssertion {
   signedDigest: Uint8Array;
   origin: string;
   userVerified: boolean;
+  crossOrigin: boolean;
   signCount: number;
 }
 
@@ -316,20 +518,8 @@ export function parsePasskeyAssertion(
   payload: Uint8Array,
   options: PasskeyAssertionOptions = {},
 ): ParsedPasskeyAssertion {
-  const clientData = JSON.parse(Buffer.from(assertion.clientDataJSON).toString("utf8")) as {
-    type?: unknown;
-    challenge?: unknown;
-    origin?: unknown;
-  };
-  if (clientData.type !== "webauthn.get") {
-    throw new Error(`passkey assertion: unexpected clientData.type ${String(clientData.type)}`);
-  }
-  if (clientData.challenge !== base64UrlEncode(passkeyChallenge(payload))) {
-    throw new Error("passkey assertion: challenge does not match this auth payload");
-  }
-  if (typeof clientData.origin !== "string") {
-    throw new Error("passkey assertion: clientData.origin missing");
-  }
+  const expectedChallenge = base64UrlEncode(passkeyChallenge(payload));
+  const clientData = parseClientDataJSON(assertion.clientDataJSON, expectedChallenge, options);
   if (options.origin !== undefined && clientData.origin !== options.origin) {
     throw new Error(`passkey assertion: unexpected origin ${clientData.origin}`);
   }
@@ -358,6 +548,7 @@ export function parsePasskeyAssertion(
     signedDigest: webauthnSignedDigest(assertion.authenticatorData, assertion.clientDataJSON),
     origin: clientData.origin,
     userVerified,
+    crossOrigin: clientData.crossOrigin,
     signCount: authData.readUInt32BE(33),
   };
 }

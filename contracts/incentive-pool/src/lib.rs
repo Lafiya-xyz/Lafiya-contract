@@ -56,6 +56,17 @@ pub const PAYOUT_ADDRESS_DELAY: Seconds = Seconds::from_hours(48);
 /// Delay before a proposed epoch-budget change can be applied (48 hours).
 pub const EPOCH_CONFIG_DELAY: Seconds = Seconds::from_hours(48);
 
+/// Default minimum notice before a proposed payout-rate change takes effect
+/// (48 hours). Overridable via `set_payout_rate_limits`.
+pub const DEFAULT_MIN_NOTICE_SECS: Seconds = Seconds::from_hours(48);
+
+/// Default maximum absolute change of a payout rate, in basis points
+/// (10% = 1_000 bps). Overridable via `set_payout_rate_limits`.
+pub const DEFAULT_MAX_RATE_DELTA_BPS: u32 = 1_000;
+
+/// Basis-point denominator (100%).
+const BPS_DENOMINATOR: i128 = 10_000;
+
 /// Instance storage TTL policy:
 /// - Threshold: 30 days
 /// - Extend to: 90 days
@@ -136,6 +147,10 @@ enum DataKey {
     VestingClaimed(BytesN<32>),
     /// Monotonic counter used to derive vesting grant ids.
     VestingGrantCount,
+    /// Minimum notice (seconds) before a proposed payout-rate change applies.
+    MinNoticeSecs,
+    /// Maximum absolute payout-rate delta, in basis points.
+    MaxRateDeltaBps,
 }
 
 /// One entry of an `approve_work_items` batch.
@@ -606,6 +621,11 @@ pub enum Error {
     InvalidVestingSchedule = 26,
     /// Nothing has vested yet, or the vested amount was already claimed.
     NothingToClaim = 27,
+    /// The proposed payout rate differs from the current rate by more than
+    /// the configured `max_rate_delta_bps`.
+    RateDeltaExceeded = 28,
+    /// The payout-rate notice/delta configuration is invalid.
+    InvalidRateLimits = 29,
 }
 
 // ──────────────────────────── Contract ────────────────────────────
@@ -1220,9 +1240,41 @@ impl IncentivePool {
 
     // ── Admin: payout schedule (timelocked) ──
 
+    /// Minimum notice (seconds) before a proposed payout-rate change applies.
+    pub fn get_min_notice_secs(env: Env) -> u64 {
+        Self::min_notice_secs(&env)
+    }
+
+    /// Maximum absolute payout-rate delta, in basis points.
+    pub fn get_max_rate_delta_bps(env: Env) -> u32 {
+        Self::max_rate_delta_bps(&env)
+    }
+
+    /// Set the payout-rate notice and delta limits. Requires admin auth.
+    /// `min_notice_secs` must be positive and `max_rate_delta_bps` must be
+    /// at most 10_000 (100%). Applies to proposals made after this call.
+    pub fn set_payout_rate_limits(
+        env: Env,
+        min_notice_secs: u64,
+        max_rate_delta_bps: u32,
+    ) -> Result<(), Error> {
+        Self::admin(&env)?.require_auth();
+        if min_notice_secs == 0 || max_rate_delta_bps as i128 > BPS_DENOMINATOR {
+            return Err(Error::InvalidRateLimits);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MinNoticeSecs, &min_notice_secs);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxRateDeltaBps, &max_rate_delta_bps);
+        Ok(())
+    }
+
     /// Propose a payout amount for (`work_type`, `region_class`). Takes
-    /// effect only after `SCHEDULE_TIMELOCK_SECS` via `apply_payout_rate`.
-    /// Requires admin auth. Emits `PayoutRateProposed`.
+    /// effect only after the configured minimum notice via
+    /// `apply_payout_rate`. Requires admin auth. Emits `PayoutRateProposed`
+    /// with the effective time.
     pub fn propose_payout_rate(
         env: Env,
         work_type: u32,
@@ -1233,7 +1285,12 @@ impl IncentivePool {
         if amount <= 0 {
             return Err(Error::NonPositiveAmount);
         }
-        let eta = env.ledger().timestamp() + SCHEDULE_TIMELOCK_SECS.get();
+        let notice = Self::min_notice_secs(&env);
+        let eta = env
+            .ledger()
+            .timestamp()
+            .checked_add(notice)
+            .ok_or(Error::ArithmeticOverflow)?;
         env.storage().persistent().set(
             &DataKey::PendingPayoutRate(work_type, region_class),
             &PendingPayoutRate { amount, eta },
@@ -1248,9 +1305,10 @@ impl IncentivePool {
         Ok(())
     }
 
-    /// Apply a pending payout-schedule change once its timelock elapsed.
-    /// Callable by anyone. Bumps the schedule version and emits
-    /// `PayoutRateApplied`.
+    /// Apply a pending payout-schedule change once its notice elapsed.
+    /// Callable by anyone. Rejects changes whose absolute delta exceeds
+    /// `max_rate_delta_bps` of the current rate. Bumps the schedule version
+    /// and emits `PayoutRateApplied`.
     pub fn apply_payout_rate(env: Env, work_type: u32, region_class: u32) -> Result<u32, Error> {
         let key = DataKey::PendingPayoutRate(work_type, region_class);
         let pending: PendingPayoutRate = env
@@ -1261,6 +1319,13 @@ impl IncentivePool {
         if env.ledger().timestamp() < pending.eta {
             return Err(Error::TimelockNotElapsed);
         }
+        let current = Self::get_payout_rate(env.clone(), work_type, region_class);
+        let max_delta_bps = Self::max_rate_delta_bps(&env);
+        Self::check_rate_delta(
+            current.as_ref().map(|r| r.amount),
+            pending.amount,
+            max_delta_bps,
+        )?;
         let version = Self::get_schedule_version(env.clone()) + 1;
         env.storage()
             .instance()
@@ -1317,6 +1382,46 @@ impl IncentivePool {
             .instance()
             .get(&DataKey::ScheduleVersion)
             .unwrap_or(0)
+    }
+
+    fn min_notice_secs(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinNoticeSecs)
+            .unwrap_or(DEFAULT_MIN_NOTICE_SECS.get())
+    }
+
+    fn max_rate_delta_bps(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxRateDeltaBps)
+            .unwrap_or(DEFAULT_MAX_RATE_DELTA_BPS)
+    }
+
+    /// Reject a rate change whose absolute delta exceeds `max_delta_bps` of
+    /// the current rate. When there is no current rate (first entry), any
+    /// positive amount is allowed. Arithmetic is checked and fails closed.
+    fn check_rate_delta(
+        current: Option<i128>,
+        proposed: i128,
+        max_delta_bps: u32,
+    ) -> Result<(), Error> {
+        let Some(current) = current else {
+            return Ok(());
+        };
+        let delta = proposed
+            .checked_sub(current)
+            .ok_or(Error::ArithmeticOverflow)?
+            .checked_abs()
+            .ok_or(Error::ArithmeticOverflow)?;
+        let allowed = current
+            .checked_mul(max_delta_bps as i128)
+            .ok_or(Error::ArithmeticOverflow)?
+            / BPS_DENOMINATOR;
+        if delta > allowed {
+            return Err(Error::RateDeltaExceeded);
+        }
+        Ok(())
     }
 
     fn approve_internal(
@@ -2110,6 +2215,10 @@ impl IncentivePool {
         env.storage()
             .persistent()
             .set(&DataKey::WorkItemV2(work_item_id.clone()), &work_item);
+        env.storage().persistent().set(
+            &DataKey::WorkItemScheduleVersion(work_item_id.clone()),
+            &schedule_version,
+        );
 
         let reserved = accounting::reserve(Self::total_reserved(env), payout_amount)
             .map_err(|_| Error::ArithmeticOverflow)?;
@@ -2265,12 +2374,6 @@ impl IncentivePool {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
-    }
-
-    fn bump_persistent(env: &Env, key: &DataKey) {
-        env.storage()
-            .persistent()
-            .extend_ttl(key, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
     fn default_ttl(env: &Env) -> u64 {

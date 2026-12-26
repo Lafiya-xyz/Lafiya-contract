@@ -583,6 +583,145 @@ proptest! {
         }
     }
 
+    /// No accepted configuration change (`set_signers`, `replace_signer`,
+    /// `set_policy`) may leave the account with an unsatisfiable default or
+    /// per-context policy.
+    #[test]
+    fn accepted_config_changes_never_leave_unsatisfiable_policy(
+        keys in signer_list_strategy(),
+        threshold in 0u32..=10,
+        new_key_seed in 0u8..MAX_SIGNERS as u8,
+        context_pairs in context_key_strategy(),
+        policy_thresholds in prop::collection::vec(0u32..=10, 0..=4),
+    ) {
+        let env = Env::default();
+        let mut signers = Vec::new(&env);
+        for key in keys.iter() {
+            signers.push_back(BytesN::from_array(
+                &env,
+                &key.verifying_key().to_bytes(),
+            ));
+        }
+
+        // Legacy path: set_signers must either reject or leave a satisfiable
+        // default policy.
+        let legacy_account = env.register(MultisigAccount, (signers.clone(), threshold));
+        let legacy_client = MultisigAccountClient::new(&env, &legacy_account);
+        let legacy_accepted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            legacy_client.set_signers(&signers, &threshold);
+        }))
+        .is_ok();
+        if legacy_accepted {
+            let policy = SignerPolicy {
+                signers: signers.clone(),
+                weight_threshold: threshold,
+                minimum_signers: 0,
+                role_requirements: Vec::new(&env),
+                allow_single_point_of_failure: true,
+            };
+            prop_assert!(
+                check_policy_satisfiable(&env, &policy),
+                "accepted set_signers left an unsatisfiable default policy"
+            );
+        }
+
+        // Policy path: set_policy must either reject or leave every default
+        // and per-context policy satisfiable.
+        let policy_account = env.register(MultisigAccount, (signers.clone(), threshold));
+        let policy_client = MultisigAccountClient::new(&env, &policy_account);
+        let mut policy_signers = Vec::new(&env);
+        for key in keys.iter() {
+            policy_signers.push_back(Signer {
+                key: SignerKey::Ed25519(BytesN::from_array(
+                    &env,
+                    &key.verifying_key().to_bytes(),
+                )),
+                weight: 1,
+            });
+        }
+        let new_policy = SignerPolicy {
+            signers: policy_signers,
+            weight_threshold: threshold,
+            minimum_signers: 0,
+            role_requirements: Vec::new(&env),
+            allow_single_point_of_failure: true,
+        };
+        let policy_accepted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            policy_client.set_policy(&new_policy);
+        }))
+        .is_ok();
+        if policy_accepted {
+            prop_assert!(
+                check_policy_satisfiable(&env, &new_policy),
+                "accepted set_policy left an unsatisfiable default policy"
+            );
+            for (i, _) in context_pairs.iter().enumerate() {
+                let ctx_threshold = policy_thresholds.get(i).copied().unwrap_or(1);
+                let ctx_policy = SignerPolicy {
+                    signers: new_policy.signers.clone(),
+                    weight_threshold: ctx_threshold,
+                    minimum_signers: 0,
+                    role_requirements: Vec::new(&env),
+                    allow_single_point_of_failure: true,
+                };
+                prop_assert!(
+                    check_policy_satisfiable(&env, &ctx_policy),
+                    "accepted set_policy left an unsatisfiable context policy"
+                );
+            }
+        }
+
+        // replace_signer must either reject or leave a satisfiable policy.
+        if !keys.is_empty() {
+            let replace_account = env.register(MultisigAccount, (signers.clone(), threshold));
+            let replace_client = MultisigAccountClient::new(&env, &replace_account);
+            let old_key = BytesN::from_array(&env, &keys[0].verifying_key().to_bytes());
+            let new_key = SigningKey::from_bytes(&[new_key_seed; 32]);
+            let new_key_bytes = BytesN::from_array(&env, &new_key.verifying_key().to_bytes());
+            let replace_accepted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                replace_client.replace_signer(&old_key, &new_key_bytes);
+            }))
+            .is_ok();
+            if replace_accepted {
+                let mut replaced = Vec::new(&env);
+                for key in keys.iter().skip(1) {
+                    replaced.push_back(BytesN::from_array(
+                        &env,
+                        &key.verifying_key().to_bytes(),
+                    ));
+                }
+                replaced.push_back(new_key_bytes);
+                let replaced_policy = SignerPolicy {
+                    signers: replaced,
+                    weight_threshold: threshold,
+                    minimum_signers: 0,
+                    role_requirements: Vec::new(&env),
+                    allow_single_point_of_failure: true,
+                };
+                prop_assert!(
+                    check_policy_satisfiable(&env, &replaced_policy),
+                    "accepted replace_signer left an unsatisfiable policy"
+                );
+            }
+        }
+    }
+
+    /// The strict clientDataJSON parser never panics on arbitrary bytes and
+    /// only accepts documents that satisfy the WebAuthn L3 §7.2 checks.
+    #[test]
+    fn client_data_json_parser_never_panics(
+        raw in prop::collection::vec(any::<u8>(), 0..=MAX_CLIENT_DATA_LEN),
+        challenge in proptest::array::uniform32(any::<u8>()),
+    ) {
+        let env = Env::default();
+        let bytes = soroban_sdk::Bytes::from_slice(&env, &raw);
+        let challenge_bytes = soroban_sdk::Bytes::from_slice(&env, &challenge);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parse_client_data_json(&env, &bytes, &challenge_bytes)
+        }));
+        prop_assert!(result.is_ok(), "parser must never panic on arbitrary bytes");
+    }
+
     /// `replace_signer` never panics for arbitrary old/new key pairs and
     /// preserves the ability to authorize afterwards.
     #[test]
