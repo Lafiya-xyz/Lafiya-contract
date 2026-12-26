@@ -335,6 +335,11 @@ pub enum RpcClientError {
     /// The simulation reported archived entries and the restore transaction
     /// could not be built or submitted (issue #710).
     RestoreFailed { detail: String },
+    /// The contract has no Wasm code entry on-chain (e.g. the contract id is
+    /// unknown, the entry is missing, or the contract is a built-in/stellar
+    /// asset contract without Wasm).  Returned by
+    /// [`RpcClient::contract_wasm`] (issue #874).
+    ContractWasmNotFound { contract_id: String, detail: String },
 }
 
 impl fmt::Display for RpcClientError {
@@ -357,6 +362,13 @@ impl fmt::Display for RpcClientError {
             RpcClientError::RestoreFailed { detail } => {
                 write!(f, "restore failed: {detail}")
             }
+            RpcClientError::ContractWasmNotFound {
+                contract_id,
+                detail,
+            } => write!(
+                f,
+                "no Wasm found for contract {contract_id}: {detail}"
+            ),
         }
     }
 }
@@ -500,6 +512,18 @@ pub trait RpcClient: Send + Sync {
         cursor: Option<u32>,
         limit: u32,
     ) -> Result<Vec<LedgerEntry>, RpcClientError>;
+
+    /// Fetch the Wasm bytecode deployed for `contract_id` (issue #874).
+    ///
+    /// `contract_id` is the `C...` contract address.  Implementations look up
+    /// the contract's `CONTRACT_DATA` ledger entry, follow its `wasm_hash` to
+    /// the corresponding `CONTRACT_CODE` entry, and return the raw Wasm bytes.
+    ///
+    /// Returns [`RpcClientError::ContractWasmNotFound`] when the contract
+    /// entry is missing, the contract has no Wasm (e.g. a built-in contract),
+    /// or the referenced code entry cannot be found.  Other failures (transport,
+    /// protocol, XDR) are surfaced as their respective variants.
+    fn contract_wasm(&self, contract_id: &str) -> Result<Vec<u8>, RpcClientError>;
 
     /// Fetch the network passphrase reported by the RPC node.
     ///
@@ -742,6 +766,25 @@ impl RpcClient for NativeRpcClient {
         })
     }
 
+    fn contract_wasm(&self, contract_id: &str) -> Result<Vec<u8>, RpcClientError> {
+        // The native path needs to:
+        //   1. build the `CONTRACT_DATA` ledger key for `contract_id` and call
+        //      `getLedgerEntries` to read the contract instance entry;
+        //   2. decode the instance's `executable` to obtain its `wasm_hash`;
+        //   3. build the `CONTRACT_CODE` ledger key for that hash and call
+        //      `getLedgerEntries` again to read the code entry;
+        //   4. return the raw Wasm bytes from the code entry.
+        // Steps 1-3 require `stellar-xdr` + an HTTP transport (issue #395).
+        // Until those land we fail closed with a clear error rather than
+        // pretending the contract has no Wasm.
+        Err(RpcClientError::NotImplemented {
+            detail: format!(
+                "NativeRpcClient::contract_wasm for {contract_id} — add stellar-xdr + HTTP \
+                 client (issue #395, #874)"
+            ),
+        })
+    }
+
     fn get_network_passphrase(&self) -> Result<String, RpcClientError> {
         Err(RpcClientError::NotImplemented {
             detail: "NativeRpcClient::get_network_passphrase — add stellar-xdr + HTTP client \
@@ -950,6 +993,21 @@ impl RpcClient for StellarCliClient {
             detail: "facility_list_affiliations is not available via the stellar CLI subprocess \
                      path"
                 .to_string(),
+        })
+    }
+
+    fn contract_wasm(&self, contract_id: &str) -> Result<Vec<u8>, RpcClientError> {
+        // The stellar CLI exposes the deployed Wasm via
+        // `stellar contract fetch --id <contract_id> --out-file <path>`
+        // (or `stellar contract info` for the wasm hash).  Shelling out here
+        // would require a temp file and a subprocess round-trip; the
+        // subprocess path is deprecated and slated for removal, so we fail
+        // closed with a clear error instead of silently returning empty bytes.
+        Err(RpcClientError::StellarCli {
+            detail: format!(
+                "contract_wasm for {contract_id} is not available via the stellar CLI \
+                 subprocess path; use the native RPC client"
+            ),
         })
     }
 
@@ -1341,6 +1399,12 @@ mod tests {
         fn get_network_info(&self) -> Result<NetworkInfo, RpcClientError> {
             Err(RpcClientError::NotImplemented { detail: "mock".into() })
         }
+        fn contract_wasm(&self, contract_id: &str) -> Result<Vec<u8>, RpcClientError> {
+            Err(RpcClientError::ContractWasmNotFound {
+                contract_id: contract_id.to_string(),
+                detail: "mock".into(),
+            })
+        }
         fn sign_and_submit(
             &self,
             _unsigned_xdr: &str,
@@ -1420,6 +1484,12 @@ mod tests {
             }
             fn get_network_info(&self) -> Result<NetworkInfo, RpcClientError> {
                 Err(RpcClientError::NotImplemented { detail: "mock".into() })
+            }
+            fn contract_wasm(&self, contract_id: &str) -> Result<Vec<u8>, RpcClientError> {
+                Err(RpcClientError::ContractWasmNotFound {
+                    contract_id: contract_id.to_string(),
+                    detail: "mock".into(),
+                })
             }
             fn sign_and_submit(
                 &self,
@@ -1564,6 +1634,12 @@ mod tests {
             _limit: u32,
         ) -> Result<Vec<LedgerEntry>, RpcClientError> {
             Err(RpcClientError::NotImplemented { detail: "mock".into() })
+        }
+        fn contract_wasm(&self, contract_id: &str) -> Result<Vec<u8>, RpcClientError> {
+            Err(RpcClientError::ContractWasmNotFound {
+                contract_id: contract_id.to_string(),
+                detail: "mock".into(),
+            })
         }
         fn get_network_passphrase(&self) -> Result<String, RpcClientError> {
             self.get_network_info().map(|info| info.network_passphrase)
@@ -1821,6 +1897,37 @@ mod tests {
                 .unwrap_err(),
             RpcClientError::NotImplemented { .. }
         ));
+    }
+
+    #[test]
+    fn contract_wasm_not_implemented_on_native() {
+        let client = NativeRpcClient::new("https://example.org", "Test Net");
+        let err = client.contract_wasm("C...").unwrap_err();
+        assert!(
+            matches!(err, RpcClientError::NotImplemented { .. }),
+            "expected NotImplemented, got: {err}"
+        );
+    }
+
+    #[test]
+    fn contract_wasm_not_available_on_stellar_cli() {
+        let client = make_rpc_client("https://example.org", "Test Net", true);
+        let err = client.contract_wasm("C...").unwrap_err();
+        assert!(
+            matches!(err, RpcClientError::StellarCli { .. }),
+            "expected StellarCli, got: {err}"
+        );
+    }
+
+    #[test]
+    fn contract_wasm_not_found_displays_distinctly() {
+        let err = RpcClientError::ContractWasmNotFound {
+            contract_id: "CABC".to_string(),
+            detail: "entry missing".to_string(),
+        };
+        let rendered = err.to_string();
+        assert!(rendered.contains("CABC"));
+        assert!(rendered.contains("entry missing"));
     }
 
     #[test]

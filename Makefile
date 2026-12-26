@@ -1,4 +1,4 @@
-.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env
+.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env bindings bindings-check
 
 # Crates that are workspace members but not part of the contract wasm build.
 INDEXER_CRATE ?= lafiya-indexer
@@ -71,10 +71,18 @@ test-integration: wasm-contracts
 
 check: fmt-check lint test test-indexer test-qr wasm-contracts deny
 
-bindings: wasm
-	stellar contract bindings typescript --wasm target/wasm32v1-none/release/attester_registry.wasm --output-dir bindings/attester-registry --overwrite
-	stellar contract bindings typescript --wasm target/wasm32v1-none/release/attestation_registry.wasm --output-dir bindings/attestation-registry --overwrite
-	stellar contract bindings typescript --wasm target/wasm32v1-none/release/multisig_account.wasm --output-dir bindings/multisig-account --overwrite
+# Regenerates the committed TypeScript bindings for every contract from its
+# built Wasm. `make bindings-check` regenerates and fails on any drift (CI).
+BINDINGS_CONTRACTS ?= attester-registry attestation-registry multisig-account incentive-pool facility-registry
+
+bindings: wasm-contracts
+	@set -e; for c in $(BINDINGS_CONTRACTS); do \
+		wasm=target/wasm32v1-none/release/$$(echo $$c | tr '-' '_').wasm; \
+		stellar contract bindings typescript --wasm $$wasm --output-dir bindings/$$c --overwrite; \
+	done
+
+bindings-check: bindings
+	git diff --exit-code bindings/
 
 conformance: wasm-contracts
 	python3 scripts/conformance/check_snapshot.py
@@ -83,11 +91,32 @@ conformance: wasm-contracts
 	python3 scripts/conformance/gen_events_doc.py --check
 	python3 scripts/conformance/gen_catalog.py --check
 	python3 scripts/conformance/check_bindings_drift.py
+	python3 scripts/conformance/check_event_decoders.py
 
 conformance-update: wasm-contracts
 	python3 scripts/conformance/check_snapshot.py --update
 	python3 scripts/conformance/gen_events_doc.py
 	python3 scripts/conformance/gen_catalog.py
+
+# Issue #881: regenerate the OpenAPI document and the TypeScript client, then
+# fail if the committed artifacts differ from what the generator produces.
+INDEXER_CLIENT_DIR ?= packages/indexer-client
+
+indexer-openapi:
+	cargo run --quiet -p $(INDEXER_CRATE) --features openapi -- openapi > $(INDEXER_CLIENT_DIR)/openapi.json
+
+indexer-client:
+	python3 scripts/gen_indexer_client.py --spec $(INDEXER_CLIENT_DIR)/openapi.json --out $(INDEXER_CLIENT_DIR)
+
+indexer-client-drift: indexer-openapi indexer-client
+	git diff --exit-code -- $(INDEXER_CLIENT_DIR)
+
+# Contract test against a live indexer (docker compose) using the generated client.
+test-indexer-client:
+	docker compose -f docker-compose.indexer-client.yml up -d --wait
+	@trap 'docker compose -f docker-compose.indexer-client.yml down -v' EXIT; \
+		npm --prefix $(INDEXER_CLIENT_DIR) run test:contract
+=======
 
 clean:
 	cargo clean

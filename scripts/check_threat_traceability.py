@@ -10,7 +10,8 @@ docs/security/threat-model-offchain.md) must satisfy all of these:
   - every `code` entry (`path` or `path::symbol`) exists;
   - every `tests` entry (`path::name`) exists: a Rust `fn name`, or a
     TypeScript/Python test whose title or function name matches;
-  - mitigated and partial threats point at code or tests;
+  - every threat, whatever its status, points at at least one mitigation
+    reference (`code` or `tests`), and every reference resolves;
   - partial and open threats name the `gap` and the `issue` tracking it;
   - accepted threats give a `rationale`.
 
@@ -92,13 +93,15 @@ def check_entry(root: Path, tid: str, t: dict[str, Any]) -> list[str]:
         if tid not in text:
             errors.append(f"{tid} is not listed in {doc_s}")
 
-    refs = [*t.get("code", []), *t.get("tests", [])]
+    code_refs = list(t.get("code") or [])
+    test_refs = list(t.get("tests") or [])
+    refs = [*code_refs, *test_refs]
     errors += [e for ref in refs if (e := check_ref(root, ref))]
-    for ref in t.get("tests", []):
+    for ref in test_refs:
         if "::" not in ref:
             errors.append(f"test {ref!r} must be `path::name`")
-    if status in ("mitigated", "partial") and not refs:
-        errors.append("a mitigation must point at code or tests")
+    if not refs:
+        errors.append("threat has no mitigation reference: add `code` or `tests`")
     if status in ("partial", "open"):
         errors += [f"{status} threat needs `{key}`" for key in ("gap", "issue") if not t.get(key)]
     if status == "accepted" and not t.get("rationale"):
@@ -124,6 +127,8 @@ def check(registry: dict[str, Any], root: Path) -> tuple[list[str], list[str]]:
         missing = [test for test in t.get("tests", []) if f"fn {test}" not in (rust_sources or "")]
         if missing:
             warnings.append(f"{tid}: {len(missing)} legacy test(s) not written yet")
+        if not t.get("code") and not t.get("tests"):
+            warnings.append(f"{tid}: legacy threat has no mitigation reference")
     # Every threat id cited by an off-chain model must be in the registry.
     for doc in {str(t["dfd"]).partition("#")[0] for t in threats.values() if "dfd" in t}:
         path = root / doc

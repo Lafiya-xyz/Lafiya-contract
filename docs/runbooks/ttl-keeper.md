@@ -1,5 +1,7 @@
 # Runbook: TTL keeper (`scripts/ops/ttl_keeper.py`)
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Incident severity:** **SEV3**; **SEV2** if an entry has already archived. Roles:
 IC = on-call maintainer, operations lead = on-call operator, communications lead =
 communications lead. See

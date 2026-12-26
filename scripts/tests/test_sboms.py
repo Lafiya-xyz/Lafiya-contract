@@ -140,6 +140,30 @@ def test_vex_affects_must_be_in_an_sbom_unless_code_not_present() -> None:
     assert validate.vex_errors(VEX, {"pkg:cargo/rustls@0.23.45"}) == []
 
 
+def test_license_expressions_are_checked_against_policy() -> None:
+    assert validate.license_allowed("MIT OR Apache-2.0")
+    assert validate.license_allowed("(MIT OR Apache-2.0) AND Unicode-3.0")
+    assert validate.license_allowed("Apache-2.0 WITH LLVM-exception")
+    assert not validate.license_allowed("GPL-3.0-only")
+    assert not validate.license_allowed("MIT AND GPL-3.0-only")
+    assert not validate.license_allowed("MIT OR (GPL-3.0-only")
+    assert not validate.license_allowed("")
+
+
+def test_license_policy_flags_missing_and_disallowed_licenses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sbom = sample_sbom(monkeypatch)
+    # first-party workspace crates without a license are exempt
+    assert validate.license_errors(sbom, "s.json") == []
+    by_name = {c["name"]: c for c in sbom["components"]}
+    by_name["soroban-sdk"]["licenses"] = [{"expression": "GPL-3.0-only"}]
+    del by_name["data-encoding"]["licenses"]
+    errors = validate.license_errors(sbom, "s.json")
+    assert any("soroban-sdk" in e and "GPL-3.0-only" in e for e in errors)
+    assert any("data-encoding" in e and "declares no license" in e for e in errors)
+
+
 def test_audit_findings_need_vex_statements() -> None:
     audit = {
         "vulnerabilities": {"list": [{"advisory": {"id": "RUSTSEC-2026-0346"}}]},

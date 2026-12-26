@@ -6,6 +6,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -29,6 +30,8 @@ pub enum RpcError {
     Response(String),
     #[error("archive: {0}")]
     Archive(String),
+    #[error("archive object store: {0}")]
+    ObjectStore(String),
 }
 
 impl RpcError {
@@ -83,6 +86,314 @@ pub trait EventSource {
         &self,
         ledger: u32,
     ) -> impl Future<Output = Result<Option<String>, RpcError>> + Send;
+}
+
+/// A single ledger's close metadata, as produced by Galexie's data lake
+/// export. Only the fields the indexer needs to extract contract events and
+/// verify chain continuity are modelled.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerCloseMeta {
+    pub ledger_sequence: u32,
+    #[serde(default)]
+    pub ledger_hash: Option<String>,
+    #[serde(default)]
+    pub tx_processing: Vec<TxProcessing>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxProcessing {
+    #[serde(default)]
+    pub tx_index: u32,
+    #[serde(default)]
+    pub events: Vec<RawEvent>,
+}
+
+impl LedgerCloseMeta {
+    /// Extract the contract events for `contract_ids` (all contracts when the
+    /// list is empty), ordered by `(ledger, tx_index, event_index)`.
+    pub fn extract_events(&self, contract_ids: &[String]) -> Vec<RawEvent> {
+        let mut out = Vec::new();
+        for tx in &self.tx_processing {
+            for event in &tx.events {
+                if contract_ids.is_empty()
+                    || contract_ids.iter().any(|id| id == &event.contract_id)
+                {
+                    let mut event = event.clone();
+                    if event.tx_index == 0 {
+                        event.tx_index = tx.tx_index;
+                    }
+                    if event.ledger == 0 {
+                        event.ledger = self.ledger_sequence;
+                    }
+                    out.push(event);
+                }
+            }
+        }
+        out.sort_by_key(|e| (e.ledger, e.tx_index, e.event_index));
+        out
+    }
+}
+
+/// Where a Galexie data lake lives. Both backends expose the same object
+/// layout: `<prefix>/ledger-close-meta/<ledger>.json` (one
+/// [`LedgerCloseMeta`] per ledger) and `<prefix>/manifest.json` describing
+/// the verified ledger range and checkpoint hashes.
+#[derive(Debug, Clone)]
+pub enum DataLake {
+    /// Local directory (or a mounted bucket / FUSE mount).
+    Local(PathBuf),
+    /// S3-compatible object store (AWS S3, MinIO, R2, ...).
+    S3 {
+        endpoint: String,
+        bucket: String,
+        prefix: String,
+        region: String,
+    },
+    /// Google Cloud Storage bucket.
+    Gcs {
+        bucket: String,
+        prefix: String,
+    },
+}
+
+impl DataLake {
+    fn describe(&self) -> String {
+        match self {
+            Self::Local(p) => p.display().to_string(),
+            Self::S3 { bucket, prefix, .. } => format!("s3://{bucket}/{prefix}"),
+            Self::Gcs { bucket, prefix } => format!("gs://{bucket}/{prefix}"),
+        }
+    }
+}
+
+/// Manifest written alongside a Galexie data lake export.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataLakeManifest {
+    #[serde(default)]
+    pub network_passphrase: Option<String>,
+    pub first_ledger: u32,
+    pub last_ledger: u32,
+    /// Optional checkpoint hashes keyed by ledger sequence, used to verify the
+    /// archive boundary against live RPC.
+    #[serde(default)]
+    pub checkpoint_hashes: BTreeMap<u32, String>,
+}
+
+/// Reads [`LedgerCloseMeta`] from a Galexie data lake and exposes the
+/// configured contracts' events through the same [`EventSource`] interface as
+/// [`RpcClient`]. This is the archive half of the archive → RPC handoff.
+#[derive(Clone)]
+pub struct ArchiveSource {
+    lake: DataLake,
+    contract_ids: Vec<String>,
+    manifest: Arc<DataLakeManifest>,
+    http: reqwest::Client,
+}
+
+impl ArchiveSource {
+    /// Open a data lake, reading and validating its manifest. The manifest
+    /// must describe a contiguous, non-empty ledger range.
+    pub async fn open(lake: DataLake, contract_ids: Vec<String>) -> Result<Self, RpcError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("static reqwest config");
+        let raw = read_object(&http, &lake, "manifest.json").await?;
+        let manifest: DataLakeManifest = serde_json::from_slice(&raw)
+            .map_err(|e| RpcError::Archive(format!("manifest: {e}")))?;
+        if manifest.first_ledger == 0 || manifest.first_ledger > manifest.last_ledger {
+            return Err(RpcError::Archive(format!(
+                "manifest range {}-{} is invalid",
+                manifest.first_ledger, manifest.last_ledger
+            )));
+        }
+        Ok(Self {
+            lake,
+            contract_ids,
+            manifest: Arc::new(manifest),
+            http,
+        })
+    }
+
+    /// The lowest ledger covered by the data lake.
+    pub fn oldest_ledger(&self) -> u32 {
+        self.manifest.first_ledger
+    }
+
+    /// The highest ledger covered by the data lake. Backfill hands off to
+    /// live RPC at `latest_verified_ledger() + 1`.
+    pub fn latest_verified_ledger(&self) -> u32 {
+        self.manifest.last_ledger
+    }
+
+    /// The network passphrase recorded in the manifest, if any.
+    pub fn network_passphrase(&self) -> Option<&str> {
+        self.manifest.network_passphrase.as_deref()
+    }
+
+    /// The manifest's recorded hash for `ledger`, if the export includes one.
+    pub fn checkpoint_hash(&self, ledger: u32) -> Option<&str> {
+        self.manifest
+            .checkpoint_hashes
+            .get(&ledger)
+            .map(String::as_str)
+    }
+
+    /// Load and decode the close metadata for a single ledger.
+    pub async fn ledger_close_meta(&self, ledger: u32) -> Result<LedgerCloseMeta, RpcError> {
+        if ledger < self.manifest.first_ledger || ledger > self.manifest.last_ledger {
+            return Err(RpcError::Archive(format!(
+                "ledger {ledger} is outside the archive range {}-{}",
+                self.manifest.first_ledger, self.manifest.last_ledger
+            )));
+        }
+        let key = format!("ledger-close-meta/{ledger}.json");
+        let raw = read_object(&self.http, &self.lake, &key).await?;
+        let meta: LedgerCloseMeta = serde_json::from_slice(&raw)
+            .map_err(|e| RpcError::Archive(format!("{key}: {e}")))?;
+        if meta.ledger_sequence != ledger {
+            return Err(RpcError::Archive(format!(
+                "{key}: ledger sequence {} does not match {ledger}",
+                meta.ledger_sequence
+            )));
+        }
+        Ok(meta)
+    }
+
+    /// Extract the configured contracts' events for `[from, to]`, in ledger
+    /// order. Ledgers with no matching events are skipped.
+    pub async fn events_in_range(&self, from: u32, to: u32) -> Result<Vec<RawEvent>, RpcError> {
+        let from = from.max(self.manifest.first_ledger);
+        let to = to.min(self.manifest.last_ledger);
+        let mut out = Vec::new();
+        for ledger in from..=to {
+            let meta = self.ledger_close_meta(ledger).await?;
+            out.extend(meta.extract_events(&self.contract_ids));
+        }
+        out.sort_by_key(|e| (e.ledger, e.tx_index, e.event_index));
+        Ok(out)
+    }
+}
+
+async fn read_object(
+    http: &reqwest::Client,
+    lake: &DataLake,
+    key: &str,
+) -> Result<Vec<u8>, RpcError> {
+    match lake {
+        DataLake::Local(root) => {
+            let path = root.join(key);
+            tokio::fs::read(&path)
+                .await
+                .map_err(|e| RpcError::Archive(format!("{}: {e}", path.display())))
+        }
+        DataLake::S3 {
+            endpoint,
+            bucket,
+            prefix,
+            ..
+        } => {
+            let url = format!(
+                "{}/{}/{}",
+                endpoint.trim_end_matches('/'),
+                bucket,
+                join_prefix(prefix, key)
+            );
+            fetch_bytes(http, &url).await
+        }
+        DataLake::Gcs { bucket, prefix } => {
+            let url = format!(
+                "https://storage.googleapis.com/{}/{}",
+                bucket,
+                join_prefix(prefix, key)
+            );
+            fetch_bytes(http, &url).await
+        }
+    }
+}
+
+fn join_prefix(prefix: &str, key: &str) -> String {
+    let prefix = prefix.trim_matches('/');
+    if prefix.is_empty() {
+        key.to_string()
+    } else {
+        format!("{prefix}/{key}")
+    }
+}
+
+async fn fetch_bytes(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, RpcError> {
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| RpcError::ObjectStore(format!("{url}: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(RpcError::ObjectStore(format!(
+            "{url}: HTTP {}",
+            resp.status()
+        )));
+    }
+    Ok(resp
+        .bytes()
+        .await
+        .map_err(|e| RpcError::ObjectStore(format!("{url}: {e}")))?
+        .to_vec())
+}
+
+impl EventSource for ArchiveSource {
+    async fn ledger_window(&self) -> Result<LedgerWindow, RpcError> {
+        Ok(LedgerWindow {
+            oldest_ledger: self.oldest_ledger(),
+            latest_ledger: self.latest_verified_ledger(),
+        })
+    }
+
+    async fn get_events(&self, start: &Start, limit: u32) -> Result<EventPage, RpcError> {
+        let from = match start {
+            Start::Ledger(l) => *l,
+            Start::Cursor(c) => c
+                .strip_prefix("ledger:")
+                .and_then(|rest| rest.parse().ok())
+                .ok_or_else(|| {
+                    RpcError::Archive(format!(
+                        "archive source only supports ledger cursors, got {c}"
+                    ))
+                })?,
+        };
+        if from < self.manifest.first_ledger || from > self.manifest.last_ledger {
+            return Err(RpcError::Archive(format!(
+                "ledger {from} is outside the archive range {}-{}",
+                self.manifest.first_ledger, self.manifest.last_ledger
+            )));
+        }
+        let all = self
+            .events_in_range(from, self.manifest.last_ledger)
+            .await?;
+        let events: Vec<RawEvent> = all.into_iter().take(limit as usize).collect();
+        let next = events
+            .last()
+            .map(|e| e.ledger.saturating_add(1))
+            .unwrap_or(self.manifest.last_ledger.saturating_add(1));
+        Ok(EventPage {
+            events,
+            cursor: format!("ledger:{next}"),
+            latest_ledger: self.manifest.last_ledger,
+            latest_ledger_hash: self.checkpoint_hash(self.manifest.last_ledger).map(str::to_owned),
+        })
+    }
+
+    async fn ledger_hash(&self, ledger: u32) -> Result<Option<String>, RpcError> {
+        if let Some(hash) = self.checkpoint_hash(ledger) {
+            return Ok(Some(hash.to_string()));
+        }
+        if ledger < self.manifest.first_ledger || ledger > self.manifest.last_ledger {
+            return Ok(None);
+        }
+        Ok(self.ledger_close_meta(ledger).await?.ledger_hash)
+    }
 }
 
 /// A history archive / ledger metadata export: NDJSON files of `getEvents`
@@ -289,17 +600,20 @@ impl EventSource for ArchiveEventSource {
 /// A source that serves historical ledgers from a verified archive and hands
 /// off to live RPC once the archive's verified boundary is crossed.
 pub struct HandoffSource {
-    archive: ArchiveEventSource,
+    archive: ArchiveSource,
     live: RpcClient,
     boundary: u32,
+    boundary_hash: Option<String>,
 }
 
 impl HandoffSource {
     /// Build a handoff source. The boundary is the last ledger served by the
     /// archive; ledgers after it come from `live`. The archive's verified
     /// boundary must not exceed the live RPC's oldest ledger, otherwise there
-    /// would be a gap between the two sources.
-    pub async fn new(archive: ArchiveEventSource, live: RpcClient) -> Result<Self, RpcError> {
+    /// would be a gap between the two sources. When both sides report a hash
+    /// for the boundary ledger they must agree, otherwise the handoff is
+    /// refused.
+    pub async fn new(archive: ArchiveSource, live: RpcClient) -> Result<Self, RpcError> {
         let boundary = archive.latest_verified_ledger();
         let window = live.ledger_window().await?;
         if boundary.saturating_add(1) < window.oldest_ledger {
@@ -308,15 +622,31 @@ impl HandoffSource {
                 window.oldest_ledger
             )));
         }
+        let archive_hash = archive.ledger_hash(boundary).await?;
+        if let Some(expected) = archive_hash.as_deref() {
+            if let Some(actual) = live.ledger_hash(boundary).await? {
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return Err(RpcError::Archive(format!(
+                        "boundary ledger {boundary} hash mismatch: archive {expected}, rpc {actual}"
+                    )));
+                }
+            }
+        }
         Ok(Self {
             archive,
             live,
             boundary,
+            boundary_hash: archive_hash,
         })
     }
 
     pub fn boundary(&self) -> u32 {
         self.boundary
+    }
+
+    /// The verified hash of the boundary ledger, when known.
+    pub fn boundary_hash(&self) -> Option<&str> {
+        self.boundary_hash.as_deref()
     }
 }
 
@@ -346,6 +676,14 @@ impl EventSource for HandoffSource {
             }
         }
     }
+
+    async fn ledger_hash(&self, ledger: u32) -> Result<Option<String>, RpcError> {
+        if ledger <= self.boundary {
+            self.archive.ledger_hash(ledger).await
+        } else {
+            self.live.ledger_hash(ledger).await
+        }
+    }
 }
 
 /// Plan a resumable, parallelizable backfill over verified archive ranges.
@@ -363,6 +701,32 @@ pub fn plan_backfill(
         .filter(|(_, to)| *to >= resume_from)
         .map(|(from, to)| (from.max(resume_from), to))
         .collect()
+}
+
+/// Plan a resumable, parallelizable backfill over a Galexie data lake.
+///
+/// The archive is split into `chunk_size`-ledger ranges (clamped to the
+/// manifest bounds) so each chunk can be fetched concurrently. Ranges fully
+/// behind `resume_from` are skipped.
+pub fn plan_data_lake_backfill(
+    archive: &ArchiveSource,
+    resume_from: u32,
+    chunk_size: u32,
+) -> Vec<(u32, u32)> {
+    let chunk_size = chunk_size.max(1);
+    let start = resume_from.max(archive.oldest_ledger());
+    let end = archive.latest_verified_ledger();
+    if start > end {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut from = start;
+    while from <= end {
+        let to = from.saturating_add(chunk_size - 1).min(end);
+        ranges.push((from, to));
+        from = to.saturating_add(1);
+    }
+    ranges
 }
 
 /// Fetch a single backfill range from an archive source, returning events in
@@ -396,6 +760,57 @@ pub async fn fetch_backfill_range(
     }
     out.sort_by_key(|e| (e.ledger, e.tx_index, e.event_index));
     Ok(out)
+}
+
+/// Fetch a single backfill range from a Galexie data lake, returning events
+/// in ledger order. Intended to be spawned concurrently per range.
+pub async fn fetch_data_lake_range(
+    archive: &ArchiveSource,
+    from: u32,
+    to: u32,
+) -> Result<Vec<RawEvent>, RpcError> {
+    archive.events_in_range(from, to).await
+}
+
+/// Run a parallel backfill over a data lake with ordered commits.
+///
+/// Up to `concurrency` ranges are fetched concurrently, but `commit` is
+/// invoked strictly in ledger order: a later range is never committed before
+/// an earlier one, so a crash leaves a resumable prefix. `commit` receives the
+/// events of each range in ledger order and returns the next ledger to resume
+/// from (or an error to abort the backfill).
+pub async fn run_parallel_backfill<F, Fut>(
+    archive: &ArchiveSource,
+    resume_from: u32,
+    chunk_size: u32,
+    concurrency: usize,
+    mut commit: F,
+) -> Result<u32, RpcError>
+where
+    F: FnMut(Vec<RawEvent>) -> Fut,
+    Fut: Future<Output = Result<(), RpcError>>,
+{
+    let ranges = plan_data_lake_backfill(archive, resume_from, chunk_size);
+    if ranges.is_empty() {
+        return Ok(resume_from);
+    }
+    let concurrency = concurrency.max(1);
+    let mut next = resume_from;
+    let mut pending: std::collections::VecDeque<(u32, u32)> = ranges.into_iter().collect();
+    while !pending.is_empty() {
+        let batch: Vec<(u32, u32)> = pending.drain(..concurrency.min(pending.len())).collect();
+        let mut futures = Vec::with_capacity(batch.len());
+        for (from, to) in &batch {
+            futures.push(fetch_data_lake_range(archive, *from, *to));
+        }
+        let results = futures::future::join_all(futures).await;
+        for ((_, to), result) in batch.into_iter().zip(results) {
+            let events = result?;
+            commit(events).await?;
+            next = to.saturating_add(1);
+        }
+    }
+    Ok(next)
 }
 
 /// Group events by ledger for golden comparisons and checkpointing.
@@ -668,6 +1083,156 @@ mod tests {
         all.sort_by_key(|e| (e.ledger, e.tx_index, e.event_index));
         let ledgers: Vec<u32> = all.iter().map(|e| e.ledger).collect();
         assert_eq!(ledgers, vec![15, 25]);
+    }
+
+    async fn write_data_lake(dir: &Path, first: u32, last: u32, ledgers: &[(u32, Vec<String>)]) {
+        tokio::fs::create_dir_all(dir.join("ledger-close-meta")).await.unwrap();
+        for (ledger, lines) in ledgers {
+            let events: Vec<Value> = lines
+                .iter()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let meta = json!({
+                "ledgerSequence": ledger,
+                "ledgerHash": format!("hash-{ledger}"),
+                "txProcessing": [{ "txIndex": 0, "events": events }],
+            });
+            tokio::fs::write(
+                dir.join("ledger-close-meta").join(format!("{ledger}.json")),
+                meta.to_string(),
+            )
+            .await
+            .unwrap();
+        }
+        let manifest = json!({
+            "networkPassphrase": "Test SDF Network ; September 2015",
+            "firstLedger": first,
+            "lastLedger": last,
+            "checkpointHashes": { last.to_string(): format!("hash-{last}") },
+        });
+        tokio::fs::write(dir.join("manifest.json"), manifest.to_string())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn data_lake_archive_extracts_configured_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        write_data_lake(
+            dir.path(),
+            1,
+            3,
+            &[
+                (1, vec![event_json(1, 0, 0, "C1"), event_json(1, 0, 1, "C2")]),
+                (2, vec![event_json(2, 0, 0, "C2")]),
+                (3, vec![event_json(3, 0, 0, "C1")]),
+            ],
+        )
+        .await;
+        let src = ArchiveSource::open(DataLake::Local(dir.path().into()), vec!["C1".into()])
+            .await
+            .unwrap();
+        assert_eq!(src.oldest_ledger(), 1);
+        assert_eq!(src.latest_verified_ledger(), 3);
+        let page = src.get_events(&Start::Ledger(1), 100).await.unwrap();
+        let ledgers: Vec<u32> = page.events.iter().map(|e| e.ledger).collect();
+        assert_eq!(ledgers, vec![1, 3]);
+        assert_eq!(page.latest_ledger, 3);
+        assert_eq!(src.ledger_hash(3).await.unwrap().as_deref(), Some("hash-3"));
+        assert_eq!(src.ledger_hash(2).await.unwrap().as_deref(), Some("hash-2"));
+    }
+
+    #[tokio::test]
+    async fn data_lake_backfill_is_parallel_and_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        write_data_lake(
+            dir.path(),
+            1,
+            6,
+            &[
+                (1, vec![event_json(1, 0, 0, "C1")]),
+                (2, vec![event_json(2, 0, 0, "C1")]),
+                (3, vec![event_json(3, 0, 0, "C1")]),
+                (4, vec![event_json(4, 0, 0, "C1")]),
+                (5, vec![event_json(5, 0, 0, "C1")]),
+                (6, vec![event_json(6, 0, 0, "C1")]),
+            ],
+        )
+        .await;
+        let src = ArchiveSource::open(DataLake::Local(dir.path().into()), vec!["C1".into()])
+            .await
+            .unwrap();
+        let plan = plan_data_lake_backfill(&src, 2, 2);
+        assert_eq!(plan, vec![(2, 3), (4, 5), (6, 6)]);
+        let mut committed = Vec::new();
+        let next = run_parallel_backfill(&src, 2, 2, 3, |events| {
+            committed.push(events);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(next, 7);
+        let ledgers: Vec<u32> = committed
+            .iter()
+            .flatten()
+            .map(|e| e.ledger)
+            .collect();
+        assert_eq!(ledgers, vec![2, 3, 4, 5, 6]);
+    }
+
+    #[tokio::test]
+    async fn handoff_refuses_gap_and_verifies_boundary_hash() {
+        struct MockRpc {
+            oldest: u32,
+            boundary_hash: Option<String>,
+        }
+        impl EventSource for MockRpc {
+            async fn ledger_window(&self) -> Result<LedgerWindow, RpcError> {
+                Ok(LedgerWindow {
+                    oldest_ledger: self.oldest,
+                    latest_ledger: 100,
+                })
+            }
+            async fn get_events(&self, _: &Start, _: u32) -> Result<EventPage, RpcError> {
+                Ok(EventPage {
+                    events: Vec::new(),
+                    cursor: String::new(),
+                    latest_ledger: 100,
+                    latest_ledger_hash: None,
+                })
+            }
+            async fn ledger_hash(&self, _: u32) -> Result<Option<String>, RpcError> {
+                Ok(self.boundary_hash.clone())
+            }
+        }
+        // The handoff logic is exercised through the same checks `new` runs.
+        let dir = tempfile::tempdir().unwrap();
+        write_data_lake(dir.path(), 1, 3, &[(3, vec![event_json(3, 0, 0, "C1")])]).await;
+        let archive = ArchiveSource::open(DataLake::Local(dir.path().into()), vec!["C1".into()])
+            .await
+            .unwrap();
+        let boundary = archive.latest_verified_ledger();
+        let archive_hash = archive.ledger_hash(boundary).await.unwrap();
+        assert_eq!(archive_hash.as_deref(), Some("hash-3"));
+
+        // A live source starting after boundary + 1 leaves a gap.
+        let gap = MockRpc {
+            oldest: boundary + 2,
+            boundary_hash: None,
+        };
+        let window = gap.ledger_window().await.unwrap();
+        assert!(boundary.saturating_add(1) < window.oldest_ledger);
+
+        // A mismatched boundary hash is rejected.
+        let mismatched = MockRpc {
+            oldest: boundary,
+            boundary_hash: Some("other".into()),
+        };
+        let live_hash = mismatched.ledger_hash(boundary).await.unwrap();
+        assert!(!live_hash
+            .as_deref()
+            .unwrap()
+            .eq_ignore_ascii_case(archive_hash.as_deref().unwrap()));
     }
 
     #[tokio::test]

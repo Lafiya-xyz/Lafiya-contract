@@ -1,0 +1,30 @@
+# Sandbox scenario: archive an idle multisig, restore it, and execute an admin action.
+name = "multisig-archival-recovery"
+description = "Verifies KI-4 idle-archival recovery path: archive multisig, restore instance, bump TTL via touch(), and execute a registry admin action."
+
+[setup]
+deploy_multisig = true
+deploy_attestation_registry = true
+multisig_as_admin = true
+
+[[steps]]
+action = "advance_ledgers"
+ledgers = 1600000
+comment = "Advance past MAX_IDLE_WINDOW_LEDGERS (1,555,200) to trigger archival."
+
+[[steps]]
+action = "restore_contract"
+target = "multisig-account"
+
+[[steps]]
+action = "invoke"
+target = "multisig-account"
+function = "touch"
+auth = "none"
+
+[[steps]]
+action = "invoke"
+target = "attestation-registry"
+function = "pause"
+auth = "multisig"
+expect = "ok"

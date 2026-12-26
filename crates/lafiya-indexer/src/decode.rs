@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stellar_xdr::{Limits, ReadXdr, ScVal};
 
+// Decoders for every known event are generated from the shared event spec in
+// `crates/lafiya-events/build.rs` (see `docs/events.md`). The handwritten
+// helpers below only cover the shared XDR plumbing and the admin/unknown
+// fallbacks.
+include!(concat!(env!("OUT_DIR"), "/event_decoders.rs"));
+
 /// A contract event as returned by Soroban RPC `getEvents` (and as read from
 /// a backfill export).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,216 +201,6 @@ const ADMIN_EVENTS: &[(&str, &[&str])] = &[
     ("attester_registry_repointed", &["previous", "new"]),
 ];
 
-pub fn decode(raw: &RawEvent) -> Result<LafiyaEvent, DecodeError> {
-    let err = |reason: String| DecodeError {
-        id: raw.id.clone(),
-        reason,
-    };
-    let topics = raw
-        .topic
-        .iter()
-        .map(|t| parse_scval(t))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(err)?;
-    let name = topics
-        .first()
-        .and_then(symbol)
-        .ok_or_else(|| err("first topic is not a symbol".into()))?;
-    let topic = |i: usize| {
-        topics
-            .get(i)
-            .ok_or_else(|| err(format!("missing topic {i}")))
-    };
-    let address_topic =
-        |i| topic(i).and_then(|v| address(v).ok_or_else(|| err("expected address".into())));
-    let hash_topic =
-        |i| topic(i).and_then(|v| bytes_hex(v).ok_or_else(|| err("expected bytes".into())));
-    let u64_topic = |i| {
-        topic(i).and_then(|v| match v {
-            ScVal::U64(n) => Ok(*n),
-            _ => Err(err("expected u64".into())),
-        })
-    };
-
-    Ok(match name.as_str() {
-        "attester_added" => LafiyaEvent::AttesterAdded {
-            attester: address_topic(1)?,
-        },
-        "attester_removed" => LafiyaEvent::AttesterRemoved {
-            attester: address_topic(1)?,
-        },
-        "attester_suspended" => LafiyaEvent::AttesterSuspended {
-            attester: address_topic(1)?,
-        },
-        "attester_reinstated" => LafiyaEvent::AttesterReinstated {
-            attester: address_topic(1)?,
-        },
-        "attester_info_updated" => LafiyaEvent::AttesterInfoUpdated {
-            attester: address_topic(1)?,
-        },
-        "attester_state_changed" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::AttesterStateChanged {
-                attester: address_topic(1)?,
-                status: map_field(&data, "status")
-                    .and_then(symbol)
-                    .ok_or_else(|| err("data.status missing".into()))?,
-                tier: map_field(&data, "tier")
-                    .and_then(symbol)
-                    .ok_or_else(|| err("data.tier missing".into()))?,
-                region: map_field(&data, "region")
-                    .and_then(symbol)
-                    .ok_or_else(|| err("data.region missing".into()))?,
-                probation: match map_field(&data, "probation") {
-                    Some(ScVal::Bool(b)) => *b,
-                    _ => return Err(err("data.probation missing".into())),
-                },
-                info_hash: map_field(&data, "info_hash")
-                    .and_then(bytes_hex)
-                    .ok_or_else(|| err("data.info_hash missing".into()))?,
-                seq: match map_field(&data, "seq") {
-                    Some(ScVal::U64(n)) => *n,
-                    _ => return Err(err("data.seq missing".into())),
-                },
-            }
-        }
-        "attestation_revoked" => LafiyaEvent::AttestationRevoked {
-            record_hash: hash_topic(1)?,
-        },
-        "attestation_recorded" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::AttestationRecorded {
-                record_hash: hash_topic(1)?,
-                attester: map_field(&data, "attester")
-                    .and_then(address)
-                    .ok_or_else(|| err("data.attester missing".into()))?,
-                timestamp: match map_field(&data, "timestamp") {
-                    Some(ScVal::U64(t)) => *t,
-                    _ => return Err(err("data.timestamp missing".into())),
-                },
-            }
-        }
-        "status_list_segment_published" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::StatusListSegmentPublished {
-                epoch: u64_topic(1)?,
-                index: u64_topic(2)?,
-                segment_hash: map_field(&data, "segment_hash")
-                    .and_then(bytes_hex)
-                    .ok_or_else(|| err("data.segment_hash missing".into()))?,
-            }
-        }
-        "status_list_root_set" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::StatusListRootSet {
-                epoch: u64_topic(1)?,
-                root: map_field(&data, "root")
-                    .and_then(bytes_hex)
-                    .ok_or_else(|| err("data.root missing".into()))?,
-            }
-        }
-        "status_list_unrevoked" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::StatusListUnrevoked {
-                epoch: u64_topic(1)?,
-                index: u64_topic(2)?,
-                bit: map_field(&data, "bit")
-                    .and_then(|v| match v {
-                        ScVal::U64(n) => Some(*n),
-                        _ => None,
-                    })
-                    .ok_or_else(|| err("data.bit missing".into()))?,
-            }
-        }
-        "work_item_approved" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::WorkItemApproved {
-                work_item_id: u64_topic(1)?,
-                attester: address_topic(2)?,
-                amount: map_i128(&data, "amount")
-                    .ok_or_else(|| err("data.amount missing".into()))?,
-            }
-        }
-        "work_item_claimed" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::WorkItemClaimed {
-                work_item_id: u64_topic(1)?,
-                attester: address_topic(2)?,
-                amount: map_i128(&data, "amount")
-                    .ok_or_else(|| err("data.amount missing".into()))?,
-            }
-        }
-        "pool_withdrawn" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::PoolWithdrawn {
-                recipient: address_topic(1)?,
-                amount: map_i128(&data, "amount")
-                    .ok_or_else(|| err("data.amount missing".into()))?,
-            }
-        }
-        "pool_paused" => LafiyaEvent::PoolPaused {
-            by: address_topic(1)?,
-        },
-        "pool_unpaused" => LafiyaEvent::PoolUnpaused {
-            by: address_topic(1)?,
-        },
-        "probation_completed" => LafiyaEvent::ProbationCompleted {
-            attester: address_topic(1)?,
-        },
-        "vesting_grant_created" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::VestingGrantCreated {
-                grant_id: u64_topic(1)?,
-                attester: address_topic(2)?,
-                amount: map_i128(&data, "amount")
-                    .ok_or_else(|| err("data.amount missing".into()))?,
-            }
-        }
-        "vesting_claimed" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::VestingClaimed {
-                grant_id: u64_topic(1)?,
-                attester: address_topic(2)?,
-                amount: map_i128(&data, "amount")
-                    .ok_or_else(|| err("data.amount missing".into()))?,
-            }
-        }
-        "vesting_forfeited" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::VestingForfeited {
-                grant_id: u64_topic(1)?,
-                attester: address_topic(2)?,
-                amount: map_i128(&data, "amount")
-                    .ok_or_else(|| err("data.amount missing".into()))?,
-            }
-        }
-        "bond_swept" => {
-            let data = parse_scval(&raw.value).map_err(err)?;
-            LafiyaEvent::BondSwept {
-                recipient: address_topic(1)?,
-                amount: map_i128(&data, "amount")
-                    .ok_or_else(|| err("data.amount missing".into()))?,
-            }
-        }
-        "bond_reconciled" => LafiyaEvent::BondReconciled {
-            by: address_topic(1)?,
-        },
-        other => match ADMIN_EVENTS.iter().find(|(n, _)| *n == other) {
-            Some((_, field_names)) => {
-                let mut fields = Map::new();
-                for (i, field) in field_names.iter().enumerate() {
-                    fields.insert((*field).into(), Value::String(render(topic(i + 1)?)));
-                }
-                LafiyaEvent::Admin {
-                    name: other.into(),
-                    fields,
-                }
-            }
-            None => LafiyaEvent::Unknown { name: other.into() },
-        },
-    })
-}
-
 /// Highest event schema version this decoder understands. Bumping this
 /// requires golden fixtures under `tests/fixtures/events/v{n}/` (enforced by
 /// `tests/schema_fixtures.rs`).
@@ -423,25 +219,112 @@ pub fn schema_version(raw: &RawEvent) -> u32 {
     }
 }
 
-/// Decode an event, preserving events from unknown future schema versions
-/// raw and flagged instead of guessing at their shape.
-pub fn decode_versioned(raw: &RawEvent) -> Result<LafiyaEvent, DecodeError> {
+/// The (contract, topic, version) triple of an event that the indexer does
+/// not know how to decode. These are quarantined into `raw_events_unknown`
+/// rather than dropped or mis-parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnknownEvent {
+    pub contract_id: String,
+    pub topic: String,
+    pub version: u32,
+    pub reason: String,
+}
+
+/// Outcome of decoding a raw event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedEvent {
+    /// A known event decoded by the generated decoders.
+    Known(LafiyaEvent),
+    /// An unknown (contract, topic, version) triple; quarantine it.
+    Unknown(UnknownEvent),
+}
+
+/// Decode an event using the generated decoders. Known events are decoded
+/// strictly; unknown event names, unknown future schema versions and
+/// undecodable topics are returned as [`DecodedEvent::Unknown`] so callers
+/// can quarantine them instead of silently dropping them.
+pub fn decode_event(raw: &RawEvent) -> Result<DecodedEvent, DecodeError> {
+    let err = |reason: String| DecodeError {
+        id: raw.id.clone(),
+        reason,
+    };
+    let topics = raw
+        .topic
+        .iter()
+        .map(|t| parse_scval(t))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    let name = match topics.first().and_then(symbol) {
+        Some(name) => name,
+        None => {
+            return Ok(DecodedEvent::Unknown(UnknownEvent {
+                contract_id: raw.contract_id.clone(),
+                topic: String::new(),
+                version: schema_version(raw),
+                reason: "first topic is not a symbol".into(),
+            }))
+        }
+    };
     let version = schema_version(raw);
     if version > SUPPORTED_EVENT_SCHEMA_VERSION {
         tracing::warn!(
             event_id = %raw.id,
+            contract_id = %raw.contract_id,
+            topic = %name,
             schema_version = version,
             supported = SUPPORTED_EVENT_SCHEMA_VERSION,
-            "unknown future event schema version; preserving raw event"
+            "unknown future event schema version; quarantining raw event"
         );
-        let name = raw
-            .topic
-            .first()
-            .and_then(|t| parse_scval(t).ok())
-            .and_then(|v| symbol(&v))
-            .unwrap_or_default();
-        return Ok(LafiyaEvent::Unknown { name });
+        return Ok(DecodedEvent::Unknown(UnknownEvent {
+            contract_id: raw.contract_id.clone(),
+            topic: name,
+            version,
+            reason: format!(
+                "unsupported schema version {version} (max {SUPPORTED_EVENT_SCHEMA_VERSION})"
+            ),
+        }));
     }
+    match decode_generated(&name, &topics, raw).map_err(err)? {
+        Some(event) => Ok(DecodedEvent::Known(event)),
+        None => match ADMIN_EVENTS.iter().find(|(n, _)| *n == name) {
+            Some((_, field_names)) => {
+                let mut fields = Map::new();
+                for (i, field) in field_names.iter().enumerate() {
+                    let v = topics
+                        .get(i + 1)
+                        .ok_or_else(|| err(format!("missing topic {}", i + 1)))?;
+                    fields.insert((*field).into(), Value::String(render(v)));
+                }
+                Ok(DecodedEvent::Known(LafiyaEvent::Admin {
+                    name,
+                    fields,
+                }))
+            }
+            None => Ok(DecodedEvent::Unknown(UnknownEvent {
+                contract_id: raw.contract_id.clone(),
+                topic: name,
+                version,
+                reason: "unknown event topic".into(),
+            })),
+        },
+    }
+}
+
+/// Decode a known event, returning `LafiyaEvent::Unknown` for unknown event
+/// names and unknown future schema versions (preserving the raw event).
+pub fn decode(raw: &RawEvent) -> Result<LafiyaEvent, DecodeError> {
+    match decode_event(raw)? {
+        DecodedEvent::Known(event) => Ok(event),
+        DecodedEvent::Unknown(unknown) => Ok(LafiyaEvent::Unknown {
+            name: unknown.topic,
+        }),
+    }
+}
+
+/// Decode an event, preserving events from unknown future schema versions
+/// raw and flagged instead of guessing at their shape.
+pub fn decode_versioned(raw: &RawEvent) -> Result<LafiyaEvent, DecodeError> {
     decode(raw)
 }
 
@@ -899,5 +782,40 @@ mod tests {
         let toid = 123u64 << 32 | 1 << 12;
         assert_eq!(cursor_ledger(&format!("{toid:019}-0000000003")), Some(123));
         assert_eq!(cursor_ledger("garbage"), None);
+    }
+
+    #[test]
+    fn unknown_event_version_is_quarantined() {
+        let (addr, _) = addr();
+        let data = ScVal::Map(Some(ScMap(
+            vec![ScMapEntry {
+                key: sym("schema_version"),
+                val: ScVal::U32(SUPPORTED_EVENT_SCHEMA_VERSION + 1),
+            }]
+            .try_into()
+            .unwrap(),
+        )));
+        let raw = raw(vec![sym("attester_added"), addr], data);
+        let decoded = decode_event(&raw).unwrap();
+        match decoded {
+            DecodedEvent::Unknown(unknown) => {
+                assert_eq!(unknown.contract_id, "C");
+                assert_eq!(unknown.topic, "attester_added");
+                assert_eq!(unknown.version, SUPPORTED_EVENT_SCHEMA_VERSION + 1);
+            }
+            other => panic!("expected quarantine, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_event_topic_is_quarantined() {
+        let raw = raw(vec![sym("something_new")], ScVal::Void);
+        match decode_event(&raw).unwrap() {
+            DecodedEvent::Unknown(unknown) => {
+                assert_eq!(unknown.topic, "something_new");
+                assert_eq!(unknown.version, 1);
+            }
+            other => panic!("expected quarantine, got {other:?}"),
+        }
     }
 }

@@ -78,7 +78,7 @@ pub const NETWORK_ID_TESTNET: [u8; 4] = [0xce, 0xe0, 0x30, 0x2d];
 /// `network_id` for Stellar futurenet.
 ///
 /// SHA-256("Test SDF Future Network ; October 2022")[0:4]
-pub const NETWORK_ID_FUTURENET: [u8; 4] = [0xb9, 0x1e, 0x85, 0x4d];
+pub const NETWORK_ID_FUTURENET: [u8; 4] = [0xa3, 0xa1, 0xc6, 0xa7];
 
 /// Derive a `network_id` from a Stellar network passphrase.
 pub fn derive_network_id(passphrase: &str) -> [u8; 4] {
@@ -1198,6 +1198,8 @@ pub enum ChunkError {
     MixedSets,
     /// Integrity hash did not match the reassembled payload.
     IntegrityMismatch,
+    /// Underlying encode error.
+    Encode(EncodeError),
     /// Underlying decode error.
     Decode(DecodeError),
 }
@@ -1209,6 +1211,7 @@ impl core::fmt::Display for ChunkError {
             ChunkError::Malformed(e) => write!(f, "MALFORMED_CHUNK: {e}"),
             ChunkError::MixedSets => write!(f, "MIXED_SETS"),
             ChunkError::IntegrityMismatch => write!(f, "INTEGRITY_MISMATCH"),
+            ChunkError::Encode(e) => write!(f, "ENCODE: {e}"),
             ChunkError::Decode(e) => write!(f, "DECODE: {e}"),
         }
     }
@@ -1221,7 +1224,7 @@ impl std::error::Error for ChunkError {}
 /// When the encoded payload fits in a single symbol, a single-element vector
 /// containing the plain `LFQR:` string is returned.
 pub fn encode_qr_chunks(payload: &QrPayload, chunk_size: usize) -> Result<Vec<String>, ChunkError> {
-    let full = encode_qr(payload).map_err(ChunkError::Decode)?;
+    let full = encode_qr(payload).map_err(ChunkError::Encode)?;
     let bytes = full.as_bytes();
     let chunk_size = chunk_size.max(1);
     let total = bytes.len().div_ceil(chunk_size);
@@ -1325,7 +1328,7 @@ impl ChunkAssembler {
 // Internal CBOR value type (used only within encode/decode)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CborValue {
     Uint(u64),
     Int(i64),
@@ -1791,6 +1794,7 @@ mod tests {
     // ── Degradation harness (issue #528) ────────────────────────────────────
 
     #[test]
+    #[cfg(feature = "robustness")]
     fn degradation_pipeline_is_deterministic() {
         use crate::degradation::{DegradationConfig, DegradationKind};
 
@@ -1805,6 +1809,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "robustness")]
     fn degradation_harness_runs_offline() {
         use crate::degradation::run_harness;
 

@@ -4,6 +4,7 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::decode::{cursor_ledger, decode, DecodeError, LafiyaEvent, RawEvent};
+use crate::metrics;
 
 /// Default number of rows deleted per batch by [`prune`].
 pub const PRUNE_BATCH_SIZE: i64 = 500;
@@ -36,6 +37,9 @@ pub struct Checkpoint {
     pub checkpoint_hash: Option<String>,
     /// Monotonically increasing fencing token; stale writers are rejected.
     pub fencing_token: i64,
+    /// Ledger hashes observed for this page, persisted atomically with the
+    /// checkpoint by [`apply_page`].
+    pub ledger_hashes: Vec<LedgerHash>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +56,16 @@ pub enum StoreError {
         stored: String,
         observed: String,
     },
+    /// An event carried a (contract, topic, version) triple that the generated
+    /// schema does not recognize. It is quarantined in `raw_events_unknown`
+    /// rather than dropped; this error is only returned when the quarantine
+    /// write itself fails.
+    #[error("failed to quarantine unknown event {event_id}: {source}")]
+    Quarantine {
+        event_id: String,
+        #[source]
+        source: sqlx::Error,
+    },
 }
 
 /// A ledger hash recorded at ingest time, used to verify chain continuity.
@@ -59,6 +73,8 @@ pub enum StoreError {
 pub struct LedgerHash {
     pub ledger: u32,
     pub hash: String,
+    /// Hash of the preceding ledger, when the provider supplied it.
+    pub prev_hash: Option<String>,
 }
 
 /// A status-list segment published for a specific epoch.
@@ -117,7 +133,7 @@ pub struct Subscription {
 }
 
 /// A delivery claimed for sending.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Delivery {
     pub id: i64,
     pub subscription_id: i64,
@@ -176,6 +192,7 @@ pub async fn checkpoint(pool: &PgPool) -> Result<Option<Checkpoint>, sqlx::Error
         ledger: ledger as u32,
         checkpoint_hash,
         fencing_token,
+        ledger_hashes: Vec::new(),
     }))
 }
 
@@ -262,6 +279,10 @@ pub async fn ensure_raw_events_partition(
 /// transaction: a crash either keeps or discards the whole page, and events
 /// already in `raw_events` are never applied twice. Returns the number of
 /// newly applied events.
+///
+/// Any ledger hashes carried by `next` (see [`Checkpoint::ledger_hashes`]) are
+/// verified against stored hashes and persisted in the same transaction, so a
+/// crash can never checkpoint past unpersisted hashes.
 pub async fn apply_page(
     pool: &PgPool,
     events: &[RawEvent],
@@ -282,9 +303,29 @@ pub async fn apply_page(
             });
         }
     }
+    // Verify and record ledger hashes before touching derived state so a
+    // divergence aborts the whole page.
+    for lh in &next.ledger_hashes {
+        record_ledger_hash_tx(&mut tx, lh.ledger, &lh.hash).await?;
+    }
     let mut applied = 0;
     for raw in events.iter().filter(|e| e.in_successful_contract_call) {
-        let event = decode_versioned(raw)?;
+        let event = match decode_versioned(raw) {
+            Ok(event) => event,
+            Err(DecodeError::UnknownEvent { .. }) => {
+                // Unknown (contract, topic, version) triples are quarantined
+                // instead of dropped, atomically with the page and checkpoint.
+                quarantine_unknown_event(&mut tx, raw).await.map_err(|source| {
+                    StoreError::Quarantine {
+                        event_id: raw.id.clone(),
+                        source,
+                    }
+                })?;
+                metrics::record_unknown_event_quarantined(&raw.contract_id);
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
         // `raw_events` is partitioned by ledger range; make sure the target
         // partition exists before inserting into it.
         ensure_raw_events_partition(&mut tx, raw.ledger).await?;
@@ -331,6 +372,32 @@ pub async fn apply_page(
     Ok(applied)
 }
 
+/// Quarantine an event whose (contract, topic, version) triple is not in the
+/// generated schema. Idempotent by `(id, ledger)` so page replays do not
+/// duplicate rows.
+async fn quarantine_unknown_event(
+    tx: &mut Transaction<'_, Postgres>,
+    raw: &RawEvent,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO raw_events_unknown
+             (id, contract_id, ledger, ledger_closed_at, tx_hash, topics, value, reason)
+         VALUES ($1, $2, $3, $4::text::timestamptz, $5, $6, $7, $8)
+         ON CONFLICT (id, ledger) DO NOTHING",
+    )
+    .bind(&raw.id)
+    .bind(&raw.contract_id)
+    .bind(i64::from(raw.ledger))
+    .bind(&raw.ledger_closed_at)
+    .bind(&raw.tx_hash)
+    .bind(&raw.topic)
+    .bind(&raw.value)
+    .bind("unknown_event_version")
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Record the hash of an ingested ledger. Returns `Err(StoreError::Reorg)` if a
 /// different hash was already stored for the same ledger, so the caller can
 /// roll back to the common ancestor before re-ingesting.
@@ -339,11 +406,10 @@ pub async fn record_ledger_hash(
     ledger: u32,
     hash: &str,
 ) -> Result<(), StoreError> {
-    let mut tx = pool.begin().await?;
     let existing: Option<String> =
         sqlx::query_scalar("SELECT hash FROM ledger_hashes WHERE ledger = $1")
             .bind(i64::from(ledger))
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
     if let Some(stored) = existing {
         if stored != hash {
@@ -357,11 +423,198 @@ pub async fn record_ledger_hash(
         sqlx::query("INSERT INTO ledger_hashes (ledger, hash) VALUES ($1, $2)")
             .bind(i64::from(ledger))
             .bind(hash)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
+    Ok(())
+}
+
+/// Record the hash of an ingested ledger. Returns `Err(StoreError::Reorg)` if a
+/// different hash was already stored for the same ledger, so the caller can
+/// roll back to the common ancestor before re-ingesting.
+pub async fn record_ledger_hash(
+    pool: &PgPool,
+    ledger: u32,
+    hash: &str,
+) -> Result<(), StoreError> {
+    let mut tx = pool.begin().await?;
+    record_ledger_hash_tx(&mut tx, ledger, hash).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Verify `prev_hash` continuity for a page of ledger hashes: each entry's
+/// `prev_hash` must match the hash stored for `ledger - 1` (when known), and
+/// the entries themselves must chain together. Returns the first mismatch as
+/// `StoreError::Continuity`.
+pub async fn verify_prev_hash_chain(
+    pool: &PgPool,
+    hashes: &[LedgerHash],
+) -> Result<(), StoreError> {
+    let mut previous: Option<(u32, String)> = None;
+    for entry in hashes {
+        if let Some((prev_ledger, prev_hash)) = &previous {
+            if entry.ledger == prev_ledger + 1 {
+                if let Some(expected) = &entry.prev_hash {
+                    if expected != prev_hash {
+                        return Err(StoreError::Continuity {
+                            ledger: entry.ledger,
+                            expected: prev_hash.clone(),
+                            observed: expected.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(expected) = &entry.prev_hash {
+            if entry.ledger > 0 {
+                let stored: Option<String> =
+                    sqlx::query_scalar("SELECT hash FROM ledger_hashes WHERE ledger = $1")
+                        .bind(i64::from(entry.ledger - 1))
+                        .fetch_optional(pool)
+                        .await?;
+                if let Some(stored) = stored {
+                    if &stored != expected {
+                        return Err(StoreError::Continuity {
+                            ledger: entry.ledger,
+                            expected: stored,
+                            observed: expected.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        previous = Some((entry.ledger, entry.hash.clone()));
+    }
+    Ok(())
+}
+
+/// Rows removed by a [`rewind_to_ledger`] call, per table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rewound {
+    pub raw_events: u64,
+    pub attestations: u64,
+    pub revocations: u64,
+    pub attesters: u64,
+    pub pool_work_items: u64,
+    pub pool_payouts: u64,
+    pub status_list_segments: u64,
+    pub status_list_roots: u64,
+    pub status_list_unrevocations: u64,
+    pub admin_events: u64,
+    pub deliveries: u64,
+    pub ledger_hashes: u64,
+}
+
+/// Roll derived state back to `ledger` in a single transaction: deletes every
+/// row produced by ledgers strictly greater than `ledger`, drops the recorded
+/// ledger hashes past `ledger`, and resets the checkpoint to the last known
+/// ledger `<= ledger` (with its cursor and hash cleared so the indexer resumes
+/// from `startLedger`).
+pub async fn rewind_to_ledger(
+    pool: &PgPool,
+    ledger: u32,
+) -> Result<Rewound, sqlx::Error> {
+    let target = i64::from(ledger);
+    let mut tx = pool.begin().await?;
+    let mut rewound = Rewound::default();
+
+    rewound.deliveries = sqlx::query(
+        "DELETE FROM deliveries WHERE event_id IN (
+             SELECT id FROM raw_events WHERE ledger > $1)",
+    )
+    .bind(target)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    rewound.raw_events = sqlx::query("DELETE FROM raw_events WHERE ledger > $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    rewound.attestations = sqlx::query("DELETE FROM attestations WHERE ledger > $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    rewound.revocations = sqlx::query("DELETE FROM revocations WHERE ledger > $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    rewound.attesters = sqlx::query("DELETE FROM attesters WHERE updated_ledger > $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    rewound.pool_work_items = sqlx::query("DELETE FROM pool_work_items WHERE updated_ledger > $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    rewound.pool_payouts = sqlx::query("DELETE FROM pool_payouts WHERE ledger > $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    rewound.status_list_segments =
+        sqlx::query("DELETE FROM status_list_segments WHERE ledger > $1")
+            .bind(target)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+    rewound.status_list_roots = sqlx::query("DELETE FROM status_list_roots WHERE ledger > $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    rewound.status_list_unrevocations =
+        sqlx::query("DELETE FROM status_list_unrevocations WHERE ledger > $1")
+            .bind(target)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+    rewound.admin_events = sqlx::query("DELETE FROM admin_events WHERE ledger > $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    rewound.ledger_hashes = sqlx::query("DELETE FROM ledger_hashes WHERE ledger > $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    // Reset the checkpoint to the last known-good ledger at or below `ledger`.
+    let hash: Option<String> =
+        sqlx::query_scalar("SELECT hash FROM ledger_hashes WHERE ledger = $1")
+            .bind(target)
+            .fetch_optional(&mut *tx)
+            .await?;
+    sqlx::query(
+        "UPDATE checkpoints
+         SET ledger = $2, cursor = NULL, checkpoint_hash = $3, updated_at = now()
+         WHERE name = $1",
+    )
+    .bind(LIVE)
+    .bind(target)
+    .bind(&hash)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(rewound)
 }
 
 /// Verify that every ledger in `hashes` matches what is stored, returning the
@@ -582,6 +835,7 @@ pub fn checkpoint_after(cursor: &str, events: &[RawEvent], previous_ledger: u32)
         ledger,
         checkpoint_hash: None,
         fencing_token: 0,
+        ledger_hashes: Vec::new(),
     }
 }
 
@@ -1125,6 +1379,63 @@ mod tests {
             Some("root1".to_string())
         );
         assert_eq!(latest_status_list_epoch(&pool).await?, Some(1));
+        Ok(())
+    }
+
+    /// An event with an unknown (contract, topic, version) triple is
+    /// quarantined in `raw_events_unknown` instead of being dropped, and the
+    /// page checkpoint still advances.
+    #[sqlx::test]
+    async fn unknown_event_version_is_quarantined(pool: PgPool) -> sqlx::Result<()> {
+        MIGRATOR.run(&pool).await.unwrap();
+        let raw = RawEvent {
+            id: "evt-unknown".into(),
+            contract_id: "C".into(),
+            ledger: 7,
+            ledger_closed_at: "2024-01-01T00:00:00Z".into(),
+            tx_hash: "tx".into(),
+            topic: vec!["lafiya".into(), "future_event".into(), "v99".into()],
+            value: Value::String("opaque".into()),
+            in_successful_contract_call: true,
+        };
+        let next = Checkpoint {
+            cursor: Some("cursor-7".into()),
+            ledger: 7,
+            checkpoint_hash: None,
+            fencing_token: 0,
+        };
+        let applied = apply_page(&pool, std::slice::from_ref(&raw), &next).await?;
+        assert_eq!(applied, 0);
+
+        let (contract_id, topics, value, reason): (String, Vec<String>, Value, String) =
+            sqlx::query_as(
+                "SELECT contract_id, topics, value, reason
+                 FROM raw_events_unknown WHERE id = $1 AND ledger = $2",
+            )
+            .bind(&raw.id)
+            .bind(i64::from(raw.ledger))
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(contract_id, "C");
+        assert_eq!(topics, raw.topic);
+        assert_eq!(value, raw.value);
+        assert_eq!(reason, "unknown_event_version");
+
+        // Replaying the same page does not duplicate the quarantined row.
+        apply_page(&pool, std::slice::from_ref(&raw), &next).await?;
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM raw_events_unknown WHERE id = $1 AND ledger = $2",
+        )
+        .bind(&raw.id)
+        .bind(i64::from(raw.ledger))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(count, 1);
+
+        // The checkpoint still advanced past the quarantined event.
+        let stored = checkpoint(&pool).await?.expect("checkpoint stored");
+        assert_eq!(stored.ledger, 7);
+        assert_eq!(stored.cursor.as_deref(), Some("cursor-7"));
         Ok(())
     }
 

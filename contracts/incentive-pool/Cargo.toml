@@ -21,6 +21,7 @@ proptest = "1"
 
 [features]
 testutils = ["soroban-sdk/testutils"]
+nightly = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values(any()))'] }

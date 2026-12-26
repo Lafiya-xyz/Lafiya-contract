@@ -15,6 +15,7 @@ robustness = ["dep:rqrr", "dep:rand", "dep:rand_chacha", "dep:image", "dep:jpeg-
 
 [dependencies]
 sha2 = { workspace = true }
+hex = { workspace = true }
 rqrr = { version = "0.9", optional = true }
 rand = { workspace = true, optional = true }
 rand_chacha = { version = "0.3", optional = true }
@@ -22,6 +23,5 @@ image = { workspace = true, optional = true }
 jpeg-decoder = { version = "0.3", optional = true }
 
 [dev-dependencies]
-hex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

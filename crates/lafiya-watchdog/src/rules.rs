@@ -3,7 +3,8 @@
 use crate::config::{Config, EventRule, RateRule};
 use crate::state::{AlertFingerprint, EngineState, StateStore};
 use crate::{Alert, Event, Severity};
-use std::collections::{BTreeMap, VecDeque};
+use lafiya_fraud_scoring::{AttestationEvent, AttesterProfile, ScoringConfig, StreamingScorer};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// Alert kinds with a fixed meaning, referenced by the incident runbooks.
 pub const UNKNOWN_WASM_UPGRADE: &str = "unknown_wasm_upgrade";
@@ -27,6 +28,9 @@ pub const POOL_APPROVALS_VOIDED: &str = "pool_approvals_voided";
 pub const POOL_IDENTITY_CAP_HIT: &str = "pool_identity_cap_hit";
 /// The incentive pool's on-chain `check_invariants()` reported violations.
 pub const POOL_INVARIANT_VIOLATION: &str = "pool_invariant_violation";
+/// A multisig account's remaining instance TTL dropped below the archival
+/// safety threshold; a keeper should call `touch()` to extend it.
+pub const MULTISIG_TTL_LOW: &str = "multisig_ttl_low";
 
 pub struct Engine {
     rules: Vec<EventRule>,
@@ -43,6 +47,9 @@ pub struct Engine {
     alert_on_dispute: bool,
     /// Incentive-pool rule thresholds and severities.
     pool: PoolRules,
+    /// Streaming fraud scorers, keyed by region; the empty key is the default.
+    fraud_scorers: HashMap<String, StreamingScorer>,
+    fraud_attester_regions: HashMap<String, String>,
 }
 
 /// Rules for the incentive pool's on-chain `check_invariants()` report.
@@ -106,11 +113,7 @@ pub fn default_rules() -> Vec<EventRule> {
             &["admin_accepted"],
             Severity::Critical,
         ),
-        rule(
-            "facility_migrated",
-            &["migrated"],
-            Severity::Critical,
-        ),
+        rule("facility_migrated", &["migrated"], Severity::Critical),
         // incentive-pool: approval authority and blast-radius controls.
         rule(
             "approver_reconfigured",
@@ -127,6 +130,18 @@ pub fn default_rules() -> Vec<EventRule> {
             &["work_item_proposed", "work_item_endorsed"],
             Severity::Info,
         ),
+        // incentive-pool: payout-address binding changes must alert the CHW
+        // over SMS so a stolen session key cannot silently redirect funds (#850).
+        rule(
+            "payout_address_scheduled",
+            &["payout_address_scheduled"],
+            Severity::High,
+        ),
+        rule(
+            "payout_address_cancelled",
+            &["payout_address_cancelled"],
+            Severity::Info,
+        ),
         // incentive-pool: multi-asset, push disbursement, approval voiding,
         // and per-identity caps.
         rule(
@@ -134,11 +149,7 @@ pub fn default_rules() -> Vec<EventRule> {
             &["asset_added", "asset_removed"],
             Severity::Critical,
         ),
-        rule(
-            "pool_disburse_batch",
-            &["disbursed"],
-            Severity::High,
-        ),
+        rule("pool_disburse_batch", &["disbursed"], Severity::High),
         rule(
             "pool_approvals_voided",
             &["approvals_voided"],
@@ -191,17 +202,93 @@ impl Engine {
             explorer_tx_url: cfg.explorer_tx_url.clone(),
             rate_window: VecDeque::new(),
             expected_wasm: BTreeMap::new(),
-            expiry_threshold_ledgers: cfg.attestation_expiry_threshold_ledgers,
-            alert_on_dispute: cfg.alert_on_dispute,
+            expiry_threshold_ledgers: if cfg.expiry_warning.warn_below_ledgers > 0 {
+                Some(cfg.expiry_warning.warn_below_ledgers)
+            } else {
+                None
+            },
+            alert_on_dispute: cfg.disputes.alert_on_new,
             pool: PoolRules::default(),
-        }
-        fresh
+            fraud_scorers: if cfg.fraud_scoring.enabled {
+                let profiles: Vec<AttesterProfile> = cfg
+                    .fraud_scoring
+                    .profiles
+                    .iter()
+                    .map(|p| AttesterProfile {
+                        attester: p.attester.clone(),
+                        region: p.region.clone(),
+                    })
+                    .collect();
+                let mut scorers = HashMap::new();
+                scorers.insert(
+                    String::new(),
+                    StreamingScorer::new(
+                        cfg.fraud_scoring.thresholds.to_scoring_config(),
+                        &profiles,
+                    ),
+                );
+                for (region, thresholds) in &cfg.fraud_scoring.regional_thresholds {
+                    let regional_profiles: Vec<AttesterProfile> = profiles
+                        .iter()
+                        .filter(|p| p.region == *region)
+                        .cloned()
+                        .collect();
+                    scorers.insert(
+                        region.clone(),
+                        StreamingScorer::new(thresholds.to_scoring_config(), &regional_profiles),
+                    );
+                }
+                scorers
+            } else {
+                HashMap::new()
+            },
+            fraud_attester_regions: cfg
+                .fraud_scoring
+                .profiles
+                .iter()
+                .map(|p| (p.attester.clone(), p.region.clone()))
+                .collect(),
+        };
+        let _ = store;
+        engine
     }
 
     /// Override the incentive-pool rule thresholds.
     pub fn with_pool_rules(mut self, pool: PoolRules) -> Engine {
         self.pool = pool;
         self
+    }
+
+    /// Alert when a multisig account's remaining instance TTL drops below
+    /// `threshold_ledgers` (KI-4 idle-archival protection).
+    pub fn check_multisig_ttl(
+        &self,
+        contract: &str,
+        ledger: u32,
+        remaining_ledgers: u32,
+        threshold_ledgers: u32,
+    ) -> Option<Alert> {
+        if remaining_ledgers >= threshold_ledgers {
+            return None;
+        }
+        Some(Alert {
+            kind: MULTISIG_TTL_LOW.into(),
+            severity: Severity::High,
+            summary: format!(
+                "multisig {contract} instance TTL low: {remaining_ledgers} ledgers remaining \
+                 (threshold {threshold_ledgers}); call touch() to prevent archival"
+            ),
+            ledger,
+            contract: contract.to_string(),
+            details: vec![
+                format!("remaining_ledgers: {remaining_ledgers}"),
+                format!("threshold_ledgers: {threshold_ledgers}"),
+                "remediation: invoke multisig-account::touch() or follow docs/runbooks/multisig-archival-recovery.md".into(),
+            ],
+            explorer_link: None,
+            runbook: Some("docs/runbooks/multisig-archival-recovery.md".into()),
+            dedup_key: Some(format!("{MULTISIG_TTL_LOW}:{contract}")),
+        })
     }
 
     fn alert(&self, kind: &str, severity: Severity, summary: String, e: &Event) -> Alert {
@@ -299,6 +386,86 @@ impl Engine {
                 format!("attestation disputed on {}", e.contract),
                 e,
             ));
+        }
+
+        if e.name == "attestation_recorded" {
+            let attester = if e.data.trim().is_empty() {
+                e.topics.get(1).cloned().unwrap_or_default()
+            } else {
+                e.data.trim().trim_matches('"').to_string()
+            };
+            let region = self
+                .fraud_attester_regions
+                .get(&attester)
+                .cloned()
+                .unwrap_or_default();
+            let scorer_key = if region.is_empty() {
+                String::new()
+            } else {
+                region.clone()
+            };
+            if let Some(scorer) = self.fraud_scorers.get_mut(&scorer_key) {
+                let record_hash = e.topics.first().and_then(|h| {
+                    let bytes = hex::decode(h).ok()?;
+                    if bytes.len() == 32 {
+                        let mut out = [0u8; 32];
+                        out.copy_from_slice(&bytes);
+                        Some(out)
+                    } else {
+                        None
+                    }
+                });
+                if !attester.is_empty() {
+                    if let Some(record_hash) = record_hash {
+                        let record_region = e
+                            .topics
+                            .get(2)
+                            .cloned()
+                            .or_else(|| {
+                                serde_json::from_str::<serde_json::Value>(&e.data)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("record_region")
+                                            .and_then(|r| r.as_str())
+                                            .map(str::to_string)
+                                    })
+                            })
+                            .unwrap_or_else(|| region.clone());
+                        let event = AttestationEvent {
+                            attester,
+                            record_hash,
+                            record_region,
+                            ledger: e.ledger,
+                            timestamp_secs: e.ledger as u64,
+                            revoked: false,
+                        };
+                        if let Some(score_alert) = scorer.push(&event) {
+                            if matches!(
+                                score_alert.severity,
+                                lafiya_fraud_scoring::Severity::High
+                                    | lafiya_fraud_scoring::Severity::Medium
+                            ) {
+                                let severity = match score_alert.severity {
+                                    lafiya_fraud_scoring::Severity::High => Severity::High,
+                                    lafiya_fraud_scoring::Severity::Medium => Severity::High,
+                                    _ => Severity::Critical,
+                                };
+                                alerts.push(self.alert(
+                                    ATTESTER_FRAUD_SCORE,
+                                    severity,
+                                    format!(
+                                        "fraud score crossed {:?} for attester {} (score {:.1})",
+                                        score_alert.severity,
+                                        score_alert.attester,
+                                        score_alert.score
+                                    ),
+                                    e,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if e.name == "RegistrarQuotaConsumed" {
@@ -612,9 +779,15 @@ mod tests {
                 severity: Severity::High,
             }),
             heartbeat: Heartbeat::default(),
+            expiry_warning: Default::default(),
+            disputes: Default::default(),
             sinks: vec![],
-            attestation_expiry_threshold_ledgers: Some(100),
-            alert_on_dispute: true,
+            state: Default::default(),
+            escalation: Default::default(),
+            auto_response: Default::default(),
+            registrar_quota: Default::default(),
+            scheduled_removal: Default::default(),
+            fraud_scoring: Default::default(),
         }
     }
 
@@ -834,26 +1007,22 @@ mod tests {
     #[test]
     fn expiry_check_disabled_without_threshold() {
         let mut c = cfg();
-        c.attestation_expiry_threshold_ledgers = None;
-        assert!(Engine::new(&c).observe_ttl("CREG", "deadbeef", 1, 1).is_none());
+        c.expiry_warning.warn_below_ledgers = 0;
+        assert!(Engine::new(&c)
+            .observe_ttl("CREG", "deadbeef", 1, 1)
+            .is_none());
     }
 
     #[test]
     fn dispute_is_surfaced() {
         let a = Engine::new(&cfg()).evaluate(&ev("attestation_disputed", 1, &[]));
-        assert_eq!(
-            kinds(&a),
-            vec![(ATTESTATION_DISPUTED, Severity::High)]
-        );
+        assert_eq!(kinds(&a), vec![(ATTESTATION_DISPUTED, Severity::High)]);
     }
 
     #[test]
     fn pending_account_upgrade_is_flagged() {
-        let a = Engine::new(&cfg()).evaluate(&ev(
-            "upgrade_announced",
-            1,
-            &[&"ee".repeat(32), "1234"],
-        ));
+        let a =
+            Engine::new(&cfg()).evaluate(&ev("upgrade_announced", 1, &[&"ee".repeat(32), "1234"]));
         assert!(kinds(&a).contains(&(ACCOUNT_UPGRADE_PENDING, Severity::High)));
         let pending = a
             .iter()
@@ -875,7 +1044,7 @@ mod tests {
     #[test]
     fn dispute_alert_can_be_disabled() {
         let mut c = cfg();
-        c.alert_on_dispute = false;
+        c.disputes.alert_on_new = false;
         assert!(Engine::new(&c)
             .evaluate(&ev("attestation_disputed", 1, &[]))
             .is_empty());
@@ -903,10 +1072,7 @@ mod tests {
     #[test]
     fn approvals_voided_is_critical() {
         let a = Engine::new(&cfg()).evaluate(&ev("approvals_voided", 1, &[]));
-        assert_eq!(
-            kinds(&a),
-            vec![(POOL_APPROVALS_VOIDED, Severity::Critical)]
-        );
+        assert_eq!(kinds(&a), vec![(POOL_APPROVALS_VOIDED, Severity::Critical)]);
     }
 
     #[test]

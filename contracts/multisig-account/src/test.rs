@@ -613,3 +613,240 @@ fn get_interface_reports_kind_versions_and_features() {
         .features
         .contains(soroban_sdk::Symbol::new(&env, "guarded_upgrade")));
 }
+
+fn check_auth_with_contexts(
+    env: &Env,
+    account: &soroban_sdk::Address,
+    payload: &BytesN<32>,
+    signatures: Vec<Signature>,
+    contexts: Vec<Context>,
+) -> Result<(), Result<Error, soroban_sdk::InvokeError>> {
+    env.try_invoke_contract_check_auth::<Error>(
+        account,
+        payload,
+        signatures.into_val(env),
+        &contexts,
+    )
+}
+
+fn contract_context(
+    env: &Env,
+    contract: &soroban_sdk::Address,
+    fn_name: &str,
+) -> Context {
+    Context::Contract(ContractContext {
+        contract: contract.clone(),
+        fn_name: Symbol::new(env, fn_name),
+        args: Vec::new(env),
+    })
+}
+
+fn set_context_policy(
+    env: &Env,
+    account: &soroban_sdk::Address,
+    contract: &soroban_sdk::Address,
+    fn_name: &str,
+    policy: &SignerPolicy,
+) -> Result<(), Result<Error, soroban_sdk::InvokeError>> {
+    env.try_invoke_contract::<(), Error>(
+        account,
+        &Symbol::new(env, "set_context_policy"),
+        (contract.clone(), Symbol::new(env, fn_name), policy.clone()).into_val(env),
+    )
+}
+
+#[test]
+fn unknown_contract_is_rejected_under_default_policy() {
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let payload = BytesN::from_array(&env, &[7; 32]);
+    let signatures = signatures_for(&env, &keys[..2], &payload.to_array());
+    let unknown_contract = env.register(MultisigAccount, ());
+    let contexts = Vec::from_array(
+        &env,
+        [contract_context(&env, &unknown_contract, "transfer")],
+    );
+
+    assert!(check_auth_with_contexts(&env, &account, &payload, signatures, contexts).is_err());
+}
+
+#[test]
+fn unknown_function_is_rejected_under_default_policy() {
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let payload = BytesN::from_array(&env, &[7; 32]);
+    let signatures = signatures_for(&env, &keys[..2], &payload.to_array());
+    let target = env.register(MultisigAccount, ());
+    let contexts = Vec::from_array(&env, [contract_context(&env, &target, "unlisted_fn")]);
+
+    assert!(check_auth_with_contexts(&env, &account, &payload, signatures, contexts).is_err());
+}
+
+#[test]
+fn explicitly_allowed_function_is_accepted() {
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let target = env.register(MultisigAccount, ());
+    let policy = policy_with(&env, &keys, 2, 2, Vec::new(&env), false);
+    set_context_policy(&env, &account, &target, "allowed_fn", &policy).unwrap();
+
+    let payload = BytesN::from_array(&env, &[7; 32]);
+    let signatures = signatures_for(&env, &keys[..2], &payload.to_array());
+    let contexts = Vec::from_array(&env, [contract_context(&env, &target, "allowed_fn")]);
+
+    assert_eq!(
+        check_auth_with_contexts(&env, &account, &payload, signatures, contexts),
+        Ok(())
+    );
+}
+
+#[test]
+fn mixed_contexts_are_each_checked() {
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let allowed_target = env.register(MultisigAccount, ());
+    let disallowed_target = env.register(MultisigAccount, ());
+    let policy = policy_with(&env, &keys, 2, 2, Vec::new(&env), false);
+    set_context_policy(&env, &account, &allowed_target, "allowed_fn", &policy).unwrap();
+
+    let payload = BytesN::from_array(&env, &[7; 32]);
+    let signatures = signatures_for(&env, &keys[..2], &payload.to_array());
+    let contexts = Vec::from_array(
+        &env,
+        [
+            contract_context(&env, &allowed_target, "allowed_fn"),
+            contract_context(&env, &disallowed_target, "transfer"),
+        ],
+    );
+
+    assert!(check_auth_with_contexts(&env, &account, &payload, signatures, contexts).is_err());
+}
+
+#[test]
+fn create_contract_host_fn_is_rejected_by_default() {
+    let env = budgeted_env();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let payload = BytesN::from_array(&env, &[7; 32]);
+    let signatures = signatures_for(&env, &keys[..2], &payload.to_array());
+    let contexts = Vec::from_array(&env, [Context::CreateContractHostFn(Default::default())]);
+
+    assert!(check_auth_with_contexts(&env, &account, &payload, signatures, contexts).is_err());
+}
+
+#[test]
+fn duplicate_key_across_key_types_is_rejected() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 1);
+    let client = MultisigAccountClient::new(&env, &account);
+
+    let raw = keys[0].verifying_key().to_bytes();
+    let mut signers = Vec::new(&env);
+    signers.push_back(SignerKey::Ed25519(BytesN::from_array(&env, &raw)));
+    signers.push_back(SignerKey::Ed25519(BytesN::from_array(&env, &raw)));
+    let result = env.try_invoke_contract::<(), Error>(
+        &account,
+        &Symbol::new(&env, "set_signers"),
+        (signers, 1u32).into_val(&env),
+    );
+    assert!(result.is_err());
+    let _ = client;
+}
+
+#[test]
+fn set_signers_rejects_unsatisfiable_default_policy() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let client = MultisigAccountClient::new(&env, &account);
+    let policy = policy_with(&env, &keys, 3, 3, Vec::new(&env), false);
+    client.set_policy(&policy);
+
+    let mut new_signers = Vec::new(&env);
+    new_signers.push_back(BytesN::from_array(&env, &keys[0].verifying_key().to_bytes()));
+    let result = env.try_invoke_contract::<(), Error>(
+        &account,
+        &Symbol::new(&env, "set_signers"),
+        (new_signers, 1u32).into_val(&env),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn replace_signer_rejects_unsatisfiable_policy() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let client = MultisigAccountClient::new(&env, &account);
+    let policy = policy_with(&env, &keys, 2, 2, Vec::new(&env), false);
+    client.set_policy(&policy);
+
+    let old_key = SignerKey::Ed25519(BytesN::from_array(
+        &env,
+        &keys[0].verifying_key().to_bytes(),
+    ));
+    let new_key = SignerKey::Ed25519(BytesN::from_array(
+        &env,
+        &SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes(),
+    ));
+    let result = env.try_invoke_contract::<(), Error>(
+        &account,
+        &Symbol::new(&env, "replace_signer"),
+        (old_key, new_key).into_val(&env),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn set_policy_rejects_unsatisfiable_context_policy() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let target = env.register(MultisigAccount, ());
+    let context_policy = policy_with(&env, &keys, 2, 2, Vec::new(&env), false);
+    set_context_policy(&env, &account, &target, "allowed_fn", &context_policy).unwrap();
+
+    let mut new_signers = Vec::new(&env);
+    new_signers.push_back(BytesN::from_array(&env, &keys[0].verifying_key().to_bytes()));
+    let result = env.try_invoke_contract::<(), Error>(
+        &account,
+        &Symbol::new(&env, "set_signers"),
+        (new_signers, 1u32).into_val(&env),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn dry_run_reports_satisfiability_without_mutating_state() {
+    let env = Env::default();
+    let keys = signing_keys();
+    let account = register_account(&env, &keys, 2);
+    let client = MultisigAccountClient::new(&env, &account);
+    let before_threshold = client.get_threshold();
+    let before_signers = client.get_signers();
+
+    let satisfiable = policy_with(&env, &keys, 2, 2, Vec::new(&env), false);
+    let unsatisfiable = policy_with(&env, &keys, 4, 1, Vec::new(&env), true);
+
+    let ok = env.try_invoke_contract::<bool, Error>(
+        &account,
+        &Symbol::new(&env, "dry_run_policy"),
+        (satisfiable,).into_val(&env),
+    );
+    assert_eq!(ok, Ok(Ok(true)));
+
+    let bad = env.try_invoke_contract::<bool, Error>(
+        &account,
+        &Symbol::new(&env, "dry_run_policy"),
+        (unsatisfiable,).into_val(&env),
+    );
+    assert_eq!(bad, Ok(Ok(false)));
+
+    assert_eq!(client.get_threshold(), before_threshold);
+    assert_eq!(client.get_signers(), before_signers);
+}
