@@ -406,4 +406,113 @@ describe("decodeIntent", () => {
     expect(intent.invocation.function).toBe("add_attester");
     expect(intent.invocation.subInvocations).toEqual([]);
   });
+
+  it("carries the full SorobanAuthorizationEntry XDR", () => {
+    const entry = fixtureEntry();
+    const intent = decodeIntent(entry, 1000);
+    expect(intent.entryXdr).toBe(entry.toXDR("base64"));
+    expect(intent.entryXdr.length).toBeGreaterThan(0);
+  });
+
+  it("is deterministic for the same entry and ledger", () => {
+    const entry = fixtureEntry();
+    const a = decodeIntent(entry, 1000);
+    const b = decodeIntent(entry, 1000);
+    expect(a).toEqual(b);
+    expect(a.entryXdr).toBe(b.entryXdr);
+    expect(a.payloadHash).toBe(b.payloadHash);
+  });
+
+  it("re-derives the payload hash from the XDR rather than trusting the caller", () => {
+    const entry = fixtureEntry();
+    const intent = decodeIntent(entry, 1000);
+    const rebuilt = api.intentFromXdr(intent.entryXdr, 1000);
+    expect(rebuilt.payloadHash).toBe(intent.payloadHash);
+    expect(rebuilt.invocation).toEqual(intent.invocation);
+  });
+
+  it("renders human-readable output only from the decoded XDR", () => {
+    const entry = fixtureEntry();
+    const intent = decodeIntent(entry, 1000);
+    const rendered = api.renderIntent(intent);
+    expect(rendered).toContain(intent.invocation.function);
+    expect(rendered).not.toContain("coordinator-supplied");
+  });
+
+  it("rejects an intent whose XDR does not match its payload hash", () => {
+    const entry = fixtureEntry();
+    const intent = decodeIntent(entry, 1000);
+    const tampered = { ...intent, payloadHash: "00".repeat(32) };
+    expect(() => api.verifyIntent(tampered)).toThrow(/payload hash/i);
+  });
+
+  it("rejects an intent whose human-readable text disagrees with the XDR", () => {
+    const entry = fixtureEntry();
+    const intent = decodeIntent(entry, 1000);
+    const tampered = {
+      ...intent,
+      invocation: { ...intent.invocation, function: "transfer" },
+    };
+    expect(() => api.verifyIntent(tampered)).toThrow(/mismatch/i);
+  });
+
+  it("rejects an intent built from a different entry than the one signed", () => {
+    const entry = fixtureEntry();
+    const intent = decodeIntent(entry, 1000);
+    const other = fixtureEntry({ functionName: "transfer" });
+    const otherIntent = decodeIntent(other, 1000);
+    expect(() => api.verifyIntent({ ...intent, entryXdr: otherIntent.entryXdr })).toThrow(
+      /payload hash|mismatch/i,
+    );
+  });
+});
+
+describe("passkey signing path with tampered intents", () => {
+  const [vector] = webauthnVectors;
+
+  it("accepts an assertion bound to the intent's re-derived payload hash", () => {
+    const entry = fixtureEntry();
+    const intent = decodeIntent(entry, 1000);
+    const payload = hex(intent.payloadHash);
+    const assertion = assertionFor(vector, {
+      clientDataJSON: Uint8Array.from(
+        Buffer.from(
+          vector.client_data_json.replace(
+            vector.payload_hex,
+            toHex(payload),
+          ),
+        ),
+      ),
+    });
+    const parsed = parsePasskeyAssertion(assertion, payload, {
+      origin: vector.origin,
+      rpId: vector.rp_id,
+      requireUserVerification: true,
+    });
+    expect(toHex(parsed.signature)).toBe(vector.normalized_compact_hex);
+  });
+
+  it("rejects an assertion made for a tampered intent payload", () => {
+    const entry = fixtureEntry();
+    const intent = decodeIntent(entry, 1000);
+    const tamperedPayload = hex(intent.payloadHash);
+    tamperedPayload[0] ^= 1;
+    expect(() =>
+      parsePasskeyAssertion(assertionFor(vector), tamperedPayload, {
+        origin: vector.origin,
+        rpId: vector.rp_id,
+        requireUserVerification: true,
+      }),
+    ).toThrow(/challenge/);
+  });
+
+  it("rejects a tampered intent before the assertion is even parsed", () => {
+    const entry = fixtureEntry();
+    const intent = decodeIntent(entry, 1000);
+    const tampered = {
+      ...intent,
+      invocation: { ...intent.invocation, function: "transfer" },
+    };
+    expect(() => api.verifyIntent(tampered)).toThrow(/mismatch/i);
+  });
 });

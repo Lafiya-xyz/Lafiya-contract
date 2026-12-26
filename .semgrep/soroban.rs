@@ -65,6 +65,41 @@ impl Contract {
         // ok: soroban-admin-read-unwrap-or
         env.storage().instance().get(&DataKey::Admin).ok_or(Error::NotInitialized)
     }
+
+    // ruleid: soroban-storage-write-without-auth
+    pub fn set_unguarded_role(env: Env, v: u32) {
+        env.storage().persistent().set(&DataKey::V, &v);
+    }
+
+    pub fn set_guarded_role(env: Env, caller: Address, v: u32) -> Result<(), Error> {
+        if !Self::is_admin(&env, &caller) {
+            return Err(Error::Unauthorized);
+        }
+        // ok: soroban-storage-write-without-auth
+        env.storage().persistent().set(&DataKey::V, &v);
+        Ok(())
+    }
+
+    pub fn narrow_amount(env: Env, amount: i128) -> i64 {
+        // ruleid: soroban-narrowing-amount-cast
+        amount as i64
+    }
+
+    pub fn widen_amount(env: Env, amount: i128) -> i128 {
+        // ok: soroban-narrowing-amount-cast
+        let widened = amount as i128;
+        widened
+    }
+
+    pub fn set_user_balance(env: Env, user: Address, amount: i128) {
+        // ruleid: soroban-instance-storage-user-key
+        env.storage().instance().set(&DataKey::Balance(user), &amount);
+    }
+
+    pub fn set_total_supply(env: Env, amount: i128) {
+        // ok: soroban-instance-storage-user-key
+        env.storage().instance().set(&DataKey::TotalSupply, &amount);
+    }
 }
 
 impl Multisig {

@@ -20,6 +20,8 @@ impl StorageKey for DataKey {
             DataKey::Admin
             | DataKey::EventSeq
             | DataKey::AttesterRegistry
+            | DataKey::AttesterRegistryInterfaceMajor
+            | DataKey::FacilityRegistryInterfaceMajor
             | DataKey::SchemaVersion
             | DataKey::Paused
             | DataKey::RateLimit
@@ -219,6 +221,8 @@ mod tests {
             DataKey::NextRecordHash(BytesN::from_array(env, &[7; 32])),
             DataKey::AttesterCounterReceipt(Address::generate(env), 1),
             DataKey::AttesterCounterReceiptSeq(Address::generate(env)),
+            DataKey::AttesterRegistryInterfaceMajor,
+            DataKey::FacilityRegistryInterfaceMajor,
         ]
     }
 

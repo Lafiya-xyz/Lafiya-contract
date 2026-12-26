@@ -1,7 +1,9 @@
 //! `watchdog.toml`: rules, sinks, and heartbeat settings.
 
 use crate::Severity;
+use lafiya_fraud_scoring::ScoringConfig;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,6 +53,10 @@ pub struct Config {
     /// still active (#680).
     #[serde(default)]
     pub scheduled_removal: ScheduledRemoval,
+    /// Per-attester fraud scoring feed. Indexer attestation events are folded
+    /// into a window and severity crossings raise watchdog alerts.
+    #[serde(default)]
+    pub fraud_scoring: FraudScoring,
 }
 
 fn default_poll() -> u64 {
@@ -442,6 +448,113 @@ fn default_rate_limit() -> usize {
 
 fn default_rate_window() -> u64 {
     3600
+}
+
+/// Fraud-scoring configuration for indexed attestation events.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FraudScoring {
+    /// Disabled by default so existing watchdog deployments are unchanged.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub profiles: Vec<FraudAttesterProfile>,
+    /// Optional thresholds overridden by attester region.
+    #[serde(default)]
+    pub regional_thresholds: HashMap<String, RegionalFraudThresholds>,
+    #[serde(flatten)]
+    pub thresholds: RegionalFraudThresholds,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FraudAttesterProfile {
+    pub attester: String,
+    pub region: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegionalFraudThresholds {
+    #[serde(default = "default_fraud_hourly")]
+    pub max_plausible_hourly_attestations: u32,
+    #[serde(default = "default_fraud_burst_gap")]
+    pub burst_max_ledger_gap: u32,
+    #[serde(default = "default_fraud_burst_length")]
+    pub burst_min_run_length: u32,
+    #[serde(default = "default_fraud_churn")]
+    pub churn_max_repeats: u32,
+    #[serde(default = "default_fraud_region_fraction")]
+    pub region_mismatch_fraction_threshold: f64,
+    #[serde(default = "default_fraud_revocation_multiplier")]
+    pub revocation_ratio_peer_multiplier: f64,
+    #[serde(default = "default_fraud_collusion_shared")]
+    pub collusion_shared_record_threshold: u32,
+    #[serde(default = "default_fraud_high")]
+    pub high_severity_score: f64,
+    #[serde(default = "default_fraud_medium")]
+    pub medium_severity_score: f64,
+    #[serde(default)]
+    pub excluded_attesters: Vec<String>,
+}
+
+impl Default for RegionalFraudThresholds {
+    fn default() -> Self {
+        Self {
+            max_plausible_hourly_attestations: default_fraud_hourly(),
+            burst_max_ledger_gap: default_fraud_burst_gap(),
+            burst_min_run_length: default_fraud_burst_length(),
+            churn_max_repeats: default_fraud_churn(),
+            region_mismatch_fraction_threshold: default_fraud_region_fraction(),
+            revocation_ratio_peer_multiplier: default_fraud_revocation_multiplier(),
+            collusion_shared_record_threshold: default_fraud_collusion_shared(),
+            high_severity_score: default_fraud_high(),
+            medium_severity_score: default_fraud_medium(),
+            excluded_attesters: Vec::new(),
+        }
+    }
+}
+
+fn default_fraud_hourly() -> u32 {
+    50
+}
+fn default_fraud_burst_gap() -> u32 {
+    2
+}
+fn default_fraud_burst_length() -> u32 {
+    20
+}
+fn default_fraud_churn() -> u32 {
+    2
+}
+fn default_fraud_region_fraction() -> f64 {
+    0.2
+}
+fn default_fraud_revocation_multiplier() -> f64 {
+    3.0
+}
+fn default_fraud_collusion_shared() -> u32 {
+    5
+}
+fn default_fraud_high() -> f64 {
+    3.0
+}
+fn default_fraud_medium() -> f64 {
+    1.0
+}
+
+impl RegionalFraudThresholds {
+    pub fn to_scoring_config(&self) -> ScoringConfig {
+        ScoringConfig {
+            max_plausible_hourly_attestations: self.max_plausible_hourly_attestations,
+            burst_max_ledger_gap: self.burst_max_ledger_gap,
+            burst_min_run_length: self.burst_min_run_length,
+            churn_max_repeats: self.churn_max_repeats,
+            region_mismatch_fraction_threshold: self.region_mismatch_fraction_threshold,
+            revocation_ratio_peer_multiplier: self.revocation_ratio_peer_multiplier,
+            collusion_shared_record_threshold: self.collusion_shared_record_threshold,
+            high_severity_score: self.high_severity_score,
+            medium_severity_score: self.medium_severity_score,
+            excluded_attesters: self.excluded_attesters.clone(),
+        }
+    }
 }
 
 /// Watchdog guidance for delegated regional registrar quotas (#676). The

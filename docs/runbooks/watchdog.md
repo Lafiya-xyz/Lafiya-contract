@@ -1,5 +1,7 @@
 # Runbook: Security Watchdog (`lafiya-watchdog`)
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Incident severity:** **SEV1** for an unexplained privileged event; **SEV3** for
 watchdog blindness (no pages when events are known to be flowing). Roles: IC =
 on-call maintainer, operations lead = on-call operator, communications lead =
@@ -147,7 +149,7 @@ Flow:
 4. The watchdog builds the **unsigned** pause transaction and auth entries and
    attaches them to the alert. It never holds guardian keys.
 5. A guardian reviews the proposal and signs it through the multisig tooling
-   (see [`docs/adr/0012-coordinated-emergency-stop.md`](../adr/0012-coordinated-emergency-stop.md)).
+   (see [`docs/adr/0021-coordinated-emergency-stop.md`](../adr/0021-coordinated-emergency-stop.md)).
    The proposal is only submitted once the required guardian signatures are
    collected.
 
@@ -354,6 +356,22 @@ lafiya-watchdog --config watchdog.toml replay --events exported-events.jsonl
 
 RPC retains events for a limited window (about 7 days on public providers);
 older ranges need an archive RPC or an indexer export.
+
+## Fraud-scoring backtest
+
+Run the fraud rules over an exported historical event file and compare their
+flags with a labelled incident file:
+
+```bash
+lafiya-watchdog --config watchdog.toml backtest \
+  --events exported-events.jsonl \
+  --labels dashboard/fixtures/fraud-incidents.json \
+  --profiles dashboard/fixtures/attesters.json
+```
+
+The label file is either an object mapping attester addresses to `true`/`false`,
+or JSONL containing `attester` plus `fraud` or `labelled_fraud`. The command
+prints precision, recall, and the counted true/false positives and negatives.
 
 ## Testing against a local quickstart
 

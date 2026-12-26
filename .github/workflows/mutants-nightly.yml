@@ -1,0 +1,70 @@
+name: Mutation testing (nightly ratchet)
+
+# cargo-mutants per contract, one job per contract. Each job fails when its
+# kill score drops below `.github/mutants-baseline.json` (the ratchet). Surviving
+# mutants go to the job summary and to a per-contract artifact. Baselines only
+# move up, via a reviewed commit to .github/mutants-baseline.json.
+
+on:
+  schedule:
+    - cron: "15 3 * * *" # nightly, after the other nightly jobs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    name: cargo-mutants (${{ matrix.contract }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        contract:
+          - attestation-registry
+          - attester-registry
+          - facility-registry
+          - incentive-pool
+          - multisig-account
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: mutants-${{ matrix.contract }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      # cargo-mutants exits 2 when mutants survive and 3 on timeouts; both are
+      # reported by the ratchet step below. Any other non-zero exit (e.g. the
+      # unmutated baseline tests failing) fails the job here.
+      - name: Run cargo-mutants
+        run: |
+          set +e
+          cargo mutants --package "${{ matrix.contract }}"
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && [ "$rc" -ne 3 ]; then
+            exit "$rc"
+          fi
+      - name: Ratchet gate and job summary
+        run: >-
+          python3 scripts/check_mutants_ratchet.py
+          --contract "${{ matrix.contract }}"
+          --out-dir mutants.out
+          --baseline .github/mutants-baseline.json
+          --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload surviving mutants
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mutants-${{ matrix.contract }}
+          path: mutants.out/
+          if-no-files-found: warn
+          retention-days: 30

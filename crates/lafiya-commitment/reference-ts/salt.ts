@@ -1,7 +1,7 @@
 // Deterministic LRC-1 salt derivation (HKDF-SHA256) — TypeScript reference.
 //
 // Mirrors `crates/lafiya-commitment/src/salt.rs` byte for byte; specified in
-// `docs/adr/0018-deterministic-salt-derivation.md`:
+// `docs/adr/0029-deterministic-salt-derivation.md`:
 //
 //   prk  = HKDF-Extract(salt = EXTRACT_SALT, ikm = masterSecret)
 //   info = INFO_TAG || DERIVATION_V1 || u32be(len(recordId)) || recordId

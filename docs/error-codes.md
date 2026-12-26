@@ -133,3 +133,18 @@ For programmatic decoding, use the generated [`catalog/errors.json`](../catalog/
 | `30` | `InputTooLong` | A `String` or `Bytes` parameter exceeds its documented maximum length (see `docs/storage-cost.md`). |
 | `31` | `InvalidInputCharset` | A `String` parameter contains characters outside its allowed set. |
 | `32` | `EmptyInput` | A `String` or `Bytes` parameter that must be non-empty was supplied empty. |
+
+| `33` | `BatchSizeInvalid` | The batch is empty or larger than `MAX_BATCH_APPROVALS`. |
+| `34` | `DuplicateWorkItemInBatch` | The same work item appears twice in one batch. |
+| `35` | `EpochBudgetExceeded` | The approval would exceed the current epoch budget. |
+| `36` | `NoPendingEpochConfig` | No pending epoch configuration exists. |
+| `37` | `InvalidEpochConfig` | Epoch length or budget is invalid (zero / negative). |
+| `38` | `DelayNotElapsed` | The admin delay for the pending change has not elapsed. |
+| `39` | `ScheduleEntryNotFound` | No schedule entry exists for the (work_type, region_class) pair. |
+| `40` | `TimelockNotElapsed` | The payout-schedule timelock has not elapsed yet. |
+| `41` | `NoPendingScheduleChange` | No pending payout-schedule change exists for the pair. |
+| `42` | `RecipientCannotReceive` | The payout recipient cannot receive tokens right now. |
+| `43` | `SweepLimitInvalid` | `sweep_expired` was called with a zero or oversized limit. |
+| `44` | `PayoutBindingNotPending` | `cancel_payout_address_change` found no pending binding change. |
+| `45` | `NothingToClaim` | `claim_vested` found nothing vested-but-unclaimed. |
+| `46` | `VestingGrantAlreadyForfeited` | `forfeit_vesting_grant` called on an already-forfeited grant. |
