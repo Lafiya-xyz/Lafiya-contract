@@ -2,6 +2,8 @@
 
 use soroban_sdk::{Address, Env, IntoVal, Val};
 
+use crate::migration::MigrationState;
+
 /// Error types for pause operations.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PauseError {

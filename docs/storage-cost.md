@@ -96,6 +96,57 @@ useful for budgeting because they are constant per entry — no input can make a
 single entry arbitrarily large, so per-entry rent stays predictable and cannot
 be inflated by a registrar storing free-form text on-chain.
 
+## TTL policy
+
+All TTLs are expressed in **seconds** and converted to ledgers in one place,
+`crates/lafiya-contract-common/src/ttl.rs`. Contracts must not write raw
+`extend_ttl` calls or ledger-count literals; the custom dylint in `lints/`
+rejects them outside `lafiya-contract-common` (see
+[`custom-lints.md`](custom-lints.md)).
+
+### Conversion constant
+
+The conversion assumes a fixed ledger close time:
+
+| Constant | Value | Meaning |
+|---|---:|---|
+| `LEDGER_CLOSE_TIME_SECONDS` | 5 | Documented assumption of one ledger per 5 seconds |
+| `SECONDS_PER_DAY` | 86,400 | Used to express day-based policies in seconds |
+
+`seconds_to_ledgers(seconds)` divides by `LEDGER_CLOSE_TIME_SECONDS` and
+rounds **up**, so a policy never silently shortens retention. Because the real
+close time can drift from the assumption, every derived ledger count is
+multiplied by a safety factor before use.
+
+### Policy table
+
+| Policy | Retention (seconds) | Retention (days) | Safety factor | Ledgers requested | Applied to |
+|---|---:|---:|---:|---:|---|
+| Attestation record | 31,536,000 | 365 | 1.2 | 7,568,640 | `attestation-registry` persistent `Attestation` |
+| Attestation TTL extension | 7,776,000 | 90 | 1.2 | 1,866,240 | `extend_attestation_ttl` default horizon |
+| Rate-limit override | 7,776,000 | 90 | 1.2 | 1,866,240 | `attestation-registry` persistent `RateLimitOverride` |
+| Rate-limit window | 86,400 | 1 | 1.0 | 17,280 | `attestation-registry` temporary `RateWindow` (capped at 30 days) |
+| Attester record | 31,536,000 | 365 | 1.2 | 7,568,640 | `attester-registry` persistent `Attester` |
+| Suspension record | 7,776,000 | 90 | 1.2 | 1,866,240 | `attester-registry` persistent `Suspension` |
+| Licence record | 31,536,000 | 365 | 1.2 | 7,568,640 | `licence-registry` persistent `Licence` |
+| Verifier record | 31,536,000 | 365 | 1.2 | 7,568,640 | `verifier-registry` persistent `Verifier` |
+| Status-list segment | 31,536,000 | 365 | 1.2 | 7,568,640 | `status-list` persistent `Segment` |
+
+The safety factor absorbs close-time drift: if the network closes ledgers
+faster than the assumed 5 seconds, the extra 20% keeps the real-world horizon
+at or above the policy value.
+
+### `max_entry_ttl` clamping
+
+The network's `max_entry_ttl` is the hard ceiling on any entry's TTL. The
+shared helper clamps every derived ledger count to `max_entry_ttl` at runtime
+where the SDK exposes it, and returns the clamped value so callers can log or
+assert on it. Clamping is monotonic: a request above the ceiling is reduced to
+the ceiling rather than rejected, so a network parameter change cannot make a
+write fail. The rate-limit window is additionally capped at 30 days of ledgers
+(`InvalidRateLimit` otherwise) so its temporary entry always fits under the
+ceiling.
+
 ## Attestation rate limiting
 =======
 
