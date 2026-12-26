@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const CONTAINER: &str = "lafiya-sandbox";
-const IMAGE: &str = "stellar/quickstart:latest";
+/// Quickstart image to run. `QUICKSTART_IMAGE` overrides it, so the protocol
+/// compatibility matrix can run the same scenario against `:testing`
+/// (docs/runbooks/sdk-protocol-upgrade.md).
+const DEFAULT_IMAGE: &str = "stellar/quickstart:latest";
 const RPC_URL: &str = "http://localhost:8000/soroban/rpc";
 const FRIENDBOT_URL: &str = "http://localhost:8000/friendbot";
 const PASSPHRASE: &str = "Standalone Network ; February 2017";
@@ -1044,7 +1047,11 @@ fn start_chain() -> Result<()> {
         let _ = Command::new("docker")
             .args(["rm", "-f", CONTAINER])
             .output();
-        println!("starting {IMAGE} as `{CONTAINER}`...");
+        let image = std::env::var("QUICKSTART_IMAGE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_IMAGE.to_string());
+        println!("starting {image} as `{CONTAINER}`...");
         cmd_output(Command::new("docker").args([
             "run",
             "-d",
@@ -1052,7 +1059,7 @@ fn start_chain() -> Result<()> {
             CONTAINER,
             "-p",
             "8000:8000",
-            IMAGE,
+            image.as_str(),
             "--local",
             "--limits",
             "unlimited",

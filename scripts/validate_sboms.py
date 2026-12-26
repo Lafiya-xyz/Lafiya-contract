@@ -10,7 +10,10 @@
   one of the SBOMs, so a statement can't silently outlive the dependency
   (except `code_not_present` statements, whose point is that it doesn't);
 - with --audit-json (the output of `cargo audit --json`), every advisory
-  cargo-audit reports must have a VEX statement.
+  cargo-audit reports must have a VEX statement;
+- every third-party component must declare a license expression that
+  ALLOWED_LICENSES satisfies (first-party workspace crates are exempt). One
+  report covers every SBOM passed in, Rust and npm alike.
 
 Usage:
     scripts/validate_sboms.py --vex security/vex/vex.cdx.json [--audit-json A] SBOM...
@@ -32,6 +35,25 @@ ADVISORY_ID = re.compile(
     r"^(RUSTSEC-\d{4}-\d{4}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}|CVE-\d{4}-\d{4,})$"
 )
 NOT_AFFECTED_STATES = {"not_affected", "false_positive"}
+# License policy for shipped third-party components: permissive SPDX ids only.
+# Copyleft, unknown and missing licenses fail the release; to accept a new
+# license, add its SPDX id here in a reviewed PR.
+ALLOWED_LICENSES = frozenset(
+    {
+        "0BSD",
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "BSL-1.0",
+        "CC0-1.0",
+        "ISC",
+        "MIT",
+        "Unicode-3.0",
+        "Unicode-DFS-2016",
+        "Zlib",
+    }
+)
+LICENSE_TOKEN = re.compile(r"\(|\)|[A-Za-z0-9.+-]+")
 
 
 def schema_validator() -> Any:
@@ -63,6 +85,80 @@ def sbom_purls(sbom: Json) -> set[str]:
     if "purl" in main:
         purls.add(main["purl"])
     return purls
+
+
+def _parse_or(tokens: list[str], i: int) -> tuple[bool, int]:
+    ok, i = _parse_and(tokens, i)
+    while i < len(tokens) and tokens[i] == "OR":
+        rhs, i = _parse_and(tokens, i + 1)
+        ok = ok or rhs
+    return ok, i
+
+
+def _parse_and(tokens: list[str], i: int) -> tuple[bool, int]:
+    ok, i = _parse_term(tokens, i)
+    while i < len(tokens) and tokens[i] == "AND":
+        rhs, i = _parse_term(tokens, i + 1)
+        ok = ok and rhs
+    return ok, i
+
+
+def _parse_term(tokens: list[str], i: int) -> tuple[bool, int]:
+    if i >= len(tokens) or tokens[i] in {")", "AND", "OR", "WITH"}:
+        raise ValueError("malformed license expression")
+    if tokens[i] == "(":
+        ok, i = _parse_or(tokens, i + 1)
+        if i >= len(tokens) or tokens[i] != ")":
+            raise ValueError("unbalanced parentheses in license expression")
+        return ok, i + 1
+    ok = tokens[i] in ALLOWED_LICENSES
+    i += 1
+    if i < len(tokens) and tokens[i] == "WITH":
+        # An exception only narrows the license; the base id decides.
+        if i + 1 >= len(tokens):
+            raise ValueError("WITH needs an exception id")
+        i += 2
+    return ok, i
+
+
+def license_allowed(expression: str) -> bool:
+    """True if an SPDX license expression is satisfiable under ALLOWED_LICENSES:
+    any OR alternative, every AND term. Malformed expressions are not allowed."""
+    tokens = LICENSE_TOKEN.findall(expression)
+    tokens = [t.upper() if t.upper() in {"AND", "OR", "WITH"} else t for t in tokens]
+    try:
+        ok, end = _parse_or(tokens, 0)
+    except ValueError:
+        return False
+    return ok and end == len(tokens)
+
+
+def component_licenses(comp: Json) -> list[str]:
+    found: list[str] = []
+    for entry in comp.get("licenses", []):
+        if "expression" in entry:
+            found.append(entry["expression"])
+        elif "license" in entry:
+            lic = entry["license"]
+            value = lic.get("id") or lic.get("name")
+            if value:
+                found.append(value)
+    return found
+
+
+def license_errors(sbom: Json, label: str) -> list[str]:
+    errors: list[str] = []
+    for comp in sbom.get("components", []):
+        if {"name": "lafiya:source", "value": "workspace"} in comp.get("properties", []):
+            continue  # first-party crate, covered by the repository LICENSE
+        ref = comp.get("purl") or comp.get("bom-ref") or comp.get("name", "?")
+        expressions = component_licenses(comp)
+        if not expressions:
+            errors.append(f"{label}: {ref} declares no license")
+        for expr in expressions:
+            if not license_allowed(expr):
+                errors.append(f"{label}: {ref} license {expr!r} is not in ALLOWED_LICENSES")
+    return errors
 
 
 def vex_errors(vex: Json, known_purls: set[str] | None) -> list[str]:
@@ -131,6 +227,7 @@ def main() -> int:
     for path in args.sboms:
         sbom = json.loads(path.read_text(encoding="utf-8"))
         errors.extend(schema_errors(validator, sbom, path.name))
+        errors.extend(license_errors(sbom, path.name))
         assert known_purls is not None
         known_purls |= sbom_purls(sbom)
 

@@ -1,5 +1,7 @@
 # Runbook: Admin and Guardian Key-Generation Ceremony
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Audience:** ceremony lead, key holders, witnesses, and auditors.
 
 **Incident severity:** **SEV1** for a suspected compromise; **SEV3** for a planned

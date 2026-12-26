@@ -504,6 +504,7 @@ impl FacilityRegistry {
         // before it.
         let mut lo: u32 = 0;
         let mut hi: u32 = header.pages;
+        // loop-bound: MAX_AFFILIATION_PAGES -- binary search over <=125 pages, <=7 reads
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let page = Self::page(&env, facility_id, &attester, mid);
@@ -517,6 +518,7 @@ impl FacilityRegistry {
         let candidate = lo.saturating_sub(1);
         let page = Self::page(&env, facility_id, &attester, candidate);
         page.iter()
+            // loop-bound: AFFILIATION_PAGE_SIZE -- one page, in-memory
             .any(|p| p.since <= timestamp && p.until.is_none_or(|until| timestamp < until))
     }
 
@@ -547,6 +549,7 @@ impl FacilityRegistry {
         }
         let end = cursor.saturating_add(effective_limit).min(header.total);
         let mut idx = cursor;
+        // loop-bound: MAX_PERIOD_LIMIT -- <=64 periods per call
         while idx < end {
             let page_no = idx / AFFILIATION_PAGE_SIZE;
             let offset = idx % AFFILIATION_PAGE_SIZE;
@@ -813,6 +816,7 @@ impl FacilityRegistry {
         facility_code: &String,
     ) -> FacilityId {
         let mut buf = Vec::new(env);
+        // loop-bound: FACILITY_ID_DOMAIN -- fixed compile-time prefix
         for byte in FACILITY_ID_DOMAIN {
             buf.push_back(*byte);
         }
@@ -832,6 +836,7 @@ impl FacilityRegistry {
         facility_code: &String,
     ) -> BytesN<32> {
         let mut buf = Vec::new(env);
+        // loop-bound: FACILITY_ID_DOMAIN -- fixed compile-time prefix
         for byte in FACILITY_ID_DOMAIN {
             buf.push_back(*byte);
         }
@@ -845,6 +850,7 @@ impl FacilityRegistry {
     fn push_string(env: &Env, buf: &mut Vec<u8>, value: &String) {
         let bytes = value.to_bytes();
         let mut i = 0;
+        // loop-bound: ACCEPTED(caller) -- caller-supplied string, in-memory copy paid for by the caller
         while i < bytes.len() {
             buf.push_back(bytes.get(i).unwrap_or(0));
             i += 1;

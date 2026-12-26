@@ -108,5 +108,5 @@ The proposal builder refuses to emit a proposal unless all of the following hold
 4. **Replay/rate limits:** alerts are deduplicated by nonce and bounded by the
    watchdog rate limit, so a spoofed or replayed alert cannot induce a proposal storm.
 
-See `docs/adr/0012-coordinated-emergency-stop.md` for the spoofing and replay threat
+See `docs/adr/0021-coordinated-emergency-stop.md` for the spoofing and replay threat
 analysis and the end-to-end sandbox demo.

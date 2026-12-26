@@ -16,6 +16,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::Mutex;
+use utoipa::{OpenApi, ToSchema};
 
 use crate::metrics::Metrics;
 use crate::store;
@@ -415,7 +416,7 @@ impl IntoResponse for ApiError {
 /// (the requested `as_of_ledger` when given, otherwise the indexer checkpoint).
 /// `latest_network_ledger` is the newest ledger the indexer has observed on the
 /// network. Both are read from the same snapshot as `items`.
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next_cursor: Option<String>,
@@ -527,7 +528,7 @@ async fn openapi() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "application/yaml")], OPENAPI)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 pub struct AttesterQuery {
     region: Option<String>,
     status: Option<String>,
@@ -535,7 +536,7 @@ pub struct AttesterQuery {
     cursor: Option<String>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct Attester {
     address: String,
     status: String,
@@ -545,6 +546,18 @@ pub struct Attester {
     updated_ledger: i64,
 }
 
+#[utoipa::path(
+    get,
+    path = "/attesters",
+    tag = "attesters",
+    params(AttesterQuery),
+    responses(
+        (status = 200, description = "Page of attesters", body = Page<Attester>),
+        (status = 400, description = "Invalid query parameters"),
+        (status = 429, description = "Rate limited"),
+        (status = 503, description = "Database unavailable"),
+    )
+)]
 async fn attesters(
     State(s): State<AppState>,
     Query(q): Query<AttesterQuery>,
@@ -574,7 +587,7 @@ async fn attesters(
     with_finality(&s.pool, page(rows, limit, |a| a.address.clone())).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 pub struct AttestationQuery {
     attester: Option<String>,
     record_hash: Option<String>,
@@ -584,7 +597,7 @@ pub struct AttestationQuery {
     cursor: Option<String>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct Attestation {
     event_id: String,
     record_hash: String,
@@ -603,6 +616,18 @@ pub struct Attestation {
     disputed: bool,
 }
 
+#[utoipa::path(
+    get,
+    path = "/attestations",
+    tag = "attestations",
+    params(AttestationQuery),
+    responses(
+        (status = 200, description = "Page of attestations", body = Page<Attestation>),
+        (status = 400, description = "Invalid query parameters"),
+        (status = 429, description = "Rate limited"),
+        (status = 503, description = "Database unavailable"),
+    )
+)]
 async fn attestations(
     State(s): State<AppState>,
     Query(q): Query<AttestationQuery>,
@@ -639,13 +664,13 @@ async fn attestations(
     with_finality(&s.pool, page(rows, limit, |a| a.event_id.clone())).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 pub struct HistoryQuery {
     limit: Option<i64>,
     cursor: Option<String>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct HistoryEntry {
     event_id: String,
     /// `attested`, `revoked`, `ttl_extended`, or `disputed`.
@@ -656,6 +681,21 @@ pub struct HistoryEntry {
     tx_hash: String,
 }
 
+#[utoipa::path(
+    get,
+    path = "/records/{hash}/history",
+    tag = "records",
+    params(
+        ("hash" = String, Path, description = "64-hex-character record hash"),
+        HistoryQuery,
+    ),
+    responses(
+        (status = 200, description = "Page of history entries", body = Page<HistoryEntry>),
+        (status = 400, description = "Invalid hash or query parameters"),
+        (status = 429, description = "Rate limited"),
+        (status = 503, description = "Database unavailable"),
+    )
+)]
 async fn record_history(
     State(s): State<AppState>,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
@@ -689,7 +729,7 @@ async fn record_history(
     with_finality(&s.pool, page(rows, limit, |h| h.event_id.clone())).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 pub struct WorkItemQuery {
     pool: Option<String>,
     status: Option<String>,
@@ -697,7 +737,7 @@ pub struct WorkItemQuery {
     cursor: Option<String>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct WorkItem {
     work_item_id: String,
     pool: String,
@@ -710,6 +750,18 @@ pub struct WorkItem {
     tx_hash: String,
 }
 
+#[utoipa::path(
+    get,
+    path = "/work-items",
+    tag = "work-items",
+    params(WorkItemQuery),
+    responses(
+        (status = 200, description = "Page of work items", body = Page<WorkItem>),
+        (status = 400, description = "Invalid query parameters"),
+        (status = 429, description = "Rate limited"),
+        (status = 503, description = "Database unavailable"),
+    )
+)]
 async fn work_items(
     State(s): State<AppState>,
     Query(q): Query<WorkItemQuery>,
@@ -740,7 +792,7 @@ async fn work_items(
     with_finality(&s.pool, page(rows, limit, |w| w.work_item_id.clone())).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 pub struct PayoutQuery {
     pool: Option<String>,
     attester: Option<String>,
@@ -748,7 +800,7 @@ pub struct PayoutQuery {
     cursor: Option<String>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct Payout {
     event_id: String,
     pool: String,
@@ -759,6 +811,18 @@ pub struct Payout {
     tx_hash: String,
 }
 
+#[utoipa::path(
+    get,
+    path = "/payouts",
+    tag = "payouts",
+    params(PayoutQuery),
+    responses(
+        (status = 200, description = "Page of payouts", body = Page<Payout>),
+        (status = 400, description = "Invalid query parameters"),
+        (status = 429, description = "Rate limited"),
+        (status = 503, description = "Database unavailable"),
+    )
+)]
 async fn payouts(
     State(s): State<AppState>,
     Query(q): Query<PayoutQuery>,
@@ -782,7 +846,7 @@ async fn payouts(
 }
 
 /// Aggregated verification view for a single record: quorum, dispute, and TTL state.
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct RecordStatus {
     record_hash: String,
     /// `verified`, `pending`, `revoked`, `disputed`, or `archived`.
@@ -800,6 +864,18 @@ pub struct RecordStatus {
     archived: bool,
 }
 
+#[utoipa::path(
+    get,
+    path = "/records/{hash}/status",
+    tag = "records",
+    params(("hash" = String, Path, description = "64-hex-character record hash")),
+    responses(
+        (status = 200, description = "Aggregated verification status", body = RecordStatus),
+        (status = 400, description = "Invalid hash"),
+        (status = 404, description = "Record not found"),
+        (status = 503, description = "Database unavailable"),
+    )
+)]
 async fn record_status(
     State(s): State<AppState>,
     Path(hash): Path<String>,
@@ -894,7 +970,7 @@ fn record_verdict(revoked: bool, disputed: bool, quorum_satisfied: bool, archive
     state.to_string()
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct Dispute {
     event_id: String,
     record_hash: String,
@@ -905,6 +981,20 @@ pub struct Dispute {
     cleared: bool,
 }
 
+#[utoipa::path(
+    get,
+    path = "/records/{hash}/disputes",
+    tag = "records",
+    params(
+        ("hash" = String, Path, description = "64-hex-character record hash"),
+        HistoryQuery,
+    ),
+    responses(
+        (status = 200, description = "Page of disputes", body = Page<Dispute>),
+        (status = 400, description = "Invalid hash or query parameters"),
+        (status = 503, description = "Database unavailable"),
+    )
+)]
 async fn record_disputes(
     State(s): State<AppState>,
     Path(hash): Path<String>,
@@ -928,7 +1018,7 @@ async fn record_disputes(
     Ok(Json(page(rows, limit, |d| d.event_id.clone())))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 pub struct ExpiringQuery {
     /// Upper bound (inclusive) on `expires_at_ledger`; defaults to the current ledger + 1000.
     before_ledger: Option<i64>,
@@ -936,7 +1026,7 @@ pub struct ExpiringQuery {
     cursor: Option<String>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct ExpiringEntry {
     record_hash: String,
     expires_at_ledger: i64,
@@ -945,6 +1035,17 @@ pub struct ExpiringEntry {
 }
 
 /// Watchdog endpoint: records whose TTL expires at or before `before_ledger`.
+#[utoipa::path(
+    get,
+    path = "/expiring",
+    tag = "expiring",
+    params(ExpiringQuery),
+    responses(
+        (status = 200, description = "Page of expiring records", body = Page<ExpiringEntry>),
+        (status = 400, description = "Invalid query parameters"),
+        (status = 503, description = "Database unavailable"),
+    )
+)]
 async fn expiring(
     State(s): State<AppState>,
     Query(q): Query<ExpiringQuery>,
@@ -973,7 +1074,7 @@ async fn expiring(
     Ok(Json(page(rows, limit, |e| e.record_hash.clone())))
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct StatusListRoot {
     /// Monotonic version of the published status list.
     version: i64,
@@ -986,6 +1087,16 @@ pub struct StatusListRoot {
     ledger: i64,
 }
 
+#[utoipa::path(
+    get,
+    path = "/status-list",
+    tag = "status-list",
+    responses(
+        (status = 200, description = "Latest status list root", body = StatusListRoot),
+        (status = 404, description = "Status list not yet published"),
+        (status = 503, description = "Database unavailable"),
+    )
+)]
 async fn status_list_root(
     State(s): State<AppState>,
 ) -> Result<Json<StatusListRoot>, ApiError> {
@@ -1000,7 +1111,7 @@ async fn status_list_root(
         .ok_or_else(|| ApiError::NotFound("status list not yet published".into()))
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct StatusListSegment {
     segment: i64,
     version: i64,
@@ -1011,6 +1122,18 @@ pub struct StatusListSegment {
     ledger: i64,
 }
 
+#[utoipa::path(
+    get,
+    path = "/status-list/{segment}",
+    tag = "status-list",
+    params(("segment" = i64, Path, description = "Non-negative segment index")),
+    responses(
+        (status = 200, description = "Latest version of a status list segment", body = StatusListSegment),
+        (status = 400, description = "Invalid segment index"),
+        (status = 404, description = "Segment not found"),
+        (status = 503, description = "Database unavailable"),
+    )
+)]
 async fn status_list_segment(
     State(s): State<AppState>,
     Path(segment): Path<i64>,
@@ -1034,4 +1157,58 @@ async fn status_list_segment(
 async fn current_ledger(pool: &PgPool) -> Result<i64, ApiError> {
     let cp = store::checkpoint(pool).await?;
     Ok(cp.map(|c| c.ledger).unwrap_or(0))
+}
+
+/// OpenAPI 3.1 document derived from the axum route annotations above.
+///
+/// This is the source of truth for the generated TypeScript client; the
+/// committed `openapi.yaml` is checked against it in CI.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Lafiya Indexer API",
+        version = "0.1.0",
+        description = "Read-only HTTP/JSON API over the Lafiya indexer."
+    ),
+    paths(
+        attesters,
+        attestations,
+        record_history,
+        record_status,
+        record_disputes,
+        work_items,
+        payouts,
+        expiring,
+        status_list_root,
+        status_list_segment,
+    ),
+    components(schemas(
+        Attester,
+        Attestation,
+        HistoryEntry,
+        WorkItem,
+        Payout,
+        RecordStatus,
+        Dispute,
+        ExpiringEntry,
+        StatusListRoot,
+        StatusListSegment,
+    )),
+    tags(
+        (name = "attesters", description = "Attester registry"),
+        (name = "attestations", description = "Attestation records"),
+        (name = "records", description = "Per-record views"),
+        (name = "work-items", description = "Attester work items"),
+        (name = "payouts", description = "Payout events"),
+        (name = "expiring", description = "TTL expiry watchdog"),
+        (name = "status-list", description = "Signed status list"),
+    )
+)]
+pub struct ApiDoc;
+
+/// Render the OpenAPI document as JSON.
+pub fn openapi_json() -> String {
+    ApiDoc::openapi()
+        .to_json()
+        .expect("openapi document serializes to JSON")
 }
