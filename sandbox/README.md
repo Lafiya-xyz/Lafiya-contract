@@ -97,7 +97,7 @@ them from your app or scripts with `--source lafiya-sandbox-chw-lagos-1`.
 
 The `federation` scenario runs a second, independent mock deployment next to the
 primary one so you can exercise the cross-deployment trust-anchor flow described in
-[ADR 0012](../docs/adr/0012-multi-jurisdiction-deployment-topology.md) and the
+[ADR 0020](../docs/adr/0020-multi-jurisdiction-deployment-topology.md) and the
 federation trust-anchor spec. It is additive: `minimal`, `pilot`, and `edge-cases`
 are unchanged and still run as single-deployment sandboxes.
 
@@ -164,7 +164,7 @@ self-signed anchor. `verify` fails if the rogue attestation is ever reported as
 ## Status-list sync demo
 
 The `status-list` scenario exercises the compact bulk-revocation path described in
-`docs/adr/0012-w3c-vc-export-format.md` and implemented in `packages/verifier-sdk`.
+`docs/adr/0022-w3c-vc-export-format.md` and implemented in `packages/verifier-sdk`.
 Instead of one RPC per record, a verifier downloads the status-list contract's
 versioned segments, checks them against the signed root, and answers revocation
 queries locally from a cached bitstring.

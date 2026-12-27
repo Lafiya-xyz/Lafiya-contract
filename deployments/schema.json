@@ -25,7 +25,7 @@
     },
     "contract_kind": {
       "type": "string",
-      "enum": ["attester-registry", "attestation-registry", "multisig-account"]
+      "enum": ["attester-registry", "attestation-registry", "multisig-account", "router"]
     },
     "contract_id": {
       "type": "string",

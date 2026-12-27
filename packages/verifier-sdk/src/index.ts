@@ -29,6 +29,17 @@ export {
   type SnapshotEnvelope,
   type SnapshotStore,
 } from "./snapshot.js";
+export {
+  TRUST_SNAPSHOT_SCHEMA,
+  TrustSnapshotError,
+  canonicalTrustSnapshotPayload,
+  snapshotOperatorKeysFromToml,
+  trustSnapshotHash,
+  verifyTrustSnapshot,
+  type TrustSnapshot,
+  type TrustSnapshotAttester,
+  type VerifyTrustSnapshotOptions,
+} from "./trust-snapshot.js";
 export { VERDICTS, VERDICT_DESCRIPTIONS, verdictOf, type Reason, type Verdict } from "./verdict.js";
 export { encodeQrPayload, parseQrPayload, QrPayloadError, type QrPayload } from "./qr.js";
 export { commitV1, encodePayload, toHex, type FieldValue } from "./commitment.js";
@@ -43,12 +54,15 @@ export {
 } from "./chain.js";
 export { BindingsChainReader } from "./rpc.js";
 export {
-  StatusListClient,
+  MAX_STATUS_LIST_SEGMENTS,
+  proveInclusion,
   StatusListError,
+  statusListCommitment,
+  statusListRoot,
   verifyInclusion,
-  type StatusListSegment,
-  type StatusListRoot,
-  type StatusListSyncResult,
-  type StatusListClientOptions,
+  verifyStatusList,
   type InclusionProof,
+  type InclusionStep,
+  type StatusListErrorCode,
 } from "./status-list.js";
+export { readQuorum, type QuorumRead, type ReadProvider } from "./transport.js";

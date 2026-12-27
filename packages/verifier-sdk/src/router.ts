@@ -13,7 +13,7 @@ export interface RouterState {
   entries: Record<string, RouterEntry>;
 }
 
-/** Reads the optional stable-address router (docs/adr/0018-stable-address-registry-router.md). */
+/** Reads the optional stable-address router (docs/adr/0033-stable-address-registry-router.md). */
 export interface RouterReader {
   getState(routerId: string): Promise<RouterState>;
 }
@@ -29,12 +29,22 @@ interface Remembered {
   state: RouterState;
   /** sha256 over the canonical state; detects a corrupted local cache. */
   hash: string;
+  /** Epoch milliseconds when this state was cached. */
+  cachedAtMs?: number;
 }
 
 export interface Resolution extends RouterEntry {
   /** `true` when the router was unreachable and the last-known state was used. */
   cached: boolean;
   seq: number;
+}
+
+export interface ResolveOptions {
+  minInterfaceVersion?: number;
+  /** Maximum age (ms) of a cached fallback before refusing stale cache. */
+  maxCacheAgeMs?: number;
+  /** Clock override for deterministic tests (defaults to `Date.now()`). */
+  nowMs?: number;
 }
 
 /**
@@ -48,8 +58,9 @@ export async function resolveContract(
   store: SnapshotStore,
   routerId: string,
   name: string,
-  opts: { minInterfaceVersion?: number } = {},
+  opts: ResolveOptions = {},
 ): Promise<Resolution> {
+  const nowMs = opts.nowMs ?? Date.now();
   const raw = await store.get(routerId);
   let known: Remembered | null = null;
   if (raw !== null) {
@@ -67,6 +78,15 @@ export async function resolveContract(
     state = await reader.getState(routerId);
   } catch (err) {
     if (!known) throw new RouterError(`router unreachable and nothing cached: ${String(err)}`);
+    if (
+      opts.maxCacheAgeMs !== undefined &&
+      known.cachedAtMs !== undefined &&
+      nowMs - known.cachedAtMs > opts.maxCacheAgeMs
+    ) {
+      throw new RouterError(
+        `router unreachable and cached state expired (age ${nowMs - known.cachedAtMs}ms > ${opts.maxCacheAgeMs}ms)`,
+      );
+    }
     state = known.state;
     cached = true;
   }
@@ -74,7 +94,11 @@ export async function resolveContract(
     throw new RouterError(`router state rolled back (seq ${state.seq} < ${known.state.seq})`);
   }
   if (!cached) {
-    const remembered: Remembered = { state, hash: await sha256Hex(canonical(state)) };
+    const remembered: Remembered = {
+      state,
+      hash: await sha256Hex(canonical(state)),
+      cachedAtMs: nowMs,
+    };
     await store.put(routerId, JSON.stringify(remembered));
   }
 

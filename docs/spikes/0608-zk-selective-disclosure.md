@@ -1,7 +1,7 @@
 # Spike: Zero-Knowledge Selective Disclosure for Emergency Cards
 
 Tracks [#608](https://github.com/Lafiya-xyz/Lafiya-contract/issues/608). Baseline:
-[ADR-0012 LRC-2 selective disclosure](../adr/0012-lrc2-selective-disclosure.md).
+[ADR-0023 LRC-2 selective disclosure](../adr/0023-lrc2-selective-disclosure.md).
 
 ## Question
 

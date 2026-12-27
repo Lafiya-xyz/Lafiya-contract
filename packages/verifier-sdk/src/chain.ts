@@ -57,6 +57,23 @@ export interface AttesterState {
 }
 
 /**
+ * attestation-registry's `get_quorum_status` view of a record. This is the
+ * **authoritative** quorum verdict: it is computed on-chain against the policy
+ * version captured for the record. Client-side checks (see `quorum.ts`) are
+ * only for offline snapshots and must never override it.
+ */
+export interface QuorumStatus {
+  /** Number of distinct, currently-active co-attesters (contract `count`). */
+  count: number;
+  /** Required distinct attesters, or `0` when no policy applies. */
+  required: number;
+  /** Contract `satisfied`: `count >= required`, or no policy applies. */
+  satisfied: boolean;
+  /** Quorum policy version the verdict was evaluated against. */
+  policyVersion: number;
+}
+
+/**
  * The reads verification needs. {@link BindingsChainReader} implements it
  * over Soroban RPC; {@link OfflineChainReader} over a signed-off snapshot;
  * tests use fakes.
@@ -95,6 +112,11 @@ export interface ChainReader {
    * Look up a facility by its portable {@link FacilityState.facilityId}
    * (hex-encoded `BytesN<32>`). `null` when unknown.
    */
+  /**
+   * The on-chain quorum verdict for `recordHash` (`get_quorum_status`). When
+   * present the verifier uses it as the authoritative quorum result.
+   */
+  getQuorumStatus?(trust: NetworkTrust, recordHash: string, opts?: CallOptions): Promise<QuorumStatus | null>;
   getFacility?(trust: NetworkTrust, facilityId: string, opts?: CallOptions): Promise<FacilityState | null>;
   /**
    * Look up a facility by the hash of its external code (national registry
