@@ -1,5 +1,7 @@
 # CHW trustline onboarding (incentive-pool payouts)
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Incident severity:** **SEV3**; **SEV2** if a whole cohort cannot be paid. Roles:
 IC = on-call maintainer, operations lead = support operator, communications lead =
 communications lead. See

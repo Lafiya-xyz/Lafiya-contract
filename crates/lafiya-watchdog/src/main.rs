@@ -1,12 +1,14 @@
 //! `lafiya-watchdog run` watches live; `lafiya-watchdog replay` evaluates the
 //! same rules over a historical ledger range (or a JSONL event file) for
-//! incident forensics.
+//! incident forensics. `lafiya-watchdog backtest` measures fraud-scoring
+//! precision and recall against labelled historical incidents.
 
 use clap::{Parser, Subcommand};
 use lafiya_watchdog::config::Config;
 use lafiya_watchdog::rpc::Rpc;
 use lafiya_watchdog::rules::{Engine, HealthMonitor};
 use lafiya_watchdog::{sinks, Alert, Event};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -53,6 +55,18 @@ enum Command {
         from: u32,
         #[arg(long)]
         to: Option<u32>,
+    },
+    /// Backtest attester fraud scoring against labelled historical incidents
+    Backtest {
+        /// JSONL historical watchdog event export
+        #[arg(long)]
+        events: PathBuf,
+        /// JSON object or JSONL incident labels
+        #[arg(long)]
+        labels: PathBuf,
+        /// Optional JSON attester-region map or profile array
+        #[arg(long)]
+        profiles: Option<PathBuf>,
     },
 }
 
@@ -142,14 +156,44 @@ fn main() -> anyhow::Result<()> {
             }
             tracing::info!(events = events.len(), latest, "export finished");
         }
+        Command::Backtest {
+            events,
+            labels,
+            profiles,
+        } => {
+            let watchdog_events = lafiya_watchdog::backtest::read_watchdog_events(&events)?;
+            let mut revoked = HashSet::new();
+            for event in &watchdog_events {
+                if event.name == "attestation_revoked" {
+                    if let Some(hash_hex) = event.topics.first() {
+                        if let Ok(bytes) = hex::decode(hash_hex) {
+                            if bytes.len() == 32 {
+                                let mut hash = [0u8; 32];
+                                hash.copy_from_slice(&bytes);
+                                revoked.insert(hash);
+                            }
+                        }
+                    }
+                }
+            }
+            let scoring_events =
+                lafiya_watchdog::backtest::convert_events(&watchdog_events, &revoked);
+            let profiles = lafiya_watchdog::backtest::read_profiles(profiles.as_deref())?;
+            let labels = lafiya_watchdog::backtest::read_labels(&labels)?;
+            let report = lafiya_watchdog::backtest::backtest(
+                &scoring_events,
+                &profiles,
+                &labels,
+                &cfg.fraud_scoring.thresholds.to_scoring_config(),
+            );
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Command::Run { start_ledger } => {
             // Resume from persisted cursor so a kill -9 restart neither
             // re-alerts nor loses in-flight windows.
             let mut next = match start_ledger {
                 Some(l) => l,
-                None => engine
-                    .resume_ledger()
-                    .unwrap_or(rpc.latest_ledger()?),
+                None => engine.resume_ledger().unwrap_or(rpc.latest_ledger()?),
             };
             let mut health = HealthMonitor::default();
             let stop = Arc::new(AtomicBool::new(false));

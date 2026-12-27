@@ -1,4 +1,4 @@
-//! Reserved cryptographic algorithm identifiers (ADR-0019).
+//! Reserved cryptographic algorithm identifiers (ADR-0034).
 //!
 //! One byte per algorithm, in three namespaces. These are identifiers only:
 //! nothing in the current wire formats carries them yet, and only the
@@ -54,7 +54,7 @@ pub mod sig {
 pub mod kdf {
     /// Implied by the enclosing format version.
     pub const IMPLIED: u8 = 0x00;
-    /// HKDF-SHA256 (RFC 5869). Active: salt derivation (ADR-0018).
+    /// HKDF-SHA256 (RFC 5869). Active: salt derivation (ADR-0029).
     pub const HKDF_SHA256: u8 = 0x01;
 }
 

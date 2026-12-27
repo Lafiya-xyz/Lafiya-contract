@@ -304,6 +304,42 @@ This calls the new contract's `import_attestations()` function with the snapshot
 - If the new admin is compromised before import is sealed, attestations could be fabricated
 - Long-term verifiers need to understand when the cutover happened and trust the new contract accordingly
 
+## Resumable Chunked Migration Framework
+
+Re-genesis is not the only way state changes shape. In-place schema migrations that rewrite many persistent entries (attestations, periods, bitmaps) cannot fit in a single transaction, and a half-applied migration with no resume marker leaves the contract in a mixed schema. `crates/lafiya-contract-common/src/migration.rs` therefore provides a generic, versioned, resumable migration framework that complements the re-genesis procedure above.
+
+### Migration State
+
+Progress is tracked in instance storage:
+
+```rust
+#[contracttype]
+pub struct MigrationState {
+    pub from: u32,    // schema version being migrated away from
+    pub to: u32,      // schema version being migrated to
+    pub cursor: u32,  // number of entries already processed
+    pub done: bool,   // true once the migration has fully completed
+}
+```
+
+A migration is started by recording `MigrationState { from, to, cursor: 0, done: false }`. The cursor is the only resume marker: if a call runs out of budget or the transaction fails, the next call continues from the last committed cursor, so no entry is processed twice and no entry is skipped.
+
+### Advancing the Migration
+
+`migrate_step(limit)` processes at most `limit` entries starting at `cursor`, persists the updated cursor, and sets `done = true` when the final entry is processed. Callers repeat `migrate_step` until `done` is true; the number of calls depends on the entry count and the chosen limit, not on a single transaction's budget.
+
+### Write-Blocking Guard
+
+While a `MigrationState` is in progress (`done == false`), state-changing entrypoints are blocked by reusing the pausable guard, so no new writes can land in a half-migrated schema. Read-only entrypoints remain available throughout, and they must return data that is consistent with the migration cursor: entries below the cursor are already in the new shape, entries at or above it are still in the old shape, and readers must not observe a partially rewritten entry.
+
+### Dry Run
+
+`dry_run` returns a view of the pending migration without mutating state: the number of entries to process and the estimated number of `migrate_step` calls required for a given limit. This lets operators size `limit`, estimate the number of transactions, and confirm the migration is safe before starting it.
+
+### Relationship to Re-Genesis
+
+The chunked framework handles in-place schema evolution on a live deployment. Re-genesis (Phases 1–5 above) remains the procedure for abandoning a deployment entirely; the snapshot export/import tooling can use the same cursor-based iteration to page through state without loading it all into one transaction.
+
 ## Follow-up
 
 1. Implement `import_attestations()` and `seal_import()` in both registries
@@ -313,6 +349,7 @@ This calls the new contract's `import_attestations()` function with the snapshot
 5. Plan historical audit: keep old contract read-only for verification
 6. Implement monitoring dashboard: track dual-contract period, attestation divergence
 7. Prepare communication plan for stakeholders (CHWs, health authorities, verifiers)
+8. Wire per-contract `migrate()` implementations onto `migrate_step(limit)` and expose `dry_run` in the CLI
 
 ## References
 

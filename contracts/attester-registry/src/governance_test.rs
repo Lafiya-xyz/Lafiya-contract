@@ -350,6 +350,7 @@ fn slash_executes_only_after_quorum_and_challenge_window() {
     assert!(f.client.try_execute_slash(&case_id).is_err());
     advance(&f.env, 1);
     f.client.execute_slash(&case_id);
+    f.client.sweep_slashed();
 
     assert_eq!(f.token.balance(&f.recipient), 1_500);
     let info = f.client.get_bond(&f.attester).unwrap();
@@ -411,20 +412,6 @@ fn appeal_freezes_case_and_rejection_unlocks_bond() {
 }
 
 #[test]
-fn upheld_appeal_is_executable_immediately() {
-    let f = bond_setup(2);
-    f.client.post_bond(&f.attester, &MIN_BOND);
-    let case_id = f
-        .client
-        .propose_slash(&f.admin, &f.attester, &MIN_BOND, &evidence(&f.env));
-    f.client.approve_slash(&f.guardian, &case_id);
-    f.client.appeal_slash(&case_id);
-    f.client.resolve_appeal(&case_id, &true);
-    f.client.execute_slash(&case_id);
-    assert_eq!(f.token.balance(&f.recipient), MIN_BOND);
-}
-
-#[test]
 fn appeal_is_rejected_after_window_closes() {
     let f = bond_setup(2);
     f.client.post_bond(&f.attester, &MIN_BOND);
@@ -475,6 +462,7 @@ fn rotation_moves_bond_and_open_cases_to_successor() {
     advance(&f.env, 2 * WINDOW);
     f.client.resolve_appeal(&case_id, &true);
     f.client.execute_slash(&case_id);
+    f.client.sweep_slashed();
     assert_eq!(f.token.balance(&f.recipient), MIN_BOND);
     assert_eq!(f.client.get_bond(&successor).unwrap().amount, 0);
 }
@@ -672,5 +660,110 @@ fn try_promote_refuses_flagged_attester() {
     assert_eq!(
         client.get_probation_state(&attester),
         ProbationState::Flagged
+    );
+}
+
+// ── Challenge window and accounting (#828) ──
+
+/// Check the per-attester identity and return (bonded, pending, slashed, deposited).
+fn accounts(f: &BondFixture, attester: &Address) -> (i128, i128, i128, i128) {
+    assert!(f.client.check_bond_accounting(attester));
+    let violations = f.client.check_invariants().violations;
+    assert!(!violations.contains(Symbol::new(&f.env, "bond_accounting_drift")));
+    let a = f.client.get_bond_accounting(attester);
+    assert_eq!(a.bonded + a.pending_slash + a.slashed, a.deposited);
+    (a.bonded, a.pending_slash, a.slashed, a.deposited)
+}
+
+#[test]
+fn upheld_appeal_waits_for_the_window_to_end() {
+    let f = bond_setup(1);
+    f.client.post_bond(&f.attester, &MIN_BOND);
+    let case_id = f
+        .client
+        .propose_slash(&f.admin, &f.attester, &MIN_BOND, &evidence(&f.env));
+    f.client.appeal_slash(&case_id);
+
+    // An open appeal blocks execution even after the window has ended.
+    advance(&f.env, WINDOW);
+    assert_eq!(
+        f.client.try_execute_slash(&case_id),
+        Err(Ok(Error::SlashCaseWrongState))
+    );
+    f.client.resolve_appeal(&case_id, &true);
+    f.client.execute_slash(&case_id);
+    assert_eq!(accounts(&f, &f.attester), (0, 0, MIN_BOND, MIN_BOND));
+
+    // Upheld early: still not executable until the window ends.
+    f.client.post_bond(&f.attester, &MIN_BOND);
+    let case_id = f
+        .client
+        .propose_slash(&f.admin, &f.attester, &MIN_BOND, &evidence(&f.env));
+    f.client.appeal_slash(&case_id);
+    f.client.resolve_appeal(&case_id, &true);
+    advance(&f.env, WINDOW - 1);
+    assert_eq!(
+        f.client.try_execute_slash(&case_id),
+        Err(Ok(Error::ChallengeWindowOpen))
+    );
+    advance(&f.env, 1);
+    f.client.execute_slash(&case_id);
+    assert_eq!(
+        accounts(&f, &f.attester),
+        (0, 0, 2 * MIN_BOND, 2 * MIN_BOND)
+    );
+}
+
+#[test]
+fn accounting_identity_holds_through_every_transition() {
+    let f = bond_setup(1);
+    assert_eq!(accounts(&f, &f.attester), (0, 0, 0, 0));
+    f.client.post_bond(&f.attester, &3_000);
+    assert_eq!(accounts(&f, &f.attester), (3_000, 0, 0, 3_000));
+
+    let propose = |amount: i128| {
+        f.client
+            .propose_slash(&f.admin, &f.attester, &amount, &evidence(&f.env))
+    };
+    let executed = propose(1_000);
+    let appealed = propose(500);
+    let cancelled = propose(200);
+    assert_eq!(accounts(&f, &f.attester), (1_300, 1_700, 0, 3_000));
+
+    // A successful appeal and an admin cancellation both return the funds.
+    f.client.appeal_slash(&appealed);
+    f.client.resolve_appeal(&appealed, &false);
+    f.client.cancel_slash(&cancelled);
+    assert!(f.client.try_execute_slash(&appealed).is_err());
+    assert_eq!(accounts(&f, &f.attester), (2_000, 1_000, 0, 3_000));
+
+    // Rotation moves the history, including the pending slash.
+    let successor = Address::generate(&f.env);
+    f.client.rotate_attester(&f.attester, &successor);
+    assert_eq!(accounts(&f, &f.attester), (0, 0, 0, 0));
+    assert_eq!(accounts(&f, &successor), (2_000, 1_000, 0, 3_000));
+
+    advance(&f.env, WINDOW);
+    f.client.execute_slash(&executed);
+    assert_eq!(accounts(&f, &successor), (2_000, 0, 1_000, 3_000));
+    f.client.sweep_slashed();
+    assert_eq!(accounts(&f, &successor), (2_000, 0, 1_000, 3_000));
+
+    f.client.request_bond_withdrawal(&successor);
+    advance(&f.env, 3 * DAY);
+    f.client.withdraw_bond(&successor);
+    assert_eq!(accounts(&f, &successor), (0, 0, 1_000, 1_000));
+}
+
+#[test]
+fn bond_token_cannot_change_while_funds_are_escrowed() {
+    let f = bond_setup(1);
+    f.client.post_bond(&f.attester, &MIN_BOND);
+    let other = Address::generate(&f.env);
+    let recipient = Address::generate(&f.env);
+    assert_eq!(
+        f.client
+            .try_set_bond_config(&other, &MIN_BOND, &WINDOW, &1, &(3 * DAY), &recipient),
+        Err(Ok(Error::InvalidBondConfig))
     );
 }

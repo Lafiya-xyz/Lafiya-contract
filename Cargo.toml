@@ -6,6 +6,7 @@ members = [
     "contracts/facility-registry",
     "contracts/attestation-registry",
     "contracts/incentive-pool",
+    "contracts/router",
     "crates/lafiya-config",
     "crates/lafiya-interfaces",
     "crates/lafiya-cli",
@@ -53,6 +54,7 @@ qrcode = "0.14"
 image = { version = "0.25", default-features = false, features = ["png"] }
 base64 = "0.22"
 sha2 = "0.10"
+hmac = "0.12"
 hex = "0.4"
 rand = "0.8"
 axum = "0.7"

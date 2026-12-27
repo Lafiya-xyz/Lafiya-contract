@@ -24,6 +24,11 @@
 /// per-transaction footprint limit regardless of what the caller passes.
 pub const MAX_STEP_ITEMS: u32 = 25;
 
+/// Storage key under which the generic migration state is persisted in
+/// instance storage. Contracts that adopt the generic framework write
+/// [`MigrationState`] here so a half-done migration can always be resumed.
+pub const MIGRATION_STATE_KEY: &str = "MigrationState";
+
 /// Storage schema version. Bumped whenever a stored `#[contracttype]` layout
 /// or a key's durability class changes. Issue #712 relocates cold keys from
 /// instance to persistent storage, so the version moves from 1 to 2.
@@ -137,7 +142,110 @@ impl Migration {
     }
 }
 
+/// Persisted state of a generic, versioned storage migration.
+///
+/// `from`/`to` record the schema versions being migrated between, `cursor`
+/// is the index of the next entry to rewrite, and `done` flips once the
+/// cursor reaches the entry count. The struct is `#[contracttype]` so it can
+/// be stored directly in instance storage under [`MIGRATION_STATE_KEY`].
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MigrationState {
+    pub from: u32,
+    pub to: u32,
+    pub cursor: u32,
+    pub done: bool,
+}
+
+impl MigrationState {
+    /// Fresh, not-yet-started state for a `from -> to` migration.
+    pub const fn new(from: u32, to: u32) -> Self {
+        Self {
+            from,
+            to,
+            cursor: 0,
+            done: false,
+        }
+    }
+
+    /// True while the migration has started and not yet finished.
+    pub fn in_progress(&self) -> bool {
+        !self.done
+    }
+
+    /// Advance the cursor by up to `limit` entries (clamped to
+    /// [`MAX_STEP_ITEMS`]) out of `total`, marking the migration done once
+    /// every entry has been visited. Returns the number of entries advanced.
+    pub fn advance(&mut self, limit: u32, total: u32) -> u32 {
+        if self.done {
+            return 0;
+        }
+        let end = self
+            .cursor
+            .saturating_add(limit.min(MAX_STEP_ITEMS))
+            .min(total);
+        let moved = end.saturating_sub(self.cursor);
+        self.cursor = end;
+        if self.cursor >= total {
+            self.done = true;
+        }
+        moved
+    }
+}
+
+/// Read-only preview of a migration, used by `dry_run` entrypoints.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DryRun {
+    /// Number of persistent entries the migration will rewrite.
+    pub entry_count: u32,
+    /// Number of `migrate_step` calls needed at [`MAX_STEP_ITEMS`] per call.
+    pub estimated_steps: u32,
+}
+
+impl DryRun {
+    /// Build a dry-run view for `entry_count` entries.
+    pub fn new(entry_count: u32) -> Self {
+        let estimated_steps = if entry_count == 0 {
+            0
+        } else {
+            entry_count.div_ceil(MAX_STEP_ITEMS)
+        };
+        Self {
+            entry_count,
+            estimated_steps,
+        }
+    }
+}
+
+/// Guard used by state-changing entrypoints: returns `true` when a migration
+/// is in progress and writes must be rejected. Reads never consult this, so
+/// they stay available (and consistent via dual-read routing) mid-migration.
+pub fn writes_blocked(state: &MigrationState) -> bool {
+    state.in_progress()
+}
+
+/// Advance a persisted [`MigrationState`] by up to `limit` entries, calling
+/// `apply(index)` for each entry visited. Returns the number of entries
+/// advanced. A finished migration is a no-op returning `0`.
+pub fn migrate_step<F: FnMut(u32)>(
+    state: &mut MigrationState,
+    total: u32,
+    limit: u32,
+    mut apply: F,
+) -> u32 {
+    if state.done {
+        return 0;
+    }
+    let start = state.cursor;
+    let moved = state.advance(limit, total);
+    for index in start..start + moved {
+        apply(index);
+    }
+    moved
+}
+
 /// Dual-read routing for a layout rewrite that keys single-asset state by
+=======
 /// asset (e.g. `TotalDeposited` -> `TotalDeposited(asset)`).
 ///
 /// The old layout holds one value per logical item; the new layout holds one
@@ -504,5 +612,78 @@ mod tests {
         assert_eq!(r.phase(), Phase::Complete);
         assert!(r.is_ready_to_finish());
         assert!(!r.is_paused_for_writes());
+    }
+
+    #[test]
+    fn generic_migration_state_advances_and_blocks_writes() {
+        let mut state = MigrationState::new(2, 3);
+        assert!(state.in_progress());
+        assert!(writes_blocked(&state));
+        assert_eq!(state.advance(MAX_STEP_ITEMS, 60), MAX_STEP_ITEMS);
+        assert_eq!(state.cursor, MAX_STEP_ITEMS);
+        assert!(!state.done);
+        // Clamped regardless of the requested limit.
+        assert_eq!(state.advance(u32::MAX, 60), MAX_STEP_ITEMS);
+        while !state.done {
+            state.advance(MAX_STEP_ITEMS, 60);
+        }
+        assert_eq!(state.cursor, 60);
+        assert!(!writes_blocked(&state));
+        // Advancing a finished migration is a no-op.
+        assert_eq!(state.advance(MAX_STEP_ITEMS, 60), 0);
+    }
+
+    #[test]
+    fn dry_run_reports_entry_count_and_estimated_steps() {
+        assert_eq!(DryRun::new(0), DryRun { entry_count: 0, estimated_steps: 0 });
+        assert_eq!(DryRun::new(1).estimated_steps, 1);
+        assert_eq!(DryRun::new(MAX_STEP_ITEMS).estimated_steps, 1);
+        assert_eq!(DryRun::new(MAX_STEP_ITEMS + 1).estimated_steps, 2);
+        let view = DryRun::new(10_000);
+        assert_eq!(view.entry_count, 10_000);
+        assert_eq!(view.estimated_steps, 10_000u32.div_ceil(MAX_STEP_ITEMS));
+    }
+
+    #[test]
+    fn sample_migration_of_10k_entries_completes_over_several_calls() {
+        const TOTAL: u32 = 10_000;
+        // Old layout: `v`; new layout: `v * 2 + 1`.
+        let mut store: BTreeMap<u32, u64> = (0..TOTAL).map(|i| (i, u64::from(i))).collect();
+        let mut state = MigrationState::new(2, 3);
+        let dry_run = DryRun::new(TOTAL);
+        assert_eq!(dry_run.entry_count, TOTAL);
+
+        let mut calls = 0u32;
+        let mut migrated = 0u32;
+        while !state.done {
+            assert!(writes_blocked(&state));
+            let before = state.cursor;
+            let moved = migrate_step(&mut state, TOTAL, MAX_STEP_ITEMS, |i| {
+                let v = store.get(&i).copied().unwrap();
+                store.insert(i, transform(v));
+            });
+            assert_eq!(moved, state.cursor - before);
+            migrated += moved;
+            calls += 1;
+            // Reads stay consistent mid-migration: every entry is readable
+            // and already-migrated entries carry the new layout.
+            for i in 0..TOTAL {
+                let v = store.get(&i).copied().unwrap();
+                if i < state.cursor {
+                    assert_eq!(v, transform(u64::from(i)));
+                } else {
+                    assert_eq!(v, u64::from(i));
+                }
+            }
+        }
+        assert_eq!(migrated, TOTAL);
+        assert_eq!(calls, dry_run.estimated_steps);
+        assert!(calls > 1);
+        assert!(!writes_blocked(&state));
+        for i in 0..TOTAL {
+            assert_eq!(store.get(&i).copied().unwrap(), transform(u64::from(i)));
+        }
+        // Further steps are no-ops once done.
+        assert_eq!(migrate_step(&mut state, TOTAL, MAX_STEP_ITEMS, |_| panic!()), 0);
     }
 }

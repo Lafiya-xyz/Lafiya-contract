@@ -19,7 +19,7 @@ use anyhow::Context;
 use clap::Parser;
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::token::StellarAssetClient;
-use soroban_sdk::{vec, Address, Bytes, BytesN, Env, IntoVal, Symbol, Val, Vec};
+use soroban_sdk::{vec, Address, Bytes, BytesN, Env, IntoVal, Map, Symbol, Val, Vec};
 
 /// Number of attesters enrolled before measuring the "loaded" scenarios.
 const LOADED_ATTESTERS: u32 = 50;
@@ -33,6 +33,19 @@ const MAX_HISTORY: u32 = 50;
 /// Number of attestations recorded inside the rate-limit window before the
 /// worst-case rate-limited paths are measured.
 const RATE_WINDOW_FILL: u32 = 20;
+
+/// Maximum number of signers the multisig account accepts (`MAX_SIGNERS`).
+/// The signature-aggregation budget is measured at this worst-case size.
+const MAX_SIGNERS: u32 = 16;
+
+/// Signer-set compositions measured at `MAX_SIGNERS`: (label, passkey count).
+/// `None` means every signer is a passkey; `Some(n)` means `n` passkeys and
+/// the rest ed25519 keys.
+const AUTH_MIXES: &[(&str, Option<u32>)] = &[
+    ("all_ed25519", Some(0)),
+    ("mixed", Some(MAX_SIGNERS / 2)),
+    ("all_passkey", None),
+];
 
 #[derive(Parser, Debug)]
 #[command(
@@ -280,6 +293,87 @@ fn session_invalidation(env: &Env, registry: &Address, admin: &Address, report: 
         "suspend_attester",
         vec![env, admin.into_val(env), owner.into_val(env)],
     );
+}
+
+/// Measure `batch_attest` up to `MAX_BATCH_SIZE`, at its worst case (distinct
+/// attesters, rate limit on, every record linked to a previous version) and for
+/// a single attester. See "Attestation batch size" in `docs/benchmarks.md`.
+fn attestation_registry_batch(dir: &Path, report: &mut Report) -> anyhow::Result<()> {
+    let attesters = std::fs::read(dir.join("attester_registry.wasm"))?;
+    let wasm = std::fs::read(dir.join("attestation_registry.wasm"))?;
+    for worst_case in [false, true] {
+        for size in [1u8, 2, 4, 8] {
+            let shape = if worst_case { "worst_case" } else { "single_attester" };
+            let key = format!("attestation-registry/batch_attest_{shape}_n{size}");
+            let env = new_env();
+            let admin = Address::generate(&env);
+            let allowlist = deploy(&env, &attesters, vec![&env, admin.into_val(&env)]);
+            let registry = deploy(
+                &env,
+                &wasm,
+                vec![&env, admin.into_val(&env), allowlist.into_val(&env)],
+            );
+            grant_registrar(&env, &allowlist, &admin);
+            if worst_case {
+                let limit = vec![&env, 1_000u32.into_val(&env), 1_000u32.into_val(&env)];
+                report.setup(&env, &key, &[(&registry, "set_attestation_rate_limit", limit)]);
+            }
+
+            let mut attester = Address::generate(&env);
+            let mut requests: Vec<Val> = Vec::new(&env);
+            for i in 0..size {
+                if i == 0 || worst_case {
+                    attester = Address::generate(&env);
+                    let enrol = vec![&env, admin.into_val(&env), attester.into_val(&env)];
+                    report.setup(&env, &key, &[(&allowlist, "add_attester", enrol)]);
+                }
+                let patient = Address::generate(&env);
+                let consent = |record: &BytesN<32>| {
+                    vec![
+                        &env,
+                        patient.into_val(&env),
+                        attester.into_val(&env),
+                        record.into_val(&env),
+                        1_000_000u64.into_val(&env),
+                    ]
+                };
+                let record = BytesN::from_array(&env, &[i + 1; 32]);
+                let mut previous: Val = ().into_val(&env);
+                if worst_case {
+                    let linked = BytesN::from_array(&env, &[i + 101; 32]);
+                    let attest = vec![
+                        &env,
+                        attester.into_val(&env),
+                        patient.into_val(&env),
+                        linked.into_val(&env),
+                    ];
+                    report.setup(
+                        &env,
+                        &key,
+                        &[
+                            (&registry, "consent_attestation", consent(&linked)),
+                            (&registry, "attest", attest),
+                        ],
+                    );
+                    previous = linked.into_val(&env);
+                }
+                report.setup(
+                    &env,
+                    &key,
+                    &[(&registry, "consent_attestation", consent(&record))],
+                );
+                let mut request: Map<Symbol, Val> = Map::new(&env);
+                request.set(Symbol::new(&env, "attester"), attester.into_val(&env));
+                request.set(Symbol::new(&env, "patient"), patient.into_val(&env));
+                request.set(Symbol::new(&env, "record_hash"), record.into_val(&env));
+                request.set(Symbol::new(&env, "previous_record_hash"), previous);
+                requests.push_back(request.into_val(&env));
+            }
+            let args = vec![&env, requests.into_val(&env)];
+            report.measure(&env, &key, &registry, "batch_attest", args);
+        }
+    }
+    Ok(())
 }
 
 fn attestation_registry(dir: &Path, report: &mut Report) -> anyhow::Result<()> {
@@ -602,6 +696,64 @@ fn attestation_registry_worst_case(dir: &Path, report: &mut Report) -> anyhow::R
         "is_verified",
         vec![&env, record.into_val(&env)],
     );
+    Ok(())
+}
+
+/// Worst-case signature aggregation at `MAX_SIGNERS`: measure `__check_auth`
+/// for all-ed25519, mixed and all-passkey signer sets, each combined with the
+/// heaviest registry admin call so the per-transaction instruction budget can
+/// be derived from the sum of the two.
+fn multisig_account_auth_budget(dir: &Path, report: &mut Report) -> anyhow::Result<()> {
+    let wasm = load(dir, report, "multisig-account")?;
+    let attesters = std::fs::read(dir.join("attester_registry.wasm"))?;
+
+    for &(label, passkeys) in AUTH_MIXES {
+        let passkey_count = passkeys.unwrap_or(MAX_SIGNERS).min(MAX_SIGNERS);
+        let key = format!(
+            "multisig-account/auth_budget/signers={MAX_SIGNERS}/passkeys={passkey_count}/{label}"
+        );
+        let env = new_env();
+        let mut signer_vals: Vec<Val> = Vec::new(&env);
+        for i in 0..MAX_SIGNERS {
+            let passkey = i < passkey_count;
+            signer_vals.push_back(signer_key(&env, passkey, (i as u8) + 1));
+        }
+        let account = deploy(
+            &env,
+            &wasm,
+            vec![&env, signer_vals.into_val(&env), MAX_SIGNERS.into_val(&env)],
+        );
+        let payload = client_data(&env, AUTH_CLIENT_DATA_LENS[0]);
+        let auth_args = vec![&env, payload, signer_vals.into_val(&env)];
+        report.measure(&env, &key, &account, "__check_auth", auth_args);
+    }
+
+    // Heaviest registry admin call, measured on its own so the worst-case
+    // transaction cost is the sum of this and the `__check_auth` metrics.
+    let env = new_env();
+    let admin = Address::generate(&env);
+    let registry = deploy(&env, &attesters, vec![&env, admin.into_val(&env)]);
+    grant_registrar(&env, &registry, &admin);
+    let fill: std::vec::Vec<(&Address, &str, Vec<Val>)> = (1..LOADED_ATTESTERS)
+        .map(|_| {
+            let args = vec![
+                &env,
+                admin.into_val(&env),
+                Address::generate(&env).into_val(&env),
+            ];
+            (&registry, "add_attester", args)
+        })
+        .collect();
+    if report.setup(&env, "multisig-account/auth_budget/registry_admin", &fill) {
+        let next = Address::generate(&env);
+        report.measure(
+            &env,
+            "multisig-account/auth_budget/registry_admin",
+            &registry,
+            "add_attester",
+            vec![&env, admin.into_val(&env), next.into_val(&env)],
+        );
+    }
     Ok(())
 }
 
@@ -1055,9 +1207,11 @@ fn main() -> anyhow::Result<()> {
             attestation_registry_worst_case,
         ),
         ("multisig-account", multisig_account),
+        ("multisig-account-auth-budget", multisig_account_auth_budget),
         ("incentive-pool", incentive_pool),
         ("attester-registry-populated", attester_registry_populated),
         ("attester-registry-growth", attester_registry_growth),
+        ("attestation-registry-batch", attestation_registry_batch),
         ("attestation-registry-populated", attestation_registry_populated),
         ("attestation-registry-growth", attestation_registry_growth),
         ("multisig-account-populated", multisig_account_populated),
