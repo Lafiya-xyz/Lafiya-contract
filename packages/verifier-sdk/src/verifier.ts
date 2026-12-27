@@ -27,6 +27,8 @@ export interface StalenessPolicy {
   defaultMaxSeconds: number;
   /** Per-risk-class overrides, e.g. `{ emergency: 604800, routine: 86400 }`. */
   byRiskClass?: Record<string, number>;
+  /** Maximum age of an online cached verdict, in seconds; defaults to 60. */
+  onlineMaxStalenessSeconds?: number;
   /**
    * `"fail"`: a stale snapshot yields `unavailable` whatever it says.
    * `"warn"`: negative verdicts are still reported (they err on the safe
@@ -35,8 +37,12 @@ export interface StalenessPolicy {
   onStale: "fail" | "warn";
 }
 
-/** One day, hard-fail: the default for snapshot-backed readers. */
-export const DEFAULT_STALENESS: StalenessPolicy = { defaultMaxSeconds: 86_400, onStale: "fail" };
+/** One day offline, 60 seconds online: the default freshness policy. */
+export const DEFAULT_STALENESS: StalenessPolicy = {
+  defaultMaxSeconds: 86_400,
+  onlineMaxStalenessSeconds: 60,
+  onStale: "fail",
+};
 
 export interface VerifierOptions {
   /** Network this verifier accepts cards for, e.g. `"testnet"`. */
@@ -74,6 +80,10 @@ export interface VerificationResult {
   verdict: Verdict;
   /** Every problem found (highest precedence first); `[verified]` on success. */
   reasons: Reason[];
+  /** Ledger the result was read from, or `null` when the source has none. */
+  asOfLedger: number | null;
+  /** True when the snapshot exceeds its configured age limit. */
+  stale: boolean;
   payload?: QrPayload;
   attestation?: OnChainAttestation & { attestedAt: Date };
   attester?: { address: string; status: "active" | "suspended" | "removed"; region?: string };
@@ -126,6 +136,19 @@ export interface VerificationResult {
   staleAsOf?: Date;
 }
 
+export interface VerifierStreamEvent {
+  kind: string;
+  recordHash?: string;
+  contractId?: string;
+}
+
+interface CachedVerdict {
+  result: VerificationResult;
+  cachedAt: number;
+  snapshotAt?: number;
+  snapshotLedger?: number;
+}
+
 const DAY_SECONDS = 86_400n;
 
 /** Map a federation failure onto the shared verdict vocabulary. */
@@ -165,27 +188,18 @@ function facilityTrustReason(
   const deactivatedAt = facility.deactivatedAt;
   // A deactivation without a reason/timestamp is treated conservatively as
   // untrusted for all attestations.
-  if (reason === undefined || deactivatedAt === undefined) {
+  if (reason == null || deactivatedAt == null) {
     return {
       code: "facility_untrusted",
       message: `facility ${facility.facilityId} is deactivated`,
     };
   }
-  if (reason === "fraud") {
-    // Fraud taints every attestation from the deactivation timestamp onward.
-    if (attestedAt >= deactivatedAt) {
-      return {
-        code: "facility_untrusted",
-        message: `facility ${facility.facilityId} was deactivated for fraud at ${deactivatedAt}`,
-      };
-    }
-    return null;
-  }
-  // closed / licence_lapsed: attestations made before deactivation stay valid.
-  if (attestedAt >= deactivatedAt) {
+  // Mirrors the Rust model: only fraud taints attestations, and only those
+  // made at or before the deactivation. The contract refuses later ones.
+  if (reason === "fraud" && attestedAt <= deactivatedAt) {
     return {
       code: "facility_untrusted",
-      message: `facility ${facility.facilityId} was deactivated (${reason}) at ${deactivatedAt}`,
+      message: `facility ${facility.facilityId} was deactivated for fraud at ${deactivatedAt}`,
     };
   }
   return null;
@@ -194,10 +208,40 @@ function facilityTrustReason(
 export class LafiyaVerifier {
   private readonly chain: ChainReader;
   private readonly now: () => Date;
+  private readonly verdictCache = new Map<string, CachedVerdict>();
+  private readonly invalidationVersions = new Map<string, number>();
 
   constructor(private readonly options: VerifierOptions) {
     this.chain = options.chain ?? new BindingsChainReader();
     this.now = options.now ?? (() => new Date());
+  }
+
+  /** Remove a cached verdict, optionally restricted to its registry contract. */
+  invalidateVerdict(recordHash: string, contractId?: string): void {
+    this.invalidationVersions.set(
+      recordHash,
+      (this.invalidationVersions.get(recordHash) ?? 0) + 1,
+    );
+    for (const [key, cached] of this.verdictCache) {
+      if (
+        cached.result.payload?.recordHash === recordHash &&
+        (contractId === undefined || cached.result.payload.contractId === contractId)
+      ) {
+        this.verdictCache.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Consume an events-package stream and evict verdicts on revocation events.
+   * The returned promise rejects if the stream fails.
+   */
+  async watchRevocations(events: AsyncIterable<VerifierStreamEvent>): Promise<void> {
+    for await (const event of events) {
+      if (event.kind === "AttestationRevoked" && event.recordHash !== undefined) {
+        this.invalidateVerdict(event.recordHash, event.contractId);
+      }
+    }
   }
 
   /** Verify a scanned QR payload. Never throws: failures are verdicts. */
@@ -212,7 +256,14 @@ export class LafiyaVerifier {
     const age = snapshotAt === undefined ? 0 : Math.floor(checkedAt.getTime() / 1000) - snapshotAt;
     // A snapshot dated in the future is as untrustworthy as an old one.
     const stale = snapshotAt !== undefined && (age > maxSeconds || age < 0);
-    const done = (extra: Partial<VerificationResult> = {}): VerificationResult => {
+    let asOfLedger = this.chain.source === "offline" ? this.chain.snapshotLedger ?? null : null;
+    let cacheKey: string | undefined;
+    let cacheRecordHash: string | undefined;
+    let cacheRevision = 0;
+    const done = (
+      extra: Partial<VerificationResult> = {},
+      cacheable = false,
+    ): VerificationResult => {
       if (stale && (policy.onStale === "fail" || verdictOf(reasons) === "verified")) {
         reasons.push({
           code: "unavailable",
@@ -223,7 +274,7 @@ export class LafiyaVerifier {
         (a, b) => VERDICTS.indexOf(a.code) - VERDICTS.indexOf(b.code),
       );
       const verdict = verdictOf(reasons);
-      return {
+      const result: VerificationResult = {
         verdict,
         reasons:
           verdict === "verified"
@@ -231,9 +282,29 @@ export class LafiyaVerifier {
             : ordered,
         checkedAt,
         source: this.chain.source,
-        ...(snapshotAt !== undefined ? { staleAsOf: new Date(snapshotAt * 1000) } : {}),
         ...extra,
+        asOfLedger,
+        stale,
+        ...(snapshotAt !== undefined ? { staleAsOf: new Date(snapshotAt * 1000) } : {}),
       };
+      if (
+        cacheable &&
+        cacheKey &&
+        cacheRecordHash &&
+        !stale &&
+        asOfLedger !== null &&
+        (this.invalidationVersions.get(cacheRecordHash) ?? 0) === cacheRevision
+      ) {
+        this.verdictCache.set(cacheKey, {
+          result,
+          cachedAt: checkedAt.getTime(),
+          ...(snapshotAt !== undefined ? { snapshotAt } : {}),
+          ...(asOfLedger !== null && this.chain.source === "offline"
+            ? { snapshotLedger: asOfLedger }
+            : {}),
+        });
+      }
+      return result;
     };
 
     // 1. Parse, and check the claimed network/contract against trust anchors.
@@ -297,6 +368,45 @@ export class LafiyaVerifier {
           message: "disclosed fields do not hash to the card's record hash",
         });
         return done({ payload });
+      }
+    }
+
+    cacheKey = JSON.stringify([payload.recordHash, trust.attestationRegistry]);
+    cacheRecordHash = payload.recordHash;
+    cacheRevision = this.invalidationVersions.get(payload.recordHash) ?? 0;
+
+    if (this.chain.source === "rpc" && this.chain.getLatestLedger) {
+      try {
+        asOfLedger = await this.chain.getLatestLedger(trust);
+      } catch (err) {
+        const transportError = classifyError(err);
+        reasons.push({
+          code: "unavailable",
+          message: `ledger freshness read failed (${transportError.kind}): ${transportError.message}`,
+        });
+        return done({ payload, transportError });
+      }
+    }
+
+    const cached = this.verdictCache.get(cacheKey);
+    if (cached && !stale && cached.result.source === this.chain.source) {
+      const onlineMaxAgeMs = (policy.onlineMaxStalenessSeconds ?? 60) * 1000;
+      const cacheAgeMs = checkedAt.getTime() - cached.cachedAt;
+      const fresh =
+        this.chain.source === "offline"
+          ? cached.snapshotAt === snapshotAt && cached.snapshotLedger === asOfLedger
+          : cacheAgeMs >= 0 &&
+            cacheAgeMs <= onlineMaxAgeMs &&
+            (asOfLedger === null ||
+              cached.result.asOfLedger === null ||
+              asOfLedger >= cached.result.asOfLedger);
+      if (fresh) {
+        return {
+          ...cached.result,
+          checkedAt,
+          reasons: [...cached.result.reasons],
+          stale: false,
+        };
       }
     }
 
@@ -380,7 +490,7 @@ export class LafiyaVerifier {
           ? { code: "revoked", message: "the attestation was revoked" }
           : { code: "not_found", message: "no attestation for this record" },
       );
-      return done({ payload, ...(statusListResult ? { statusList: statusListResult } : {}) });
+      return done({ payload, ...(statusListResult ? { statusList: statusListResult } : {}) }, true);
     }
 
     // Status-list revocation is authoritative for bulk revocation; a revoked
@@ -446,7 +556,7 @@ export class LafiyaVerifier {
     if (quorum && !quorum.satisfied) {
       reasons.push({
         code: "quorum_not_met",
-        message: `record requires ${quorum.required} distinct attesters, has ${quorum.distinctAttesters}`,
+        message: `record requires ${quorum.required} distinct attesters, has ${quorum.count}`,
       });
     }
 
@@ -454,7 +564,8 @@ export class LafiyaVerifier {
     if (disputed) {
       reasons.push({
         code: "disputed",
-        message: "the patient has flagged this record as disputed",
+        message:
+          "the patient disputed this record; do not rely on it until a health worker reviews and resolves the concern",
       });
     }
 
@@ -485,7 +596,7 @@ export class LafiyaVerifier {
       ...(quorum
         ? {
             quorum: {
-              distinctAttesters: quorum.distinctAttesters,
+              distinctAttesters: quorum.count,
               required: quorum.required,
               satisfied: quorum.satisfied,
             },
@@ -493,6 +604,6 @@ export class LafiyaVerifier {
         : {}),
       ...(disputed ? { disputed: true } : {}),
       ...(statusListResult ? { statusList: statusListResult } : {}),
-    });
+    }, true);
   }
 }

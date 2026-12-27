@@ -363,5 +363,5 @@ To verify:
 ## References
 
 - [ADR-0001: Record Commitment](./adr/0001-record-commitment.md)
-- [ADR-0008: LRC-1 Canonicalization](./adr/0008-lrc1-canonicalization.md)
+- [ADR-0008: LRC-1 Canonicalization](./docs/adr/0008-record-commitment-canonicalization.md)
 - [LRC-1 Test Vectors](./vectors/lrc1-test-vectors.json)

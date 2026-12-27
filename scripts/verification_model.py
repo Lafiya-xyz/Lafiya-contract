@@ -30,7 +30,7 @@ def explain(i: dict[str, Any]) -> tuple[str, str, str | None]:
         return "NotFound", "attestation_missing", qualifier
     if i["revoked"]:
         return "Revoked", "revoked", qualifier
-    # Facility state: a fraud deactivation marks attestations made at or after
+    # Facility state: a fraud deactivation marks attestations made at or before
     # the deactivation timestamp as untrusted; other reasons leave past
     # attestations valid. Never guess facility state when it is needed.
     if i.get("facility_untrusted"):

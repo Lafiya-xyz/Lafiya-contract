@@ -99,7 +99,7 @@ export async function openSnapshot(
       throw new SnapshotError("snapshot signature missing or invalid");
     }
   }
-  return new OfflineChainReader(envelope.bundle);
+  return new OfflineChainReader(envelope.bundle, envelope.ledger);
 }
 
 /** Pluggable persistence: one serialized envelope per network. */

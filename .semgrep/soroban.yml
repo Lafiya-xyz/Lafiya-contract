@@ -39,6 +39,25 @@ rules:
           pub fn $F(...) { ... $A.require_auth_for_args(...); ... }
       - pattern-not-inside: |
           pub fn $F(...) -> $R { ... $A.require_auth_for_args(...); ... }
+      # Role-check guards count as authorization: an admin/role assertion
+      # (e.g. `Self::require_admin(&e, &caller)?;` or `if !Self::is_admin(...)`)
+      # rejects unauthorized callers before any state change.
+      - pattern-not-inside: |
+          pub fn $F(...) { ... Self::require_admin(...); ... }
+      - pattern-not-inside: |
+          pub fn $F(...) -> $R { ... Self::require_admin(...); ... }
+      - pattern-not-inside: |
+          pub fn $F(...) { ... Self::require_admin(...)?; ... }
+      - pattern-not-inside: |
+          pub fn $F(...) -> $R { ... Self::require_admin(...)?; ... }
+      - pattern-not-inside: |
+          pub fn $F(...) { ... if !Self::is_admin(...) { ... } ... }
+      - pattern-not-inside: |
+          pub fn $F(...) -> $R { ... if !Self::is_admin(...) { ... } ... }
+      - pattern-not-inside: |
+          pub fn $F(...) { ... Self::check_role(...); ... }
+      - pattern-not-inside: |
+          pub fn $F(...) -> $R { ... Self::check_role(...); ... }
 
   - id: soroban-storage-write-before-auth
     languages: [rust]
@@ -119,3 +138,59 @@ rules:
     pattern-either:
       - pattern: $E.storage().$KIND().get(&DataKey::Admin).unwrap_or($D)
       - pattern: $E.storage().$KIND().get::<$K, $V>(&DataKey::Admin).unwrap_or($D)
+
+  - id: soroban-narrowing-amount-cast
+    languages: [rust]
+    paths:
+      exclude: ['test.rs', '*_test.rs', 'tests/']
+    severity: ERROR
+    message: >-
+      Narrowing `as` cast from `$FROM` to `$TO` silently truncates or wraps
+      amounts. Use a checked conversion (`i64::try_from(x)?`,
+      `u32::try_from(x)?`) and map the error, or allowlist with
+      `// nosemgrep: soroban-narrowing-amount-cast -- <reason>`.
+    patterns:
+      - pattern-either:
+          - pattern: $X as i64
+          - pattern: $X as u64
+          - pattern: $X as i32
+          - pattern: $X as u32
+          - pattern: $X as i16
+          - pattern: $X as u16
+          - pattern: $X as i8
+          - pattern: $X as u8
+      - pattern-either:
+          - pattern-inside: |
+              let $Y: i128 = $X;
+              ...
+          - pattern-inside: |
+              let $Y: u128 = $X;
+              ...
+          - pattern-inside: |
+              pub fn $F(..., $X: i128, ...) { ... }
+          - pattern-inside: |
+              pub fn $F(..., $X: u128, ...) { ... }
+          - pattern-inside: |
+              pub fn $F(..., $X: i128, ...) -> $R { ... }
+          - pattern-inside: |
+              pub fn $F(..., $X: u128, ...) -> $R { ... }
+      - pattern-not: $X as i128
+      - pattern-not: $X as u128
+
+  - id: soroban-instance-storage-user-key
+    languages: [rust]
+    paths:
+      exclude: ['test.rs', '*_test.rs', 'tests/']
+    severity: WARNING
+    message: >-
+      `instance()` storage is written with a per-user key (`$KEY`). Instance
+      storage is bounded and shared across all callers; use `persistent()` for
+      unbounded per-user data, or allowlist with
+      `// nosemgrep: soroban-instance-storage-user-key -- <reason>`.
+    patterns:
+      - pattern-either:
+          - pattern: $E.storage().instance().set(&$KEY, ...)
+          - pattern: $E.storage().instance().set::<$K, $V>(&$KEY, ...)
+      - metavariable-regex:
+          metavariable: $KEY
+          regex: ^(DataKey::)?(User|Attester|Record|Account|Member|Owner|Holder|Claim|Entry)\b.*$

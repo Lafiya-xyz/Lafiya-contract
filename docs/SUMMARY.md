@@ -33,6 +33,7 @@
 # Operate
 
 - [Runbook: contract upgrade](runbooks/contract-upgrade.md)
+- [Runbook: emergency stop](runbooks/emergency-stop.md)
 - [Runbook: incentive-pool balance drift](runbooks/incentive-pool-drift.md)
 - [Runbook: RPC outage recovery](runbooks/rpc-outage-recovery.md)
 - [Runbook: key-generation ceremony](runbooks/key-ceremony.md)
@@ -59,8 +60,8 @@
   - [ADR-0009: Treasury and custody model](adr/0009-treasury-asset-custody-model.md)
   - [ADR-0010: Release manifest and compatibility](adr/0010-release-manifest-and-compatibility.md)
   - [ADR-0011: RPC failover and transaction recovery](adr/0011-rpc-provider-failover-and-transaction-recovery.md)
-  - [ADR-0012: Multi-jurisdiction deployment topology](adr/0012-multi-jurisdiction-deployment-topology.md)
-  - [ADR-0018: Incentive pool approver quorum](adr/0018-incentive-pool-approver-quorum.md)
+  - [ADR-0020: Multi-jurisdiction deployment topology](adr/0020-multi-jurisdiction-deployment-topology.md)
+  - [ADR-0031: Incentive pool approver quorum](adr/0031-incentive-pool-approver-quorum.md)
   - [ADR template](adr/0000-template.md)
 - [Spike: contract interface conformance](spikes/0137-contract-interface-conformance.md)
 - [Responder verdict UX guidelines](integration/verdict-ux-guidelines.md)

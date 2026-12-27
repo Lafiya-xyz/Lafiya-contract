@@ -8,12 +8,25 @@ them together for a release. See docs/adr/0010-release-manifest-and-compatibilit
 
 Usage:
     scripts/generate_release_manifest.py [--previous PATH] [--sbom-dir DIR] [--vex PATH]
+                                         [--builder-image IMAGE] [--source-date-epoch EPOCH]
+                                         [--remap-path-prefix FROM=TO] [--toolchain VERSION]
+                                         [--stellar-cli VERSION]
                                          [--pretty] [-o PATH]
 
 --sbom-dir lists the CycloneDX SBOMs written by scripts/generate_sboms.py (and
 the syft scans in the release workflow) under `sboms`; --vex records the VEX
 document and its statements under `vex`. Both are release assets, so paths
 in the manifest are file names relative to the manifest.
+
+The reproducibility inputs (--builder-image, --source-date-epoch,
+--remap-path-prefix, --toolchain, --stellar-cli) are recorded on each
+contract's `wasm` entry so third parties can rebuild the deployed bytecode and
+compare hashes (issue #874). They default to the corresponding environment
+variables (LAFIYA_BUILDER_IMAGE, SOURCE_DATE_EPOCH, LAFIYA_REMAP_PATH_PREFIX,
+LAFIYA_RUST_TOOLCHAIN, LAFIYA_STELLAR_CLI_VERSION) and are omitted when unset.
+"""
+
+import os
 
 Building the wasm artifacts first (`make wasm`) lets the manifest include real
 sha256 hashes; without a build, wasm.sha256 is null and the manifest still
@@ -79,10 +92,28 @@ def storage_layout_info(crate_dir: str) -> Json:
     return {"udt_count": len(udts), "digest": layout_digest(udts) if udts else None}
 
 
-def wasm_info(stem: str) -> Json:
+def reproducibility_info(repro: Json | None) -> Json:
+    """Reproducibility inputs recorded on each contract's `wasm` entry.
+
+    Only keys with a known value are emitted, so the manifest stays valid when
+    the build inputs are unknown (e.g. a local dry-run without the pinned
+    builder image)."""
+    if not repro:
+        return {}
+    return {k: v for k, v in repro.items() if v is not None}
+
+
+def wasm_info(stem: str, repro: Json | None = None) -> Json:
     wasm_path = WASM_DIR / f"{stem}.wasm"
     if not wasm_path.is_file():
-        return {"target": "wasm32v1-none", "optimize": False, "sha256": None, "size_bytes": None, "meta_digest": None}
+        return {
+            "target": "wasm32v1-none",
+            "optimize": False,
+            "sha256": None,
+            "size_bytes": None,
+            "meta_digest": None,
+            **reproducibility_info(repro),
+        }
     data = wasm_path.read_bytes()
     return {
         "meta_digest": meta_digest(read_meta(data)) if data[:4] == b"\0asm" else None,
@@ -90,10 +121,11 @@ def wasm_info(stem: str) -> Json:
         "optimize": False,
         "sha256": hashlib.sha256(data).hexdigest(),
         "size_bytes": len(data),
+        **reproducibility_info(repro),
     }
 
 
-def build_contracts() -> list[Json]:
+def build_contracts(repro: Json | None = None) -> list[Json]:
     contracts: list[Json] = []
     for name, (crate_dir, stem) in CONTRACTS.items():
         contracts.append(
@@ -103,7 +135,7 @@ def build_contracts() -> list[Json]:
                 "package_version": workspace_version(),
                 "storage_schema_version": storage_schema_version(crate_dir),
                 "storage_layout": storage_layout_info(crate_dir),
-                "wasm": wasm_info(stem),
+                "wasm": wasm_info(stem, repro),
             }
         )
     return contracts
@@ -345,8 +377,9 @@ def generate(
     sbom_dir: Path | None = None,
     vex_path: Path | None = None,
     soak_path: Path | None = None,
+    repro: Json | None = None,
 ) -> Json:
-    contracts = build_contracts()
+    contracts = build_contracts(repro)
     contracts_by_name = {c["name"]: c for c in contracts}
     catalog = {
         path.stem: {
@@ -388,6 +421,32 @@ def main() -> None:
     )
     parser.add_argument("--sbom-dir", type=Path, help="directory holding *.sbom.cdx.json files")
     parser.add_argument("--vex", type=Path, help="CycloneDX VEX document for this release")
+    parser.add_argument(
+        "--builder-image",
+        default=os.environ.get("LAFIYA_BUILDER_IMAGE"),
+        help="digest-pinned builder container image used for the wasm build",
+    )
+    parser.add_argument(
+        "--source-date-epoch",
+        default=os.environ.get("SOURCE_DATE_EPOCH"),
+        help="SOURCE_DATE_EPOCH used for the reproducible wasm build",
+    )
+    parser.add_argument(
+        "--remap-path-prefix",
+        action="append",
+        default=None,
+        help="--remap-path-prefix mapping (FROM=TO); repeatable",
+    )
+    parser.add_argument(
+        "--toolchain",
+        default=os.environ.get("LAFIYA_RUST_TOOLCHAIN"),
+        help="Rust toolchain version used for the wasm build",
+    )
+    parser.add_argument(
+        "--stellar-cli",
+        default=os.environ.get("LAFIYA_STELLAR_CLI_VERSION"),
+        help="stellar CLI version used for the wasm build",
+    )
     parser.add_argument("-o", "--output", type=Path, help="write to this path instead of stdout")
     parser.add_argument("--pretty", action="store_true", help="indent the JSON output")
     args = parser.parse_args()
@@ -396,7 +455,19 @@ def main() -> None:
     if args.previous:
         previous_manifest = json.loads(args.previous.read_text(encoding="utf-8"))
 
-    manifest = generate(previous_manifest, args.sbom_dir, args.vex)
+    remap = args.remap_path_prefix
+    if remap is None:
+        env_remap = os.environ.get("LAFIYA_REMAP_PATH_PREFIX")
+        remap = [env_remap] if env_remap else None
+    repro: Json = {
+        "builder_image": args.builder_image,
+        "source_date_epoch": args.source_date_epoch,
+        "remap_path_prefix": remap,
+        "toolchain": args.toolchain,
+        "stellar_cli_version": args.stellar_cli,
+    }
+
+    manifest = generate(previous_manifest, args.sbom_dir, args.vex, repro=repro)
     text = json.dumps(manifest, indent=2 if args.pretty else None, sort_keys=False)
     if args.output:
         args.output.write_text(text + "\n", encoding="utf-8")

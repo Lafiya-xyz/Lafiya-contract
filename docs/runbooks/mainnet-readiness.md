@@ -1,5 +1,7 @@
 # Mainnet readiness gate
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Incident severity:** **SEV3**. Roles: IC = release manager, operations lead =
 release manager, communications lead = communications lead. See
 [incident management](../process/incident-management.md#6-runbook-severity-defaults).

@@ -13,6 +13,7 @@ sha2 = "0.10"
 toml = "1.1"
 thiserror = "2.0"
 schemars = "1.0"
+zeroize = { version = "1.9", features = ["alloc"] }
 # HTTP client used by chain verification (`config verify --against-chain`)
 # and by HTTP-based secret providers. Optional so the core loader stays lean.
 ureq = { version = "2.10", optional = true, default-features = false, features = ["json", "tls"] }
