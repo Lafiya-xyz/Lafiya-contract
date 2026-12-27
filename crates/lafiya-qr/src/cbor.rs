@@ -27,7 +27,7 @@ pub const MAX_DEPTH: usize = 16;
 // Encoder
 // ---------------------------------------------------------------------------
 
-pub fn encode_value(val: &CborValue, out: &mut Vec<u8>) {
+pub(crate) fn encode_value(val: &CborValue, out: &mut Vec<u8>) {
     match val {
         CborValue::Uint(n) => encode_uint(*n, out),
         CborValue::Int(n) => {
@@ -109,12 +109,12 @@ impl std::error::Error for CborError {}
 ///
 /// Returns the decoded value and the unconsumed remainder. Callers that expect
 /// exactly one value should use [`decode_exact`].
-pub fn decode_value(data: &[u8]) -> Result<(CborValue, &[u8]), CborError> {
+pub(crate) fn decode_value(data: &[u8]) -> Result<(CborValue, &[u8]), CborError> {
     decode_value_at_depth(data, 0)
 }
 
 /// Decode exactly one CBOR value, rejecting trailing bytes.
-pub fn decode_exact(data: &[u8]) -> Result<CborValue, CborError> {
+pub(crate) fn decode_exact(data: &[u8]) -> Result<CborValue, CborError> {
     let (value, rest) = decode_value(data)?;
     if !rest.is_empty() {
         return Err(CborError(format!(

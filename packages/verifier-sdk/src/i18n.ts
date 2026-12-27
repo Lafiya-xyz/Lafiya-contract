@@ -28,6 +28,7 @@ export const VERDICT_SEVERITY: Record<Verdict, Severity> = {
   attester_removed: "stop",
   attester_suspended: "caution",
   expired: "caution",
+  disputed: "stop",
   verified: "ok",
 };
 

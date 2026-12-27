@@ -1,5 +1,7 @@
 # Runbook: Admin and Guardian Key Rotation
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Audience:** ceremony lead and on-call operator rotating a signer of the admin
 or guardian `multisig-account`.
 

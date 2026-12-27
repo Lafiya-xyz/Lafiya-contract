@@ -222,6 +222,17 @@
       "deprecated": null
     },
     {
+      "contract": "attestation-registry",
+      "code": 32,
+      "name": "IncompatibleDependency",
+      "doc": "A configured dependency contract (`attester-registry` or `facility-registry`) reports an interface major version that does not match the version this contract was built against. Calls are refused until the admin re-runs `refresh_dependencies` after upgrading the dependency, or upgrades this contract to a compatible build.",
+      "severity": "operator",
+      "retryable": false,
+      "i18n_key": "err.attestation.incompatible_dependency",
+      "since": "0.3.0",
+      "deprecated": null
+    },
+    {
       "contract": "attester-registry",
       "code": 1,
       "name": "NotInitialized",

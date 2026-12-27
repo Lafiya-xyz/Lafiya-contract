@@ -565,7 +565,7 @@ export class LafiyaVerifier {
     if (quorum && !quorum.satisfied) {
       reasons.push({
         code: "quorum_not_met",
-        message: `record requires ${quorum.required} distinct attesters, has ${quorum.distinctAttesters}`,
+        message: `record requires ${quorum.required} distinct attesters, has ${quorum.count}`,
       });
     }
 
@@ -573,7 +573,8 @@ export class LafiyaVerifier {
     if (disputed) {
       reasons.push({
         code: "disputed",
-        message: "the patient has flagged this record as disputed",
+        message:
+          "the patient disputed this record; do not rely on it until a health worker reviews and resolves the concern",
       });
     }
 
@@ -604,7 +605,7 @@ export class LafiyaVerifier {
       ...(quorum
         ? {
             quorum: {
-              distinctAttesters: quorum.distinctAttesters,
+              distinctAttesters: quorum.count,
               required: quorum.required,
               satisfied: quorum.satisfied,
             },

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Require an annotated bound on every loop/iterator in non-test contract code.
 
+All of `contracts/*/src` is scanned, not only lib.rs, except test modules.
+
 Each loop needs a `// loop-bound: <BOUND> -- <worst case>` comment within the
 5 lines above it. <BOUND> is one of:
   * a `const NAME` defined in the same file (must exist),
@@ -19,6 +21,15 @@ REPORT = ROOT / "docs" / "security" / "loop-bounds.md"
 LOOP = re.compile(r"^\s*(for\s|while\s|loop\s*\{)|\.(any|all|position|fold|for_each)\(")
 ANNOT = re.compile(r"//\s*loop-bound:\s*(\S+?)\s*--\s*(.+)$")
 LOOKBACK = 5
+
+
+def sources():
+    """Every non-test contract source file, including submodules of lib.rs."""
+    return [
+        p
+        for p in sorted((ROOT / "contracts").glob("*/src/**/*.rs"))
+        if not p.stem.endswith(("test", "_spike"))
+    ]
 
 
 def scan(path):
@@ -46,7 +57,7 @@ def scan(path):
 
 def main():
     rows, errors = [], []
-    for path in sorted((ROOT / "contracts").glob("*/src/lib.rs")):
+    for path in sources():
         rel = path.relative_to(ROOT).as_posix()
         for n, text, bound, note in scan(path):
             if bound is None:

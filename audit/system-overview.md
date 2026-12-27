@@ -43,6 +43,14 @@ attestation was not revoked.
   the signer set and threshold. `__check_auth` accepts a set of signatures
   sorted by public key, rejects duplicates, unknown signers, fewer than
   the threshold, and more than the signer count.
+- **attester-registry** also carries session keys (delegated, scoped,
+  expiring keys for `attest`), optional attester bonds with slashing
+  (`bond.rs`, [ADR 0018](../docs/adr/0018-attester-bond-and-slashing.md)),
+  and probation and tiers (`probation.rs`, `tiers.rs`). The
+  **attestation-registry** also carries patient consent tokens
+  (`attest_with_consent_token`). See [scope.md](scope.md).
+- **incentive-pool** and **facility-registry** are in the tree. Their
+  inclusion in the audit scope is pending confirmation (see scope.md).
 
 ## Trust assumptions
 
@@ -81,6 +89,9 @@ transferring admin to it.
 | The multisig authorizes **any** invocation that has enough valid signatures; `auth_contexts` are ignored | Accepted for pre-alpha — [ADR 0007](../docs/adr/0007-unscoped-multisig-authorization.md) |
 | A removed or suspended attester's past attestations remain on-chain; verifiers must check current attester status and revocation | Accepted — [ADR 0006](../docs/adr/0006-attestation-revocation-semantics.md) |
 | A single admin (before multisig handover) can upgrade to arbitrary Wasm | Accepted — [ADR 0003](../docs/adr/0003-single-admin-initial-model.md) |
+
+Items in [known-issues.md](known-issues.md) marked **Proposed** or **Open**
+(KI-11 to KI-14) are not accepted risks yet and are not listed here.
 
 ## Further reading
 
