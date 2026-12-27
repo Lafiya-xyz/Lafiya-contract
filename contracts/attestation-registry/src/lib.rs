@@ -47,6 +47,7 @@ pub trait InterfaceProbeInterface {
 
 #[contractclient(name = "AttesterRegistryClient")]
 pub trait AttesterRegistryInterface {
+    fn get_interface(env: Env) -> Map<Symbol, Val>;
     fn is_attester(env: Env, attester: Address) -> bool;
     fn is_attester_for_region(env: Env, attester: Address, region: String) -> bool;
     fn get_attester_trust_revoked_after(env: Env, attester: Address) -> Option<u64>;
@@ -77,7 +78,11 @@ pub trait AttesterRegistryInterface {
 const MAX_HISTORY: u64 = 10;
 
 /// Maximum number of requests accepted by one `batch_attest` call.
-pub const BATCH_LIMIT: u32 = 50;
+///
+/// Derived from measurements: the largest batch whose worst case stays below
+/// 70% of every network limit. See `docs/benchmarks.md` and
+/// `budgets/attestation-registry-batch-attest.json`; re-measure before raising.
+pub const MAX_BATCH_SIZE: u32 = 8;
 /// Maximum number of leaves a single anchored Merkle batch may claim.
 pub const MAX_BATCH_LEAVES: u32 = 1024;
 /// Leaves tracked per batch leaf-revocation bitmap segment.
@@ -151,6 +156,12 @@ pub const CONTRACT_KIND: &str = "lafiya_attestation_registry";
 /// Bump on any breaking ABI change; `scripts/conformance/check_snapshot.py`
 /// refuses a breaking snapshot update without a bump.
 pub const INTERFACE_VERSION: u32 = 3;
+
+/// `contract_kind` that `set_attester_registry` requires of a candidate.
+const ATTESTER_REGISTRY_KIND: &str = "lafiya_attester_registry";
+/// The attester-registry interface version this build supports. The version
+/// only changes on breaking changes, so any other value is incompatible.
+const ATTESTER_REGISTRY_INTERFACE_VERSION: u32 = 1;
 
 /// Version of the emitted event schemas (see `docs/events.md`).
 pub const EVENT_VERSION: u32 = 2;
@@ -799,6 +810,8 @@ pub struct AttesterRegistryRepointed {
     pub previous: Address,
     #[topic]
     pub new: Address,
+    /// Interface version reported by the new registry.
+    pub interface_version: u32,
     pub contract_kind: Symbol,
     pub schema_version: u32,
     /// Per-contract monotonic event sequence number (gap detection).
@@ -987,16 +1000,17 @@ impl AttestationRegistry {
     }
 
     /// Change the attester-registry contract this registry consults for
-    /// allowlist checks. Requires the admin's authorization and a compatible
-    /// regional allowlist interface. Emits `AttesterRegistryRepointed` for
-    /// indexer/audit visibility.
+    /// allowlist checks. Requires the admin's authorization. The candidate
+    /// must report the attester-registry kind and a supported interface
+    /// version from `get_interface`, and must answer allowlist queries;
+    /// otherwise returns `InvalidRegistryWiring`. Emits
+    /// `AttesterRegistryRepointed` for indexer/audit visibility.
     pub fn set_attester_registry(env: Env, new_registry: Address) -> Result<(), Error> {
         let admin = Self::admin(&env)?;
         admin.require_auth();
 
-        if !Self::registry_is_compatible(&env, &new_registry) {
-            return Err(Error::InvalidRegistryWiring);
-        }
+        let interface_version = Self::probe_attester_registry(&env, &new_registry)
+            .ok_or(Error::InvalidRegistryWiring)?;
 
         let major = Self::dependency_major(&env, &new_registry)?;
         let previous = Self::attester_registry(&env)?;
@@ -1007,6 +1021,7 @@ impl AttestationRegistry {
         AttesterRegistryRepointed {
             previous,
             new: new_registry,
+            interface_version,
             contract_kind: Symbol::new(&env, "attestation_registry"),
             schema_version: EVENT_SCHEMA_VERSION,
             seq: storage::next_event_seq(&env),
@@ -1413,7 +1428,7 @@ impl AttestationRegistry {
         admin::get_facility_registry(env)
     }
 
-    /// Record up to `BATCH_LIMIT` attestations in one transaction. Each
+    /// Record up to `MAX_BATCH_SIZE` attestations in one transaction. Each
     /// attester must authorize their request; allowlist status is checked once
     /// per distinct attester in the batch.
     pub fn batch_attest(
@@ -2123,6 +2138,28 @@ impl AttestationRegistry {
             return Err(Error::ContractPaused);
         }
         Ok(())
+    }
+
+    /// Check that `registry_id` is an attester-registry this build can use and
+    /// return its interface version, or `None` if it is not.
+    fn probe_attester_registry(env: &Env, registry_id: &Address) -> Option<u32> {
+        let registry = AttesterRegistryClient::new(env, registry_id);
+        // Read as a map, not a struct, so fields added later don't break this.
+        let info = registry.try_get_interface().ok()?.ok()?;
+        let kind = info.try_get(Symbol::new(env, "contract_kind")).ok()??;
+        let kind = Symbol::try_from_val(env, &kind).ok()?;
+        let version = info.try_get(Symbol::new(env, "interface_version")).ok()??;
+        let version = u32::try_from_val(env, &version).ok()?;
+        if kind != Symbol::new(env, ATTESTER_REGISTRY_KIND)
+            || version != ATTESTER_REGISTRY_INTERFACE_VERSION
+        {
+            return None;
+        }
+        // This contract is never an attester, so a working allowlist says no.
+        match registry.try_is_attester(&env.current_contract_address()) {
+            Ok(Ok(false)) if Self::registry_is_compatible(env, registry_id) => Some(version),
+            _ => None,
+        }
     }
 
     fn require_allowlisted_attester(env: &Env, attester: &Address) -> Result<(), Error> {
