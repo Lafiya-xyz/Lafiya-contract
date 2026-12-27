@@ -43,6 +43,35 @@ has every tool pinned and preinstalled, and `make first-run` works there with no
 
 Each failure message from the script names the command that fixes it.
 
+### Running a full local sandbox
+
+`make first-run` only smoke-builds one contract; it does not deploy anything
+or give you a network to point a client at. For that, from a fresh clone
+with Docker available:
+
+```bash
+make up
+```
+
+This starts a local Stellar network (`stellar/quickstart --local`) and
+Postgres via [`.devcontainer/docker-compose.yml`](.devcontainer/docker-compose.yml),
+builds and deploys `attester-registry`, `attestation-registry`,
+`facility-registry` and `multisig-account` to it, wires
+`attestation-registry` to `facility-registry`, seeds a couple of attesters,
+one facility and two sample attestations (`scripts/sandbox-seed.sh`), then
+starts the event indexer and the security watchdog against the freshly
+deployed contract IDs. It prints the Soroban RPC URL, the indexer API URL,
+the Postgres connection string and the deployed contract IDs when done.
+
+`make reset` tears the stack down (including volumes) and brings it back up
+clean; it is safe to run repeatedly. Deployed contract IDs are written to
+the gitignored `config/networks.local.toml` override layer, never to the
+tracked `config/networks.toml`.
+
+`lafiya-relayer` (the sponsored-attestation quota/spend-cap core) is a
+library crate with no standalone binary in this repo yet, so `make up` does
+not start a separate "relayer" container for it.
+
 ---
 
 ## Branching & Commit Conventions

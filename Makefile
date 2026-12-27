@@ -1,8 +1,24 @@
-.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env bindings bindings-check
+.PHONY: build build-indexer build-qr test test-indexer test-qr fmt fmt-check clippy lint deny wasm wasm-contracts check clean config-check config-list deploy bench conformance conformance-update audit-env bindings bindings-check first-run up reset
 
 # Crates that are workspace members but not part of the contract wasm build.
 INDEXER_CRATE ?= lafiya-indexer
 QR_CRATE ?= lafiya-qr
+
+# One-command contributor setup (CONTRIBUTING.md#local-setup): checks
+# prerequisites, then smoke-builds/tests one contract and one TS package.
+first-run:
+	./scripts/first-run.sh
+
+# One-command local sandbox (issue #928): local Stellar network + Postgres +
+# indexer + watchdog, contracts deployed and seeded with sample data.
+up:
+	./scripts/sandbox-up.sh
+
+# Tears the sandbox down (including volumes) and brings it back up clean.
+# Safe to run repeatedly.
+reset:
+	docker compose -f .devcontainer/docker-compose.yml --project-directory . down -v
+	$(MAKE) up
 
 # Compatibility shim: these targets delegate to `cargo xtask` (CONTRIBUTING.md)
 # and will be removed after the next release.
@@ -116,7 +132,6 @@ test-indexer-client:
 	docker compose -f docker-compose.indexer-client.yml up -d --wait
 	@trap 'docker compose -f docker-compose.indexer-client.yml down -v' EXIT; \
 		npm --prefix $(INDEXER_CLIENT_DIR) run test:contract
-=======
 
 clean:
 	cargo clean

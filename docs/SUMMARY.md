@@ -22,6 +22,8 @@
 
 # Integrate
 
+- [Verifying a card in 15 minutes](integration/verify-a-card-in-15-minutes.md)
+- [Verifier SDK](verifier-sdk.md)
 - [TypeScript bindings](typescript-bindings.md)
   - [attester-registry bindings](imported/bindings-attester-registry.md)
   - [attestation-registry bindings](imported/bindings-attestation-registry.md)
@@ -66,6 +68,14 @@
 - [Spike: contract interface conformance](spikes/0137-contract-interface-conformance.md)
 - [Responder verdict UX guidelines](integration/verdict-ux-guidelines.md)
 - [Spike: ZK selective disclosure](spikes/0608-zk-selective-disclosure.md)
+
+# Compliance
+
+- [NDPA (Nigeria) on-chain analysis](compliance/ndpa-onchain-analysis.md)
+- [Ghana DPA (2012) on-chain analysis](compliance/ghana-dpa-2012-onchain-analysis.md)
+- [Kenya DPA (2019) on-chain analysis](compliance/kenya-dpa-2019-onchain-analysis.md)
+- [South Africa POPIA on-chain analysis](compliance/south-africa-popia-onchain-analysis.md)
+- [DPIA template for deployers](compliance/dpia-template.md)
 
 # Security
 

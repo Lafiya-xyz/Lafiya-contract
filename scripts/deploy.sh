@@ -232,12 +232,10 @@ if [[ "$MULTISIG_ACCOUNT_LEGACY_CONSTRUCTOR" == "true" ]]; then
 else
     echo "==> multisig-account constructor: policy-based (__constructor_policy)"
 fi
-=======
 
 ATTESTER_WASM="$REPO_ROOT/target/wasm32v1-none/release/attester_registry.wasm"
 ATTESTATION_WASM="$REPO_ROOT/target/wasm32v1-none/release/attestation_registry.wasm"
 MULTISIG_ACCOUNT_WASM="$REPO_ROOT/target/wasm32v1-none/release/multisig_account.wasm"
-=======
 
 if [[ "$DRY_RUN" != "true" ]]; then
     if [[ ! -f "$ATTESTER_WASM" ]]; then
@@ -255,7 +253,6 @@ if [[ "$DRY_RUN" != "true" ]]; then
         exit 1
     fi
 fi
-=======
 
 # deploy_contract's stdout is captured with `$(...)` by its callers, which
 # runs it in a subshell -- a plain variable it sets would not be visible to
@@ -392,7 +389,6 @@ if [[ "$DRY_RUN" != "true" ]]; then
     lafiya_validate_contract_id "deployed attestation_registry id" "$ATTESTATION_ID" || exit 1
     lafiya_validate_contract_id "deployed multisig_account id" "$MULTISIG_ACCOUNT_ID" || exit 1
 fi
-=======
 
 echo ""
 echo "==> Deployment complete for network: $NETWORK"
@@ -406,7 +402,6 @@ echo "     [$NETWORK.contracts]"
 echo "     attester_registry = \"$ATTESTER_ID\""
 echo "     attestation_registry = \"$ATTESTATION_ID\""
 echo "     multisig_account = \"$MULTISIG_ACCOUNT_ID\""
-=======
 echo ""
 echo "  2. Verify with admin CLI:"
 echo "     ./scripts/admin.sh --network $NETWORK list-attesters"
@@ -421,7 +416,6 @@ if [[ "$DRY_RUN" != "true" ]]; then
         python3 - "$CONFIG_PATH" "$NETWORK" "$ATTESTER_ID" "$ATTESTATION_ID" "$MULTISIG_ACCOUNT_ID" <<'PY'
 import sys
 config_path, network, attester_id, attestation_id, multisig_account_id = sys.argv[1:6]
-=======
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -449,7 +443,6 @@ text = update_section(text, network, "attester_registry", attester_id)
 text = update_section(text, network, "attestation_registry", attestation_id)
 text = update_section(text, network, "multisig_account", multisig_account_id)
 pathlib.Path(config_path).write_text(text)
-=======
 print(f"Updated {config_path}")
 PY
     fi
