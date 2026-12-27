@@ -7,6 +7,17 @@ export {
   type VerifyOptions,
 } from "./verifier.js";
 export {
+  DISPUTE_DOMAIN_V2,
+  disputeMessageV2,
+  disputePreimageV2,
+  verifyDisputeSignatureV2,
+  type DisputeMessageInput,
+  type DisputeSignatureFailure,
+  type DisputeSignatureVerification,
+  type DisputeSignerRole,
+  type VerifyDisputeSignatureV2Input,
+} from "./dispute.js";
+export {
   FileSnapshotStore,
   IndexedDbSnapshotStore,
   MemorySnapshotStore,

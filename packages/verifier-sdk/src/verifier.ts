@@ -454,7 +454,8 @@ export class LafiyaVerifier {
     if (disputed) {
       reasons.push({
         code: "disputed",
-        message: "the patient has flagged this record as disputed",
+        message:
+          "the patient disputed this record; do not rely on it until a health worker reviews and resolves the concern",
       });
     }
 
