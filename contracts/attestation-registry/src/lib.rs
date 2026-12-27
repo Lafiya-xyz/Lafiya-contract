@@ -34,6 +34,18 @@ pub use {
     clients::*, constants::*, dispute::dispute_message_v2, errors::*, events::*, types::*,
 };
 
+/// Mirror of `attester-registry`'s `SessionKey`, as returned by
+/// `resolve_session`. Field names and types must match the provider.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionKey {
+    pub session_pk: BytesN<32>,
+    pub attester: Address,
+    pub expires_at: u64,
+    pub scope: Symbol,
+    pub generation: u32,
+}
+
 /// The subset of the `attester-registry` contract this crate calls. Kept
 /// as a trait interface (rather than a direct crate dependency) so that
 /// `attester-registry`'s own contract implementation never links into this
@@ -1308,11 +1320,12 @@ impl AttestationRegistry {
     /// Record an attestation authorized by a delegated session key.
     ///
     /// The session key is resolved to its owning attester by the configured
-    /// `attester-registry` via `is_session_valid` with the `attest` scope.
-    /// The registry enforces expiry and operation scope, and revokes sessions
-    /// automatically when the owning attester is removed or suspended. The
-    /// resulting attestation is recorded under the resolved attester, so all
-    /// downstream allowlist, rate-limit and consent checks apply unchanged.
+    /// `attester-registry` via `resolve_session` with the `attest` scope.
+    /// That call alone decides session validity: expiry, scope, generation
+    /// and the attester's allowlist state. The attestation is recorded under
+    /// the resolved attester, so rate-limit and consent checks apply
+    /// unchanged. `session_pk` must be the account (`G...`) address of the
+    /// delegated ed25519 key.
     ///
     /// A relayer may submit the transaction and pay its fees; the session key
     /// authorizes the call.
@@ -2451,27 +2464,44 @@ impl AttestationRegistry {
     /// Resolve a delegated session key to its owning attester, mapping the
     /// registry's session errors to distinct contract errors.
     fn resolve_session(env: &Env, session_pk: &Address) -> Result<Address, Error> {
+        let key = Self::account_public_key(env, session_pk).ok_or(Error::SessionNotFound)?;
         let registry_id = Self::attester_registry(env)?;
         let registry = AttesterRegistryClient::new(env, &registry_id);
         let scope = Symbol::new(env, "attest");
-        match registry.try_is_session_valid(session_pk, &scope) {
-            Ok(Ok(attester)) => Ok(attester),
-            Ok(Err(code)) => Err(Self::map_session_error(code)),
+        match registry.try_resolve_session(&key, &scope) {
+            Ok(Ok(session)) => Ok(session.attester),
+            Err(Ok(error)) if error.is_type(ScErrorType::Contract) => {
+                Err(Self::map_session_error(error.get_code()))
+            }
             _ => Err(Error::AttesterRegistryUnavailable),
         }
     }
 
-    /// Map a registry session error code to a distinct contract error.
+    /// The ed25519 public key behind an account address, or `None` for a
+    /// contract address. The XDR is `ScVal::Address` (4-byte tag),
+    /// `ScAddress::Account` (4 zero bytes), `PublicKey::Ed25519` (4 zero
+    /// bytes), then the 32-byte key.
+    fn account_public_key(env: &Env, address: &Address) -> Option<BytesN<32>> {
+        let xdr = address.to_xdr(env);
+        if xdr.len() != 44 || xdr.slice(4..12) != Bytes::from_array(env, &[0; 8]) {
+            return None;
+        }
+        xdr.slice(12..44).try_into().ok()
+    }
+
+    /// Map a registry error code to a distinct contract error.
     ///
     /// Codes mirror the `attester-registry` `Error` discriminants:
-    /// `SessionNotFound = 25`, `SessionExpired = 26`,
-    /// `SessionScopeMismatch = 27`. Unknown codes are treated as
-    /// `SessionNotFound`.
+    /// `AttesterNotFound = 7`, `SessionNotFound = 17`, `SessionExpired = 18`,
+    /// `SessionScopeMismatch = 19`. Any other code fails closed as
+    /// `AttesterRegistryUnavailable`.
     fn map_session_error(code: u32) -> Error {
         match code {
-            26 => Error::SessionExpired,
-            27 => Error::SessionScopeMismatch,
-            _ => Error::SessionNotFound,
+            7 => Error::AttesterNotAllowlisted,
+            17 => Error::SessionNotFound,
+            18 => Error::SessionExpired,
+            19 => Error::SessionScopeMismatch,
+            _ => Error::AttesterRegistryUnavailable,
         }
     }
 

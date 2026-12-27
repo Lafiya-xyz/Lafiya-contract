@@ -16,7 +16,7 @@ schemas are in [`events.md`](events.md).
 | **Retention guard** | Before every page, compares the resume ledger with the RPC's `oldestLedger` (`getHealth`). If history has been pruned past the checkpoint, the process **exits non-zero** with a `retention gap` error naming the missing ledger range. It never skips ahead. |
 | **Backfill** | `lafiya-indexer backfill` loads archived events for ranges RPC no longer serves (see below). |
 | **Storage** | `raw_events` (append-only audit copy with ledger and tx hash; UPDATE/DELETE are rejected by a trigger), `attesters`, `attestations`, `revocations`, `admin_events`, `pool_work_items`, `pool_payouts`, `pool_events`, `ledger_hashes`, `checkpoints`. Migrations run automatically on start (sqlx) and are forward-only. |
-| **Reconciler** | Every `LAFIYA_RECONCILE_INTERVAL_SECS`, samples attesters and records and compares derived state with `get_attester_status` / `get_attestation` (via `simulateTransaction`). Mismatches are logged and counted in metrics. It also fills in region and license hash after `AttesterInfoUpdated`, which carries no data. |
+| **Reconciler** | Every `LAFIYA_RECONCILE_INTERVAL_SECS`, samples attesters and records and compares derived state with `get_attester_status` / `get_attestation` (via `simulateTransaction`). Mismatches are logged and counted in metrics. It also fills in region and license hash after `AttesterInfoUpdated`, which carries no data. Every run also verifies the attester-set commitment (ADR 0017); a mismatch has `kind="attester_set"`. |
 | **API** | Read-only HTTP/JSON, keyset-paginated. Spec: `crates/lafiya-indexer/openapi.yaml`, also served at `/openapi.yaml`. |
 
 ### Attester lifecycle
