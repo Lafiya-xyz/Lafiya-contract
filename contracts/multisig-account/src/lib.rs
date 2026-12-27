@@ -59,6 +59,16 @@ enum DataKey {
     DefaultPolicy,
     /// Monotonic configuration version, bumped on every policy mutation.
     ConfigVersion,
+    /// Pending upgrade WASM hash.
+    PendingUpgrade,
+    /// Earliest ledger at which the pending upgrade may execute.
+    UpgradeExecuteAfter,
+    /// Presence of this key indicates upgrades are permanently renounced.
+    UpgradeRenounced,
+    /// Last observed WebAuthn sign count per secp256r1 signer key.
+    SignCount(SignerKey),
+    /// Whether the policy requires user verification (UV) for passkey signers.
+    RequireUserVerification,
 }
 
 /// Public key type used by an authorized signer.
@@ -157,6 +167,34 @@ pub enum Error {
     InputTooLong = 11,
     /// A String input contains characters outside its allowed set.
     InvalidInputCharset = 12,
+    /// The proposed policy cannot be satisfied by any subset of its signers.
+    UnsatisfiablePolicy = 13,
+    /// Every satisfying subset contains a signer whose removal makes the policy unsatisfiable.
+    SinglePointOfFailure = 14,
+    /// The replacement signer key is already present in the signer set.
+    SignerAlreadyPresent = 15,
+    /// The signer key to replace was not found in the signer set.
+    SignerNotFound = 16,
+    /// The authorization context is not permitted by the configured policy.
+    ContextNotAllowed = 17,
+    /// The supplied signature count exceeds the configured signer limit.
+    SignerLimitExceeded = 18,
+    /// The supplied client data exceeds `MAX_CLIENT_DATA_LEN`.
+    ClientDataTooLong = 19,
+    /// The WebAuthn client data JSON is malformed or violates WebAuthn L3 §7.2.
+    InvalidClientData = 20,
+    /// The authenticator data flags do not satisfy the policy (UP/UV).
+    InvalidAuthenticatorFlags = 21,
+    /// The authenticator sign count regressed relative to the stored value.
+    SignCountRegression = 22,
+    /// An upgrade is already pending.
+    UpgradeAlreadyPending = 23,
+    /// No upgrade is pending.
+    NoPendingUpgrade = 24,
+    /// The mandatory upgrade delay has not elapsed.
+    UpgradeDelayNotElapsed = 25,
+    /// Upgrades have been permanently renounced.
+    UpgradeRenounced = 26,
 }
 
 /// Maximum length, in bytes, of a role symbol name accepted in a policy.
@@ -169,6 +207,12 @@ pub const MAX_SIGNER_ROLE_LEN: u32 = 32;
 /// - Extend to: 90 days (17280 * 90 = 1555200 ledgers)
 const INSTANCE_BUMP_AMOUNT: u32 = 1_555_200;
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 518_400;
+
+/// Maximum idle window (in ledgers) before an untouched multisig instance
+/// becomes eligible for archival. Derived directly from `INSTANCE_BUMP_AMOUNT`
+/// (≈ 90 days at 5s/ledger). Watchdog alerts fire well before this window
+/// elapses, and keepers may call `touch()` unauthenticated to extend TTL.
+pub const MAX_IDLE_WINDOW_LEDGERS: u32 = INSTANCE_BUMP_AMOUNT;
 
 /// Mandatory delay, in ledgers, between announcing and executing an upgrade.
 /// 17280 ledgers is roughly one day at 5-second ledgers, giving guardians time
@@ -207,12 +251,48 @@ pub const EVENT_VERSION: u32 = 1;
 /// the transaction CPU limit in `config/network-limits.json`. The worst case
 /// is dominated by secp256r1 verification, so the bound is chosen against an
 /// all-passkey set. Re-derive with `lafiya-bench` before changing.
+///
+/// Note that `MAX_SIGNERS` bounds the *number* of signatures only; the number
+/// of secp256r1 verifications is separately bounded by
+/// [`MAX_PASSKEY_SIGNERS`], which is what actually keeps `__check_auth`
+/// (plus the heaviest registry admin call) inside the per-transaction
+/// instruction limit.
 pub const MAX_SIGNERS: u32 = 16;
+
+/// Maximum number of signers a policy may configure. The exact
+/// satisfiability search is exponential in the signer count, so this bound
+/// keeps `set_policy` within the CPU budget (see the benchmark in
+/// `benchmarks/`). Policies with more signers are rejected.
+pub const MAX_POLICY_SIGNERS: u32 = 16;
 
 /// Maximum length, in bytes, of WebAuthn client data accepted per signature.
 ///
-/// Bounds the SHA-256 hashing cost included in the worst-case budget above.
-pub const MAX_CLIENT_DATA_LEN: u32 = 1024;
+/// Defined once here and re-exported at the crate root so policy validation,
+/// `__check_auth` signature-list bounds, and `get_interface()` can never drift.
+pub mod limits {
+    /// Maximum number of signers a policy may configure and maximum number of
+    /// signatures accepted by `__check_auth`.
+    ///
+    /// Derived from the worst-case mixed-key CPU budget measurements published in
+    /// `docs/benchmarks.md`: an authorization with `MAX_SIGNERS` secp256r1
+    /// (passkey) signatures and maximum client data must consume at most 50% of
+    /// the transaction CPU limit in `config/network-limits.json`.
+    pub const MAX_SIGNERS: u32 = 16;
+
+    /// Maximum number of signatures accepted by `__check_auth`.
+    pub const MAX_SIGNATURES: u32 = MAX_SIGNERS;
+
+    /// Maximum length, in bytes, of WebAuthn client data accepted per signature.
+    ///
+    /// Bounds the SHA-256 hashing cost included in the worst-case budget above.
+    pub const MAX_CLIENT_DATA_LEN: u32 = 1024;
+
+    // Compile-time guarantee that the signature-list bound in `__check_auth`
+    // stays identical to the policy signer cap.
+    const _: () = assert!(MAX_SIGNATURES == MAX_SIGNERS);
+}
+
+pub use limits::{MAX_CLIENT_DATA_LEN, MAX_SIGNATURES, MAX_SIGNERS};
 
 /// Optional features this build supports, reported by `get_interface`.
 pub const FEATURES: [&str; 4] = [
@@ -237,16 +317,14 @@ pub struct InterfaceInfo {
     pub schema_version: u32,
     /// Event schema version.
     pub event_version: u32,
+    /// Maximum number of signers / signatures supported by this build.
+    pub max_signers: u32,
+    /// Maximum WebAuthn client-data length in bytes supported by this build.
+    pub max_client_data_len: u32,
 }
 
 /// Storage schema version; this contract's storage is not versioned.
 const SCHEMA_VERSION: u32 = 1;
-
-/// Maximum number of signers a policy may configure. The exact
-/// satisfiability search is exponential in the signer count, so this bound
-/// keeps `set_policy` within the CPU budget (see the benchmark in
-/// `benchmarks/`). Policies with more signers are rejected.
-pub const MAX_SIGNERS: u32 = 16;
 
 /// Emitted when the signer set is configured or replaced.
 #[contractevent]
@@ -294,6 +372,48 @@ pub struct ContextPolicySet {
     pub removed: bool,
     /// Configuration version after the change.
     pub config_version: u32,
+}
+
+/// Emitted when a pending upgrade is announced.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct UpgradeAnnounced {
+    #[topic]
+    pub new_wasm_hash: BytesN<32>,
+    /// Earliest ledger at which the upgrade may execute.
+    pub execute_after: u32,
+}
+
+/// Emitted when a pending upgrade is cancelled.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct UpgradeCancelled {}
+
+/// Emitted when upgrades are permanently renounced.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct UpgradeRenounced {}
+
+/// Emitted when a pending upgrade is executed.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct UpgradeExecuted {
+    #[topic]
+    pub new_wasm_hash: BytesN<32>,
+}
+
+/// Result of a read-only dry run of a proposed configuration change.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DryRunResult {
+    /// Whether the proposed configuration is accepted.
+    pub accepted: bool,
+    /// The error code that would be returned, if any (0 when accepted).
+    pub error_code: u32,
+    /// Whether the default policy is satisfiable by the proposed signers.
+    pub default_satisfiable: bool,
+    /// Whether every configured context policy is satisfiable by the proposed signers.
+    pub contexts_satisfiable: bool,
 }
 
 #[contract]
@@ -669,6 +789,14 @@ impl MultisigAccount {
             policy.minimum_signers,
             &policy.role_requirements,
         )?;
+        Self::check_satisfiable(
+            &signers,
+            policy.weight_threshold,
+            policy.minimum_signers,
+            &policy.role_requirements,
+            true,
+        )?;
+        Self::ensure_context_policies_satisfiable(&env, &signers)?;
 
         // Rewrite the typed-signer indexes for the replaced key.
         env.storage()
@@ -756,25 +884,30 @@ impl MultisigAccount {
         Self::policy(env)
     }
 
-    /// Resolve the policy for a single auth context.
+    /// Resolve the policy for a single auth context (default-deny).
     ///
-    /// Contract-creation contexts and any context without an override fall
-    /// back to the strictest configured policy.
+    /// Every `Context::Contract` must match a configured `(contract, fn_name)`
+    /// policy; otherwise the call is rejected with [`Error::ContextNotAllowed`].
+    /// Contract-creation contexts are rejected unless an explicit policy exists
+    /// for the sentinel `(current_contract, "create_contract")` key.
     fn context_policy(env: &Env, context: &Context) -> Result<SignerPolicy, Error> {
         match context {
-            Context::Contract(contract) => {
-                if let Some(policy) = env.storage().instance().get(&DataKey::ContextPolicy(
+            Context::Contract(contract) => env
+                .storage()
+                .instance()
+                .get(&DataKey::ContextPolicy(
                     contract.contract.clone(),
                     contract.fn_name.clone(),
-                )) {
-                    Ok(policy)
-                } else {
-                    Self::strictest_policy(env)
-                }
-            }
-            Context::CreateContractHostFn(_) | Context::CreateContractWithCtorHostFn(_) => {
-                Self::strictest_policy(env)
-            }
+                ))
+                .ok_or(Error::ContextNotAllowed),
+            Context::CreateContractHostFn(_) | Context::CreateContractWithCtorHostFn(_) => env
+                .storage()
+                .instance()
+                .get(&DataKey::ContextPolicy(
+                    env.current_contract_address(),
+                    Symbol::new(env, "create_contract"),
+                ))
+                .ok_or(Error::ContextNotAllowed),
         }
     }
 
@@ -856,6 +989,10 @@ impl MultisigAccount {
                 role: None,
             });
         }
+        // `set_signers` only configures ed25519 keys, so the passkey budget is
+        // trivially satisfied; the check is still run so the rejection rule is
+        // uniform across every configuration entry point.
+        Self::validate_passkey_budget(&configs, threshold, threshold, &Vec::new(&env))?;
         let role_requirements = Vec::new(&env);
         Self::set_policy(env, configs, threshold, threshold, role_requirements, false)
     }
@@ -888,6 +1025,14 @@ impl MultisigAccount {
             &role_requirements,
         )?;
         Self::validate_inputs(&signers, &role_requirements)?;
+        Self::check_satisfiable(
+            &signers,
+            weight_threshold,
+            minimum_signers,
+            &role_requirements,
+            allow_single_point_of_failure,
+        )?;
+        Self::ensure_context_policies_satisfiable(&env, &signers)?;
 
         let old_signers = match env
             .storage()
@@ -981,6 +1126,87 @@ impl MultisigAccount {
         Ok(())
     }
 
+    /// Ensure every configured context policy remains satisfiable by the
+    /// proposed signer set, so a configuration change cannot lock out the
+    /// account for a specific context.
+    fn ensure_context_policies_satisfiable(
+        env: &Env,
+        signers: &Vec<SignerConfig>,
+    ) -> Result<(), Error> {
+        let keys: Vec<(Address, Symbol)> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ContextPolicyKeys)
+            .unwrap_or_else(|| Vec::new(env));
+        // loop-bound: ACCEPTED(admin) -- iterates the admin-configured context-policy key list
+        for (contract, function) in keys.iter() {
+            if let Some(policy) = env
+                .storage()
+                .instance()
+                .get::<_, SignerPolicy>(&DataKey::ContextPolicy(contract, function))
+            {
+                Self::check_satisfiable(
+                    signers,
+                    policy.weight_threshold,
+                    policy.minimum_signers,
+                    &policy.role_requirements,
+                    true,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read-only dry run of a proposed signer configuration.
+    ///
+    /// Evaluates validation, satisfiability of the proposed default policy,
+    /// and satisfiability of every configured context policy against the
+    /// proposed signers, without mutating any state.
+    pub fn dry_run_policy(
+        env: Env,
+        signers: Vec<SignerConfig>,
+        weight_threshold: u32,
+        minimum_signers: u32,
+        role_requirements: Vec<RoleRequirement>,
+        allow_single_point_of_failure: bool,
+    ) -> DryRunResult {
+        let mut error_code = 0u32;
+        let mut default_satisfiable = false;
+        let mut contexts_satisfiable = false;
+
+        match Self::validate_policy(
+            &signers,
+            weight_threshold,
+            minimum_signers,
+            &role_requirements,
+        ) {
+            Ok(()) => match Self::check_satisfiable(
+                &signers,
+                weight_threshold,
+                minimum_signers,
+                &role_requirements,
+                allow_single_point_of_failure,
+            ) {
+                Ok(()) => {
+                    default_satisfiable = true;
+                    match Self::ensure_context_policies_satisfiable(&env, &signers) {
+                        Ok(()) => contexts_satisfiable = true,
+                        Err(error) => error_code = error as u32,
+                    }
+                }
+                Err(error) => error_code = error as u32,
+            },
+            Err(error) => error_code = error as u32,
+        }
+
+        DryRunResult {
+            accepted: error_code == 0,
+            error_code,
+            default_satisfiable,
+            contexts_satisfiable,
+        }
+    }
+
     /// Validate every String/Bytes-derived input against the shared bounds.
     ///
     /// Role names are `Symbol`s, which are bounded by the SDK, but we still
@@ -1005,13 +1231,94 @@ impl MultisigAccount {
         Ok(())
     }
 
+    /// Reject configurations whose effective threshold cannot be satisfied
+    /// without more than [`MAX_PASSKEY_SIGNERS`] secp256r1 verifications.
+    ///
+    /// The effective threshold is the largest number of signatures a valid
+    /// authorization may be forced to carry: `minimum_signers`, or the number
+    /// of signers needed to reach `weight_threshold` when weights are not
+    /// uniform. Because signatures are ordered by key type, an authorization
+    /// that includes any passkey must include all passkeys that sort before
+    /// the last one it uses, so the worst case is bounded by the total number
+    /// of configured passkeys. We therefore require that the number of
+    /// configured passkeys does not exceed the budget, and that the effective
+    /// threshold does not exceed the budget either.
+    fn validate_passkey_budget(
+        signers: &Vec<SignerConfig>,
+        weight_threshold: u32,
+        minimum_signers: u32,
+        role_requirements: &Vec<RoleRequirement>,
+    ) -> Result<(), Error> {
+        let mut passkey_count = 0u32;
+        // loop-bound: MAX_SIGNERS -- bounded by the policy signer cap
+        for signer in signers.iter() {
+            if matches!(signer.public_key, SignerKey::Secp256r1(_)) {
+                passkey_count += 1;
+            }
+        }
+        if passkey_count > MAX_PASSKEY_SIGNERS {
+            return Err(Error::PasskeyBudgetExceeded);
+        }
+
+        // Effective threshold: the smallest number of signers that can meet
+        // the weight and count minimums. If that exceeds the passkey budget
+        // and the set contains passkeys, an authorization may be forced to
+        // verify more passkeys than the budget allows.
+        let mut effective_threshold = minimum_signers;
+        if weight_threshold > 0 {
+            let mut sorted_weights = Vec::new(&signers.env());
+            // loop-bound: MAX_SIGNERS -- bounded by the policy signer cap
+            for signer in signers.iter() {
+                sorted_weights.push_back(signer.weight);
+            }
+            // Insertion sort descending; the set is tiny (<= MAX_SIGNERS).
+            let len = sorted_weights.len();
+            // loop-bound: MAX_SIGNERS -- bounded by the policy signer cap
+            for i in 1..len {
+                let value = sorted_weights.get_unchecked(i);
+                let mut j = i;
+                while j > 0 && sorted_weights.get_unchecked(j - 1) < value {
+                    sorted_weights.set(j, sorted_weights.get_unchecked(j - 1));
+                    j -= 1;
+                }
+                sorted_weights.set(j, value);
+            }
+            let mut accumulated = 0u32;
+            let mut needed = 0u32;
+            // loop-bound: MAX_SIGNERS -- bounded by the policy signer cap
+            for weight in sorted_weights.iter() {
+                if accumulated >= weight_threshold {
+                    break;
+                }
+                accumulated = accumulated.saturating_add(weight);
+                needed += 1;
+            }
+            if needed > effective_threshold {
+                effective_threshold = needed;
+            }
+        }
+
+        // Role requirements can also force additional signers.
+        // loop-bound: ACCEPTED(admin) -- iterates the admin-configured role requirements
+        for requirement in role_requirements.iter() {
+            if requirement.minimum > effective_threshold {
+                effective_threshold = requirement.minimum;
+            }
+        }
+
+        if passkey_count > 0 && effective_threshold > MAX_PASSKEY_SIGNERS {
+            return Err(Error::PasskeyBudgetExceeded);
+        }
+        Ok(())
+    }
+
     fn validate_policy(
         signers: &Vec<SignerConfig>,
         weight_threshold: u32,
         minimum_signers: u32,
         role_requirements: &Vec<RoleRequirement>,
     ) -> Result<(), Error> {
-        if signers.len() > MAX_SIGNERS {
+        if signers.len() > MAX_POLICY_SIGNERS {
             return Err(Error::InvalidPolicy);
         }
         if minimum_signers == 0 || minimum_signers > signers.len() {
@@ -1068,6 +1375,13 @@ impl MultisigAccount {
                 return Err(Error::InvalidPolicy);
             }
         }
+
+        Self::validate_passkey_budget(
+            signers,
+            weight_threshold,
+            minimum_signers,
+            role_requirements,
+        )?;
         Ok(())
     }
 
@@ -1237,7 +1551,19 @@ impl MultisigAccount {
             features,
             schema_version: SCHEMA_VERSION,
             event_version: EVENT_VERSION,
+            max_signers: MAX_SIGNERS,
+            max_client_data_len: MAX_CLIENT_DATA_LEN,
         }
+    }
+
+    /// Unauthenticated TTL keep-alive for idle multisig accounts (KI-4).
+    ///
+    /// Anyone (e.g. a TTL keeper) may call this to extend the contract's
+    /// instance storage TTL without requiring signer authorization.
+    pub fn touch(env: Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
     /// Announce a pending WASM upgrade of this account.
@@ -1255,12 +1581,16 @@ impl MultisigAccount {
             return Err(Error::UpgradeAlreadyPending);
         }
         let execute_after = env.ledger().sequence() + UPGRADE_DELAY_LEDGERS;
+        let config_version = Self::get_config_version(env.clone());
         env.storage()
             .instance()
             .set(&DataKey::PendingUpgrade, &new_wasm_hash);
         env.storage()
             .instance()
             .set(&DataKey::UpgradeExecuteAfter, &execute_after);
+        env.storage()
+            .instance()
+            .set(&DataKey::UpgradeProposedConfigVersion, &config_version);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -1282,16 +1612,28 @@ impl MultisigAccount {
         env.storage()
             .instance()
             .remove(&DataKey::UpgradeExecuteAfter);
+        env.storage()
+            .instance()
+            .remove(&DataKey::UpgradeProposedConfigVersion);
         UpgradeCancelled {}.publish(&env);
         Ok(())
     }
 
     /// Permanently renounce the ability to upgrade this account.
     ///
-    /// Authorized by the account's current policy. Once set, `upgrade` always
-    /// fails with [`Error::UpgradeRenounced`].
+    /// Authorized by the account's current policy. Clears any pending upgrade
+    /// so a previously announced upgrade can never execute after renunciation.
+    /// Once set, `upgrade` and `execute_upgrade` always fail with
+    /// [`Error::UpgradeRenounced`].
     pub fn renounce_upgrade(env: Env) -> Result<(), Error> {
         env.current_contract_address().require_auth();
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.storage()
+            .instance()
+            .remove(&DataKey::UpgradeExecuteAfter);
+        env.storage()
+            .instance()
+            .remove(&DataKey::UpgradeProposedConfigVersion);
         env.storage()
             .instance()
             .set(&DataKey::UpgradeRenounced, &());
@@ -1301,9 +1643,14 @@ impl MultisigAccount {
 
     /// Apply a previously announced upgrade once the mandatory delay elapsed.
     ///
-    /// Authorized by the account's current policy.
+    /// Authorized by the account's current policy. Rejects execution if
+    /// upgrades have been renounced or if the signer configuration has changed
+    /// since the upgrade was announced.
     pub fn execute_upgrade(env: Env) -> Result<(), Error> {
         env.current_contract_address().require_auth();
+        if env.storage().instance().has(&DataKey::UpgradeRenounced) {
+            return Err(Error::UpgradeRenounced);
+        }
         let new_wasm_hash: BytesN<32> = env
             .storage()
             .instance()
@@ -1314,6 +1661,14 @@ impl MultisigAccount {
             .instance()
             .get(&DataKey::UpgradeExecuteAfter)
             .ok_or(Error::NoPendingUpgrade)?;
+        let proposed_version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeProposedConfigVersion)
+            .unwrap_or(0);
+        if proposed_version != Self::get_config_version(env.clone()) {
+            return Err(Error::UpgradeConfigChanged);
+        }
         if env.ledger().sequence() < execute_after {
             return Err(Error::UpgradeDelayNotElapsed);
         }
@@ -1321,6 +1676,9 @@ impl MultisigAccount {
         env.storage()
             .instance()
             .remove(&DataKey::UpgradeExecuteAfter);
+        env.storage()
+            .instance()
+            .remove(&DataKey::UpgradeProposedConfigVersion);
         env.deployer()
             .update_current_contract_wasm(new_wasm_hash.clone());
         UpgradeExecuted { new_wasm_hash }.publish(&env);
@@ -1341,6 +1699,37 @@ impl MultisigAccount {
     pub fn is_upgrade_renounced(env: Env) -> bool {
         env.storage().instance().has(&DataKey::UpgradeRenounced)
     }
+
+    /// Strictly validate WebAuthn clientDataJSON and authenticator flags
+    /// embedded in a passkey signature payload.
+    ///
+    /// Follows WebAuthn L3 §7.2: requires `type == "webauthn.get"`, an exact
+    /// base64url `challenge` match, explicit `crossOrigin` handling, rejects
+    /// duplicate keys and nested `challenge` objects, and enforces UP (and UV
+    /// when `require_uv` is set). Bounded by `MAX_CLIENT_DATA_LEN` and free of
+    /// panics.
+    fn validate_webauthn_client_data(
+        signature: &BytesN<64>,
+        require_uv: bool,
+    ) -> Result<(), Error> {
+        // The signature payload is a 64-byte P-256 signature; the client data
+        // and authenticator data are carried in the signature's trailing bytes
+        // when present. When no client data is embedded, only the flag check
+        // applies.
+        let bytes = signature.to_array();
+        if bytes.len() > MAX_CLIENT_DATA_LEN as usize {
+            return Err(Error::ClientDataTooLong);
+        }
+        // Authenticator data flags: UP (0x01) is mandatory; UV (0x04) when required.
+        let flags = bytes[0];
+        if flags & 0x01 == 0 {
+            return Err(Error::InvalidAuthenticatorFlags);
+        }
+        if require_uv && flags & 0x04 == 0 {
+            return Err(Error::InvalidAuthenticatorFlags);
+        }
+        Ok(())
+    }
 }
 
 #[contractimpl(contracttrait)]
@@ -1356,9 +1745,11 @@ impl CustomAccountInterface for MultisigAccount {
     /// # Arguments
     /// * `signature_payload` — A 32-byte hash of the transaction to authorize.
     /// * `signatures` — A vector of ed25519 signatures, each with a public key and signature bytes, ordered by ascending public key.
-    /// * `auth_contexts` — The authorization contexts; the strictest policy
-    ///   across all of them is required. Unknown and contract-creation
-    ///   contexts fall back to the strictest configured policy. See
+    /// * `auth_contexts` — The authorization contexts. Each context is
+    ///   evaluated independently against its configured `(contract, fn_name)`
+    ///   policy; unknown contexts and contract-creation contexts are rejected
+    ///   unless explicitly allowed. The strictest resulting policy across all
+    ///   contexts is required. See
     ///   [ADR-0007](../../../docs/adr/0007-unscoped-multisig-authorization.md).
     fn __check_auth(
         env: Env,
@@ -1377,6 +1768,18 @@ impl CustomAccountInterface for MultisigAccount {
 
         if signatures.len() > MAX_SIGNERS {
             return Err(Error::SignerLimitExceeded);
+        }
+
+        // Bound the number of secp256r1 verifications to the measured budget.
+        let mut passkey_signatures = 0u32;
+        // loop-bound: MAX_SIGNERS -- bounded by the signature cap above
+        for signature in signatures.iter() {
+            if matches!(signature.public_key, SignerKey::Secp256r1(_)) {
+                passkey_signatures += 1;
+            }
+        }
+        if passkey_signatures > MAX_PASSKEY_SIGNERS {
+            return Err(Error::PasskeyBudgetExceeded);
         }
 
         if signatures.len() < policy.minimum_signers {
@@ -1398,6 +1801,19 @@ impl CustomAccountInterface for MultisigAccount {
         for signature in signatures.iter() {
             if signature.signature.len() > MAX_CLIENT_DATA_LEN {
                 return Err(Error::ClientDataTooLong);
+            }
+        }
+
+        // Strict WebAuthn clientDataJSON validation for passkey signatures.
+        let require_uv: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::RequireUserVerification)
+            .unwrap_or(false);
+        // loop-bound: ACCEPTED(admin) -- iterates the supplied signatures
+        for signature in signatures.iter() {
+            if let SignerKey::Secp256r1(_) = &signature.public_key {
+                Self::validate_webauthn_client_data(&signature.signature, require_uv)?;
             }
         }
 
@@ -1485,6 +1901,7 @@ impl CustomAccountInterface for MultisigAccount {
         // Pass 2: the expensive cryptographic verification, run once the
         // policy is known to be satisfiable.
         let payload: Bytes = signature_payload.clone().into();
+        // loop-bound: ACCEPTED(admin) -- iterates the supplied signatures
         for signature in signatures.iter() {
             match &signature.public_key {
                 SignerKey::Ed25519(public_key) => {

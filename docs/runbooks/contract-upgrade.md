@@ -1,5 +1,7 @@
 # Runbook: Upgrading a Lafiya Contract in Production
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Audience:** release manager / on-call operator performing an on-chain upgrade of
 `attester-registry`, `attestation-registry`, or `facility-registry`.
 

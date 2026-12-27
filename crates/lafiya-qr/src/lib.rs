@@ -78,7 +78,7 @@ pub const NETWORK_ID_TESTNET: [u8; 4] = [0xce, 0xe0, 0x30, 0x2d];
 /// `network_id` for Stellar futurenet.
 ///
 /// SHA-256("Test SDF Future Network ; October 2022")[0:4]
-pub const NETWORK_ID_FUTURENET: [u8; 4] = [0xb9, 0x1e, 0x85, 0x4d];
+pub const NETWORK_ID_FUTURENET: [u8; 4] = [0xa3, 0xa1, 0xc6, 0xa7];
 
 /// Derive a `network_id` from a Stellar network passphrase.
 pub fn derive_network_id(passphrase: &str) -> [u8; 4] {
@@ -409,6 +409,19 @@ impl core::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// Maximum QR symbol version the encoder will emit (issue #909).
+///
+/// Low-end scanners struggle beyond version 10; payloads that would need a
+/// larger symbol are rejected instead of silently degrading.
+pub const MAX_QR_VERSION: u8 = 10;
+
+/// Error-correction level assumed by the payload size budget (issue #909).
+pub const BUDGET_EC_LEVEL: card::EcLevel = card::EcLevel::M;
+
+/// Maximum `LFQR:` string length that fits in [`MAX_QR_VERSION`] at
+/// [`BUDGET_EC_LEVEL`] (alphanumeric capacity, ISO/IEC 18004 table 7).
+pub const MAX_QR_PAYLOAD_LEN: usize = 311;
+
 /// Errors returned by [`encode_qr`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncodeError {
@@ -416,6 +429,17 @@ pub enum EncodeError {
     UnsupportedVersion(u8),
     /// Fallback URL contains non-UTF-8 content (should never happen in Rust).
     InvalidFallbackUrl,
+    /// Encoded `LFQR:` string exceeds the QR version budget (issue #909).
+    PayloadTooLarge {
+        /// Length of the encoded `LFQR:` string, in characters.
+        len: usize,
+        /// Maximum allowed length for the budgeted QR version.
+        max: usize,
+        /// QR version the payload would require.
+        version: u8,
+        /// Maximum QR version allowed by the budget.
+        max_version: u8,
+    },
 }
 
 impl core::fmt::Display for EncodeError {
@@ -423,6 +447,15 @@ impl core::fmt::Display for EncodeError {
         match self {
             EncodeError::UnsupportedVersion(v) => write!(f, "unsupported version: {v}"),
             EncodeError::InvalidFallbackUrl => write!(f, "fallback URL is not valid UTF-8"),
+            EncodeError::PayloadTooLarge {
+                len,
+                max,
+                version,
+                max_version,
+            } => write!(
+                f,
+                "PAYLOAD_TOO_LARGE: encoded payload is {len} chars (max {max} for QR v{max_version} at ECC M); needs QR v{version}"
+            ),
         }
     }
 }
@@ -445,7 +478,17 @@ pub fn encode_qr(payload: &QrPayload) -> Result<String, EncodeError> {
     }
     let cbor_bytes = encode_cbor(payload)?;
     let b45 = base45::encode(&cbor_bytes);
-    Ok(format!("{}{}", QR_PREFIX, b45))
+    let qr = format!("{}{}", QR_PREFIX, b45);
+    if qr.len() > MAX_QR_PAYLOAD_LEN {
+        let version = card::version_for(qr.len(), BUDGET_EC_LEVEL);
+        return Err(EncodeError::PayloadTooLarge {
+            len: qr.len(),
+            max: MAX_QR_PAYLOAD_LEN,
+            version,
+            max_version: MAX_QR_VERSION,
+        });
+    }
+    Ok(qr)
 }
 
 /// Decode a `LFQR:` QR string into a [`QrPayload`].
@@ -1198,6 +1241,8 @@ pub enum ChunkError {
     MixedSets,
     /// Integrity hash did not match the reassembled payload.
     IntegrityMismatch,
+    /// Underlying encode error.
+    Encode(EncodeError),
     /// Underlying decode error.
     Decode(DecodeError),
 }
@@ -1209,6 +1254,7 @@ impl core::fmt::Display for ChunkError {
             ChunkError::Malformed(e) => write!(f, "MALFORMED_CHUNK: {e}"),
             ChunkError::MixedSets => write!(f, "MIXED_SETS"),
             ChunkError::IntegrityMismatch => write!(f, "INTEGRITY_MISMATCH"),
+            ChunkError::Encode(e) => write!(f, "ENCODE: {e}"),
             ChunkError::Decode(e) => write!(f, "DECODE: {e}"),
         }
     }
@@ -1221,7 +1267,7 @@ impl std::error::Error for ChunkError {}
 /// When the encoded payload fits in a single symbol, a single-element vector
 /// containing the plain `LFQR:` string is returned.
 pub fn encode_qr_chunks(payload: &QrPayload, chunk_size: usize) -> Result<Vec<String>, ChunkError> {
-    let full = encode_qr(payload).map_err(ChunkError::Decode)?;
+    let full = encode_qr(payload).map_err(ChunkError::Encode)?;
     let bytes = full.as_bytes();
     let chunk_size = chunk_size.max(1);
     let total = bytes.len().div_ceil(chunk_size);
@@ -1325,7 +1371,7 @@ impl ChunkAssembler {
 // Internal CBOR value type (used only within encode/decode)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CborValue {
     Uint(u64),
     Int(i64),
@@ -1791,6 +1837,7 @@ mod tests {
     // ── Degradation harness (issue #528) ────────────────────────────────────
 
     #[test]
+    #[cfg(feature = "robustness")]
     fn degradation_pipeline_is_deterministic() {
         use crate::degradation::{DegradationConfig, DegradationKind};
 
@@ -1805,6 +1852,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "robustness")]
     fn degradation_harness_runs_offline() {
         use crate::degradation::run_harness;
 

@@ -109,8 +109,22 @@ impl Salt {
     ///
     /// `bytes` is moved in by value; the caller is responsible for zeroizing
     /// any other copy it still holds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` fails [`validate_salt_entropy`] (all-zero, a single
+    /// repeated byte, or a short repeating pattern). Use
+    /// [`Salt::try_from_bytes`] to handle weak salts without panicking.
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Salt(bytes)
+        Self::try_from_bytes(bytes).expect("salt failed entropy validation")
+    }
+
+    /// Create a salt from a fixed byte array, rejecting weak salts.
+    ///
+    /// See [`validate_salt_entropy`] for the exact rules.
+    pub fn try_from_bytes(bytes: [u8; 32]) -> Result<Self, SaltEntropyError> {
+        validate_salt_entropy(&bytes)?;
+        Ok(Salt(bytes))
     }
 
     /// Get the salt as a byte slice for storage/transmission.
@@ -167,6 +181,85 @@ mod secret_type_guards {
 
     assert_not_impl!(Salt: Clone, Copy, core::fmt::Debug, core::fmt::Display);
 }
+
+/// Minimum number of distinct byte values a salt must contain.
+///
+/// A 32-byte salt with fewer than this many distinct byte values is either
+/// all-zero, a single repeated byte, or a short repeating pattern — all of
+/// which collapse the salt's entropy to a handful of bits and make the
+/// commitment cheap to brute-force. See the "Salt entropy" section of the
+/// crate README for the cost analysis.
+pub const MIN_SALT_DISTINCT_BYTES: usize = 8;
+
+/// Reject salts that carry too little entropy to resist brute force.
+///
+/// A salt is rejected when it is shorter than [`MIN_SALT_DISTINCT_BYTES`]
+/// bytes, when it is all-zero, when it is a single repeated byte, or when it
+/// is a short repeating pattern (e.g. `[0xAB; 32]` or `0..=15` repeated).
+/// The check is a cheap structural filter, not an entropy estimator: a salt
+/// that passes may still be weak if the caller generated it badly, so callers
+/// must draw salts from a CSPRNG.
+pub fn validate_salt_entropy(salt: &[u8]) -> Result<(), SaltEntropyError> {
+    if salt.len() < MIN_SALT_DISTINCT_BYTES {
+        return Err(SaltEntropyError::TooShort { len: salt.len() });
+    }
+    if salt.iter().all(|&b| b == 0) {
+        return Err(SaltEntropyError::AllZero);
+    }
+    if salt.iter().all(|&b| b == salt[0]) {
+        return Err(SaltEntropyError::RepeatedByte { byte: salt[0] });
+    }
+    // Reject any salt whose period is shorter than MIN_SALT_DISTINCT_BYTES:
+    // a repeating pattern of period p has at most p distinct byte values.
+    let mut distinct = [false; 256];
+    let mut count = 0usize;
+    for &b in salt {
+        if !distinct[b as usize] {
+            distinct[b as usize] = true;
+            count += 1;
+        }
+    }
+    if count < MIN_SALT_DISTINCT_BYTES {
+        return Err(SaltEntropyError::LowEntropy { distinct: count });
+    }
+    Ok(())
+}
+
+/// Why a salt was rejected by [`validate_salt_entropy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaltEntropyError {
+    /// The salt is shorter than [`MIN_SALT_DISTINCT_BYTES`] bytes.
+    TooShort { len: usize },
+    /// Every byte of the salt is zero.
+    AllZero,
+    /// Every byte of the salt is the same value.
+    RepeatedByte { byte: u8 },
+    /// The salt contains fewer than [`MIN_SALT_DISTINCT_BYTES`] distinct byte
+    /// values, which is what a short repeating pattern produces.
+    LowEntropy { distinct: usize },
+}
+
+impl fmt::Display for SaltEntropyError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            SaltEntropyError::TooShort { len } => write!(
+                f,
+                "salt must be at least {MIN_SALT_DISTINCT_BYTES} bytes, got {len}"
+            ),
+            SaltEntropyError::AllZero => write!(f, "salt must not be all zero"),
+            SaltEntropyError::RepeatedByte { byte } => {
+                write!(f, "salt must not be a repeated byte (0x{byte:02x})")
+            }
+            SaltEntropyError::LowEntropy { distinct } => write!(
+                f,
+                "salt has only {distinct} distinct byte values, need at least {MIN_SALT_DISTINCT_BYTES}"
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for SaltEntropyError {}
 
 /// Compare two 32-byte commitments in constant time.
 ///
@@ -376,6 +469,113 @@ pub fn verify_v1_salted(
 ) -> Result<bool, EncodeError> {
     let recomputed = commit_v1_salted(salt, fields)?;
     Ok(commitments_eq(&recomputed, expected))
+}
+
+/// Commitment suite identifier (ADR-0019 §3): each LRC version fixes its hash.
+/// A new hash means a new suite, never a new hash id beside an old version.
+pub const SUITE_LRC1: u8 = VERSION_V1;
+/// Reserved suite id for the SHA-256 successor (ADR-0019 §3, not yet active).
+pub const SUITE_LRC2: u8 = 0x02;
+
+/// A commitment suite a verifier is willing to accept, with an optional
+/// deprecation cut-off (Unix seconds). After the cut-off the suite is
+/// rejected even though its algorithm is still known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuitePolicy {
+    /// Suite id (`SUITE_LRC1`, …).
+    pub suite: u8,
+    /// Unix timestamp after which this suite is rejected. `None` = no cut-off.
+    pub deprecated_after: Option<u64>,
+}
+
+impl SuitePolicy {
+    /// A suite accepted indefinitely.
+    pub const fn active(suite: u8) -> Self {
+        Self {
+            suite,
+            deprecated_after: None,
+        }
+    }
+
+    /// A suite accepted until `cutoff` (Unix seconds), rejected at/after it.
+    pub const fn deprecated_after(suite: u8, cutoff: u64) -> Self {
+        Self {
+            suite,
+            deprecated_after: Some(cutoff),
+        }
+    }
+
+    /// Whether this suite is accepted at `now` (Unix seconds).
+    pub fn accepts(&self, now: u64) -> bool {
+        match self.deprecated_after {
+            None => true,
+            Some(cutoff) => now < cutoff,
+        }
+    }
+}
+
+/// Error returned by [`verify_with_policy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    /// The suite is not in the verifier's configured set.
+    UnsupportedSuite { suite: u8 },
+    /// The suite is configured but its deprecation cut-off has passed.
+    DeprecatedSuite { suite: u8, cutoff: u64 },
+    /// Encoding failed while recomputing the commitment.
+    Encode(EncodeError),
+}
+
+impl From<EncodeError> for VerifyError {
+    fn from(e: EncodeError) -> Self {
+        VerifyError::Encode(e)
+    }
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            VerifyError::UnsupportedSuite { suite } => {
+                write!(f, "unsupported commitment suite {suite:#04x}")
+            }
+            VerifyError::DeprecatedSuite { suite, cutoff } => {
+                write!(f, "commitment suite {suite:#04x} deprecated after {cutoff}")
+            }
+            VerifyError::Encode(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for VerifyError {}
+
+/// Verify a salted commitment against a configured set of suites and
+/// deprecation dates (ADR-0019 §3). During a transition window both v1 and a
+/// successor suite verify; once a suite's cut-off passes it is rejected.
+///
+/// The suite id is bound into the preimage through the version byte, so a
+/// verifier never trusts an unauthenticated algorithm field.
+pub fn verify_with_policy(
+    suite: u8,
+    policy: &[SuitePolicy],
+    now: u64,
+    salt: &Salt,
+    fields: &[FieldValue],
+    expected: &[u8; 32],
+) -> Result<bool, VerifyError> {
+    let entry = policy
+        .iter()
+        .find(|p| p.suite == suite)
+        .ok_or(VerifyError::UnsupportedSuite { suite })?;
+    if !entry.accepts(now) {
+        return Err(VerifyError::DeprecatedSuite {
+            suite,
+            cutoff: entry.deprecated_after.unwrap_or(0),
+        });
+    }
+    match suite {
+        SUITE_LRC1 => Ok(verify_v1_salted(salt, fields, expected)?),
+        other => Err(VerifyError::UnsupportedSuite { suite: other }),
+    }
 }
 
 /// Decode a LRC-1 canonical payload back into fields (round-trip verification).

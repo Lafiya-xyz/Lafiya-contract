@@ -7,14 +7,16 @@ on:
 
 permissions:
   contents: read
+  issues: write   # required for auto-issue on failure (#853)
 
 jobs:
+  # ── Pool-only extended property run ───────────────────────────────────────
   properties:
     name: Stateful model + fuzz (extended)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run extended profile
@@ -27,15 +29,65 @@ jobs:
           name: incentive-pool-proptest-regressions
           path: contracts/incentive-pool/proptest-regressions/
 
+  # ── Cross-contract fuzzing with real attester-registry (#853) ─────────────
+  cross-contract-fuzz:
+    name: Cross-contract fuzz (real attester-registry, 20 min)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run cross-contract fuzz
+        run: >
+          cargo test -p incentive-pool --release --features nightly
+          -- nightly_fuzz_test --nocapture
+        env:
+          # 20 minutes of wall-clock fuzzing: set a large case count and rely
+          # on the job timeout; proptest's elapsed-time awareness trims the
+          # run to fit within the budget.
+          PROPTEST_CASES: 200000
+      - name: Upload minimized failing seeds
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: incentive-pool-nightly-seeds
+          path: contracts/incentive-pool/proptest-regressions/
+      - name: Open issue on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = `[nightly] incentive-pool cross-contract fuzz failed (${context.runId})`;
+            const body = [
+              '## Nightly fuzz failure',
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              '',
+              'Minimized seeds uploaded as `incentive-pool-nightly-seeds` artifact.',
+              '',
+              'Reproduce locally:',
+              '```sh',
+              'PROPTEST_CASES=1000 cargo test -p incentive-pool --release --features nightly \\',
+              '  -- nightly_fuzz_test::cross_contract_fuzz --nocapture',
+              '```',
+            ].join('\n');
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: ['bug', 'nightly', 'incentive-pool'],
+            });
+
+  # ── Testnet rehearsal (weekly + manual dispatch) ──────────────────────────
   testnet-rehearsal:
     name: Testnet rehearsal (real USDC SAC)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Weekly on Sunday, plus manual dispatch. Kept separate from the nightly
-    # property run so a flaky testnet does not mask property failures.
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 2 * * *'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Stellar CLI
@@ -46,8 +98,6 @@ jobs:
         id: rehearsal
         env:
           STELLAR_NETWORK: testnet
-          # Testnet-only donor secret, provided via repository secrets.
-          # Never commit real secrets; this key holds only testnet funds.
           STELLAR_DONOR_SECRET: ${{ secrets.INCENTIVE_POOL_TESTNET_DONOR_SECRET }}
           REHEARSAL_REPORT_PATH: ${{ github.workspace }}/rehearsal-report.json
         run: |
@@ -67,5 +117,5 @@ jobs:
       - name: Fail on non-green rehearsal
         if: steps.rehearsal.outcome != 'success'
         run: |
-          echo "::error::Testnet rehearsal did not report green; see incentive-pool-testnet-rehearsal-report artifact."
+          echo "::error::Testnet rehearsal did not report green."
           exit 1

@@ -1,3 +1,4 @@
+import { rpc } from "@stellar/stellar-sdk";
 import { Client as AttestationClient } from "@lafiya/attestation-registry";
 import { Client as AttesterClient } from "@lafiya/attester-registry";
 import { Client as StatusListClient } from "@lafiya/status-list";
@@ -100,6 +101,11 @@ export class BindingsChainReader implements ChainReader {
   readonly source = "rpc" as const;
 
   constructor(private readonly options: BindingsChainReaderOptions = {}) {}
+
+  async getLatestLedger(trust: NetworkTrust): Promise<number> {
+    const server = new rpc.Server(trust.rpcUrl);
+    return (await server.getLatestLedger()).sequence;
+  }
 
   private clientOptions(trust: NetworkTrust, contractId: string) {
     return {

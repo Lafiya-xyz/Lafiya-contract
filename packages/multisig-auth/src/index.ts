@@ -15,6 +15,7 @@
  * `readCeremony`/`writeCeremony` below).
  */
 import { Buffer } from "buffer";
+export * from "./proposal.js";
 import { Keypair, StrKey, hash, nativeToScVal, xdr } from "@stellar/stellar-sdk";
 
 /**
@@ -58,6 +59,48 @@ export interface CollectedSignature {
   publicKey: string;
   /** Raw 64-byte ed25519 signature over the payload from `buildAuthPayload`. */
   signature: Uint8Array;
+}
+
+/**
+ * Runtime limits advertised by `multisig-account::get_interface()`.
+ * Off-chain tooling should read these from the contract's `InterfaceInfo`
+ * rather than hard-coding `MAX_SIGNERS` or `MAX_CLIENT_DATA_LEN`.
+ */
+export interface MultisigLimits {
+  maxSigners: number;
+  maxClientDataLen: number;
+}
+
+/** Fallback limits matching `contracts/multisig-account` defaults when offline. */
+export const DEFAULT_MULTISIG_LIMITS: Readonly<MultisigLimits> = Object.freeze({
+  maxSigners: 16,
+  maxClientDataLen: 1024,
+});
+
+/**
+ * Extract `MultisigLimits` from a decoded `get_interface()` response (accepting
+ * either snake_case XDR/JSON keys or camelCase binding keys).
+ */
+export function parseInterfaceLimits(
+  info: {
+    max_signers?: number;
+    maxSigners?: number;
+    max_client_data_len?: number;
+    maxClientDataLen?: number;
+  },
+): MultisigLimits {
+  const maxSigners = info.max_signers ?? info.maxSigners ?? DEFAULT_MULTISIG_LIMITS.maxSigners;
+  const maxClientDataLen =
+    info.max_client_data_len ?? info.maxClientDataLen ?? DEFAULT_MULTISIG_LIMITS.maxClientDataLen;
+  if (!Number.isInteger(maxSigners) || maxSigners <= 0) {
+    throw new Error(`invalid max_signers from get_interface(): ${String(maxSigners)}`);
+  }
+  if (!Number.isInteger(maxClientDataLen) || maxClientDataLen <= 0) {
+    throw new Error(
+      `invalid max_client_data_len from get_interface(): ${String(maxClientDataLen)}`,
+    );
+  }
+  return { maxSigners, maxClientDataLen };
 }
 
 /**
@@ -360,6 +403,31 @@ export function verifyCeremony(ceremony: CeremonyFile): CeremonyFile {
 }
 
 /**
+ * Re-derive the auth payload hash locally from a ceremony's `entryXdr` and
+ * verify it against the ceremony's recorded `payloadHex`. This is the check a
+ * signer must run immediately before using a key: the human-readable intent
+ * shown to the signer is rendered only from the decoded XDR, and the bytes
+ * signed are the locally re-derived hash -- never a coordinator-supplied
+ * value. Throws on any mismatch.
+ *
+ * Returns the locally derived payload bytes (the exact 32 bytes to sign).
+ */
+export function verifyCeremonyPayload(ceremony: CeremonyFile): Uint8Array {
+  const entry = xdr.SorobanAuthorizationEntry.fromXDR(ceremony.entryXdr, "base64");
+  const derivedPayload = buildAuthPayload(
+    entry,
+    ceremony.networkPassphrase,
+    ceremony.validUntilLedger,
+  );
+  if (Buffer.from(derivedPayload).toString("hex") !== ceremony.payloadHex) {
+    throw new Error(
+      "ceremony payloadHex does not match the locally re-derived auth payload (tampered intent)",
+    );
+  }
+  return derivedPayload;
+}
+
+/**
  * Add one signature to a ceremony, verifying it is over the ceremony's own
  * `payloadHex` before accepting it (a signature collected against a stale
  * payload -- e.g. after `validUntilLedger` was bumped -- must never be
@@ -370,7 +438,7 @@ export function addSignatureToCeremony(
   publicKey: string,
   signature: Uint8Array,
 ): CeremonyFile {
-  const payload = Buffer.from(ceremony.payloadHex, "hex");
+  const payload = Buffer.from(verifyCeremonyPayload(ceremony));
   if (!Keypair.fromPublicKey(publicKey).verify(payload, Buffer.from(signature))) {
     throw new Error(
       `signature from ${publicKey} does not verify against this ceremony's payload`,
@@ -396,6 +464,8 @@ export function mergeSignatureBundle(
   ceremony: CeremonyFile,
   bundle: CeremonyFile,
 ): CeremonyFile {
+  verifyCeremonyPayload(ceremony);
+  verifyCeremonyPayload(bundle);
   if (
     bundle.entryXdr !== ceremony.entryXdr ||
     bundle.payloadHex !== ceremony.payloadHex
@@ -420,6 +490,7 @@ export function mergeSignatureBundle(
 export function finalizeCeremony(
   ceremony: CeremonyFile,
 ): xdr.SorobanAuthorizationEntry {
+  verifyCeremonyPayload(ceremony);
   const entry = xdr.SorobanAuthorizationEntry.fromXDR(ceremony.entryXdr, "base64");
   const sigs: CollectedSignature[] = ceremony.signatures.map((s) => ({
     publicKey: s.publicKey,
@@ -548,5 +619,13 @@ export function requiredSigners(
 }
 
 export * from "./passkey.js";
-export * from "./intent.js";
+export {
+  buildSigningIntent,
+  decodeIntentFromXdr,
+  renderIntent,
+  verifySigningIntent,
+  intentPayloadHash,
+  type SigningIntent,
+  type DecodedIntent,
+} from "./intent.js";
 export * from "./vectors.js";

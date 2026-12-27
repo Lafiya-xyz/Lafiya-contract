@@ -64,6 +64,9 @@ jobs:
             --ledger-from "$START_LEDGER" --ledger-to "$to" --contracts "$CONTRACTS" \
             --out site
           cp pages/dashboard/events.jsonl site/events.jsonl
+          # Governance feed (admin actions only), unsigned here; signed below.
+          python3 dashboard/governance/feed.py --events pages/dashboard/events.jsonl \
+            --out site/governance
       - name: Sign snapshot
         # Optional: set secret LAFIYA_DASHBOARD_SIGNING_KEY (Ed25519 PEM). Without it
         # the snapshot is published unsigned. Rotation: dashboard/VERIFY.md.
@@ -74,6 +77,8 @@ jobs:
             umask 077
             printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/snapshot.key"
             python3 dashboard/snapshot.py sign --data site/data --key "$RUNNER_TEMP/snapshot.key"
+            openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/snapshot.key" \
+              -in site/governance/digest.json -out site/governance/digest.sig
             rm -f "$RUNNER_TEMP/snapshot.key"
           fi
       - name: Deploy to GitHub Pages

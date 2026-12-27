@@ -898,6 +898,7 @@ impl FacilityRegistry {
         // any, lives in that page.
         let mut lo: u32 = 0;
         let mut hi: u32 = header.pages;
+        // loop-bound: MAX_AFFILIATION_PAGES -- binary search over <=125 pages, <=7 reads
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let page = Self::page(&env, facility_id, &attester, mid);
@@ -911,6 +912,7 @@ impl FacilityRegistry {
         let candidate = lo.saturating_sub(1);
         let page = Self::page(&env, facility_id, &attester, candidate);
         page.iter()
+            // loop-bound: AFFILIATION_PAGE_SIZE -- one page, in-memory
             .any(|p| p.since <= timestamp && p.until.is_none_or(|until| timestamp < until))
     }
 
@@ -941,6 +943,7 @@ impl FacilityRegistry {
         }
         let end = cursor.saturating_add(effective_limit).min(header.total);
         let mut idx = cursor;
+        // loop-bound: MAX_PERIOD_LIMIT -- <=64 periods per call
         while idx < end {
             let page_no = idx / AFFILIATION_PAGE_SIZE;
             let offset = idx % AFFILIATION_PAGE_SIZE;
@@ -1235,11 +1238,12 @@ impl FacilityRegistry {
         jurisdiction: &String,
         issuing_authority: &String,
         facility_code: &String,
-    ) -> Result<FacilityId, Error> {
-        let country = Self::check_jurisdiction(jurisdiction)?;
-        Self::check_code(issuing_authority, None)?;
-        Self::check_code(facility_code, Some(country))?;
-        let mut buf = Bytes::from_slice(env, FACILITY_ID_DOMAIN);
+    ) -> FacilityId {
+        let mut buf = Vec::new(env);
+        // loop-bound: FACILITY_ID_DOMAIN -- fixed compile-time prefix
+        for byte in FACILITY_ID_DOMAIN {
+            buf.push_back(*byte);
+        }
         buf.push_back(0);
         buf.append(&jurisdiction.to_bytes());
         buf.push_back(0);
@@ -1254,10 +1258,12 @@ impl FacilityRegistry {
         env: &Env,
         jurisdiction: &String,
         facility_code: &String,
-    ) -> Result<BytesN<32>, Error> {
-        let country = Self::check_jurisdiction(jurisdiction)?;
-        Self::check_code(facility_code, Some(country))?;
-        let mut buf = Bytes::from_slice(env, FACILITY_ID_DOMAIN);
+    ) -> BytesN<32> {
+        let mut buf = Vec::new(env);
+        // loop-bound: FACILITY_ID_DOMAIN -- fixed compile-time prefix
+        for byte in FACILITY_ID_DOMAIN {
+            buf.push_back(*byte);
+        }
         buf.push_back(1);
         buf.extend_from_slice(&country);
         buf.push_back(0);
@@ -1265,11 +1271,13 @@ impl FacilityRegistry {
         Ok(env.crypto().sha256(&buf).to_bytes())
     }
 
-    /// Require `CC` or `CC-SSS` (uppercase ISO 3166-1/-2) and return `CC`.
-    fn check_jurisdiction(value: &String) -> Result<[u8; 2], Error> {
-        let len = value.len();
-        if len > MAX_JURISDICTION_LEN {
-            return Err(Error::InputTooLong);
+    fn push_string(env: &Env, buf: &mut Vec<u8>, value: &String) {
+        let bytes = value.to_bytes();
+        let mut i = 0;
+        // loop-bound: ACCEPTED(caller) -- caller-supplied string, in-memory copy paid for by the caller
+        while i < bytes.len() {
+            buf.push_back(bytes.get(i).unwrap_or(0));
+            i += 1;
         }
         let mut buf = [0u8; MAX_JURISDICTION_LEN as usize];
         let bytes = &mut buf[..len as usize];
