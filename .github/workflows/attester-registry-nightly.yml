@@ -1,0 +1,28 @@
+name: Attester registry nightly properties
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  properties:
+    name: is_attester_at stateful model (10k cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run extended profile
+        run: cargo test -p attester-registry --release -- stateful_test --nocapture
+        env:
+          PROPTEST_CASES: 10000
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: attester-registry-proptest-regressions
+          path: contracts/attester-registry/proptest-regressions/

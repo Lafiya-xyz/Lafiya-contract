@@ -39,6 +39,12 @@ env:
   CARGO_TERM_COLOR: always
   TAG: ${{ inputs.tag || github.ref_name }}
   DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+  # Digest-pinned builder image (see docs/releasing.md#reproducible-wasm).
+  # Bump the digest and the pinned toolchain together.
+  WASM_BUILDER_IMAGE: ghcr.io/lafiya-labs/wasm-builder@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  # Fixed prefix used for --remap-path-prefix so absolute workspace paths
+  # never leak into the wasm debug info / panic messages.
+  WASM_REMAP_PREFIX: /lafiya
 
 jobs:
   release:
@@ -65,7 +71,26 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       - name: Reproducible contract wasm (pinned container)
-        run: make wasm-reproducible
+        run: |
+          set -euo pipefail
+          # SOURCE_DATE_EPOCH is the commit timestamp so two runners building
+          # the same commit embed identical timestamps.
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          docker run --rm \
+            -v "$PWD":/src \
+            -w /src \
+            -e SOURCE_DATE_EPOCH \
+            -e RUSTFLAGS="--remap-path-prefix=/src=${WASM_REMAP_PREFIX}" \
+            "$WASM_BUILDER_IMAGE" \
+            make wasm-reproducible
+
+      - name: Record wasm digests
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          sha256sum target/wasm32v1-none/release/*.wasm | sort -k2 > dist/wasm-sha256.txt
+          cat dist/wasm-sha256.txt
+=======
 
       - name: Assert provenance metadata in every wasm
         run: python3 scripts/check_wasm_meta.py --require-all --commit "$(git rev-parse HEAD)" target/wasm32v1-none/release/*.wasm
@@ -99,6 +124,14 @@ jobs:
           cp security/vex/vex.cdx.json dist/vex.cdx.json
           python3 scripts/validate_sboms.py --vex dist/vex.cdx.json dist/*.sbom.cdx.json
 
+      # Keyless Sigstore signature per SBOM, recorded in Rekor; the attestation
+      # is verified with `gh attestation verify` (docs/releasing.md#sboms-and-vex).
+      - name: Attest SBOMs (Sigstore)
+        if: env.DRY_RUN != 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: "dist/*.sbom.cdx.json"
+
       - name: Generate + validate release manifest
         run: |
           python3 scripts/generate_release_manifest.py --pretty \
@@ -130,6 +163,25 @@ jobs:
                   f"found: {sorted(n for n in names if n)}"
               )
           PY
+
+      - name: Generate SLSA build provenance for wasm artifacts
+        uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
+        with:
+          subject-path: target/wasm32v1-none/release/*.wasm
+
+      - name: Collect attestation bundles next to wasm assets
+        run: |
+          set -euo pipefail
+          mkdir -p dist/attestations
+          for wasm in target/wasm32v1-none/release/*.wasm; do
+            cp "$wasm" dist/
+            gh attestation download "$wasm" \
+              --repo "$GITHUB_REPOSITORY" \
+              --predicate-type https://slsa.dev/provenance/v1 \
+              -d dist/attestations || true
+          done
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -168,3 +220,51 @@ jobs:
           gh pr create --base main --head "$branch" \
             --title "chore(fixtures): add $TAG wasm to upgrade-compatibility fixtures" \
             --body "Automated follow-up to the $TAG release: the released wasm (see SHA256SUMS) as the \`previous\` side of future upgrade-compatibility tests."
+
+  reproducibility-check:
+    name: Independent rebuild (byte-identical wasm)
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: release-${{ env.TAG }}
+          path: dist
+
+      - name: Rebuild wasm in pinned container
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          docker run --rm \
+            -v "$PWD":/src \
+            -w /src \
+            -e SOURCE_DATE_EPOCH \
+            -e RUSTFLAGS="--remap-path-prefix=/src=${WASM_REMAP_PREFIX}" \
+            "$WASM_BUILDER_IMAGE" \
+            make wasm-reproducible
+
+      - name: Assert byte-identical wasm
+        run: |
+          set -euo pipefail
+          sha256sum target/wasm32v1-none/release/*.wasm | sort -k2 > rebuilt-sha256.txt
+          cat rebuilt-sha256.txt
+          if ! diff -u dist/wasm-sha256.txt rebuilt-sha256.txt; then
+            echo "::error::Rebuilt wasm digests differ from the release build; the build is not reproducible."
+            exit 1
+          fi
+          for wasm in target/wasm32v1-none/release/*.wasm; do
+            base=$(basename "$wasm")
+            if ! cmp -s "$wasm" "dist/$base"; then
+              echo "::error::$base is not byte-identical to the released artifact."
+              exit 1
+            fi
+          done

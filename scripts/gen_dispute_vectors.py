@@ -63,13 +63,20 @@ def vector(name, network, cid, record_hash, key, nonce, expires_at):
 
 TESTNET = "Test SDF Network ; September 2015"
 PUBNET = "Public Global Stellar Network ; September 2015"
-base = dict(cid=bytes(range(32)), record_hash=bytes([0xAB] * 32), key=bytes([0x11] * 32))
-vectors = [
-    vector("testnet-basic", TESTNET, nonce=1, expires_at=1_700_000_000, **base),
-    vector("pubnet-same-inputs", PUBNET, nonce=1, expires_at=1_700_000_000, **base),
-    vector("other-contract", TESTNET, nonce=1, expires_at=1_700_000_000,
-           **{**base, "cid": bytes([0xFF] * 32)}),
-    vector("max-nonce", TESTNET, nonce=2**64 - 1, expires_at=2**64 - 1, **base),
-]
-OUT.write_text(json.dumps({"domain": DOMAIN.decode(), "vectors": vectors}, indent=2) + "\n")
-print(f"wrote {OUT}")
+
+
+def main() -> None:
+    base = dict(cid=bytes(range(32)), record_hash=bytes([0xAB] * 32), key=bytes([0x11] * 32))
+    vectors = [
+        vector("testnet-basic", TESTNET, nonce=1, expires_at=1_700_000_000, **base),
+        vector("pubnet-same-inputs", PUBNET, nonce=1, expires_at=1_700_000_000, **base),
+        vector("other-contract", TESTNET, nonce=1, expires_at=1_700_000_000,
+               **{**base, "cid": bytes([0xFF] * 32)}),
+        vector("max-nonce", TESTNET, nonce=2**64 - 1, expires_at=2**64 - 1, **base),
+    ]
+    OUT.write_text(json.dumps({"domain": DOMAIN.decode(), "vectors": vectors}, indent=2) + "\n")
+    print(f"wrote {OUT}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,5 +1,7 @@
 # Runbook: Relayer and Sponsor Account Operations
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Incident severity:** **SEV2** for sponsor exhaustion or a relayer outage;
 **SEV1** for sponsor key compromise. Roles: IC = on-call maintainer, operations
 lead = relayer operator, communications lead = communications lead. See
