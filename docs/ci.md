@@ -54,7 +54,6 @@ TypeScript bindings. It runs when contracts, the bindings, or the specs change, 
   checked the same way. Map key ordering, `i128`/`u64` BigInt handling, `Option<Vec<…>>`,
   and enum tuple variants are all exercised.
 - **Data:** synthetic values only; no real health data, QR payloads, or secrets.
-=======
 
 ## Workspace crates
 
@@ -109,7 +108,6 @@ Branch protection should require **only** the `ci-success` aggregator. Because `
 depends on `indexer`, `qr`, and `deny`, those gates are enforced transitively. Do not add
 the individual jobs to the required list; keep the single aggregator so path-filtered
 skips keep working.
-=======
 
 The previous workflow ran `cargo test --workspace` twice (default and `--all-features`).
 The workspace's only feature is `testutils`, which test builds already enable, so the
@@ -171,13 +169,40 @@ proptest fails, the workflow opens a deduplicated issue (one per failing test, m
 title) containing the failing seed and the reproduction command, so the failure is
 actionable without digging through logs.
 
-## Caching
+## Caching (#923)
 
-The workflow keeps `Swatinem/rust-cache`. `sccache` with the GitHub Actions cache backend
-was considered: it helps most when many jobs compile the same crates, but after the
-build-once change only `clippy`, `build-tests`, and `build-wasm` compile, each with
-different flags, so the expected gain is small against the extra cache-API traffic. Revisit
-if compile jobs multiply; record the measured numbers here.
+`.github/actions/setup-rust` is the single source of truth for Rust setup and is used by
+most jobs. It installs the pinned toolchain, then layers two caches:
+
+- **sccache** (`mozilla-actions/sccache-action`), backed by the GitHub Actions cache
+  (`SCCACHE_GHA_ENABLED`). It caches compiled object code by content hash, so it still pays
+  off across a `Cargo.lock` bump that would otherwise invalidate the `target/` cache below,
+  and across jobs that compile overlapping subsets of the workspace for different targets
+  (e.g. `clippy` and `build-tests` both compiling the same crates with different flags).
+  Disable it for a job with `sccache: "false"` if it ever regresses that job.
+- **`Swatinem/rust-cache`**, keyed on `inputs.targets` so a job building `wasm32v1-none`
+  (the contract/wasm jobs) and a job building the host target never share a `target/`
+  cache — one target's churn can't evict the other's. `cache-on-failure: "true"` so a job
+  that fails after compiling still saves its cache instead of rebuilding from scratch next
+  run.
+
+A few jobs call `dtolnay/rust-toolchain` directly instead of the shared action and add
+`mozilla-actions/sccache-action` next to their own `Swatinem/rust-cache` step:
+
+- `msrv` pins `1.85` (the workspace MSRV), not `stable`, so it can't use the shared action's
+  toolchain step.
+- `cli-cross-platform` matrixes over `ubuntu-latest`/`macos-latest`/`windows-latest` with a
+  per-OS cache key (`cli-${{ matrix.os }}`); `sccache-action` supports all three runner OSes.
+
+`sccache-action` itself logs a stats table (hits/misses) to the job log when the job ends.
+`clippy`, `build-tests`, and `build-wasm` (the three heaviest, most-often-run compile jobs)
+additionally write that table to the job summary via a `sccache --show-stats` step, so the
+hit rate is visible on the PR's Actions tab without opening raw logs; the same step can be
+copied into any other job that needs the same visibility.
+
+Not yet measured from this environment (no live CI access): the "cache hit rate above 80%
+on a typical PR" target. Record the measured hit rate from those job summaries, across a
+few real PRs, here once this has run.
 
 ## Wall-clock time
 

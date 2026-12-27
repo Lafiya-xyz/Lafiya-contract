@@ -196,7 +196,6 @@ jobs:
         run: semgrep --test --config .semgrep/soroban.yml .semgrep/soroban.rs
       - name: Scan contracts
         run: semgrep scan --config .semgrep/soroban.yml --error --metrics=off contracts/
-=======
 
   # The Rust half of these vectors runs with the workspace tests
   # (crates/lafiya-commitment); this job checks the TypeScript and Python
@@ -242,6 +241,13 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Report sccache stats (#923)
+        if: always()
+        run: |
+          echo '### sccache stats (clippy)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          sccache --show-stats >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
   # Build once, test many: compile every test binary a single time and fan
   # the archive out to partitioned test jobs. The only workspace feature is
@@ -262,6 +268,13 @@ jobs:
           name: nextest-archive
           path: nextest-archive.tar.zst
           retention-days: 1
+      - name: Report sccache stats (#923)
+        if: always()
+        run: |
+          echo '### sccache stats (build-tests)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          sccache --show-stats >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
   test:
     name: Test (partition ${{ matrix.partition }}/2)
@@ -344,8 +357,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-rust
       - run: cargo xtask workspace-lint
 
   # MSRV for reusable native library crates (docs/stability-policy.md#msrv).
@@ -357,8 +369,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Pinned to 1.85 (not the shared setup-rust action's `stable`) to match
+      # the MSRV this job enforces.
       - uses: dtolnay/rust-toolchain@1.85
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+          cache-on-failure: "true"
       # lafiya-qr and lafiya-rpc-resilience also declare rust-version; add them
       # here once they compile on main again.
       - run: cargo +1.85 check --locked -p lafiya-commitment -p lafiya-verification-model
@@ -430,9 +448,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           key: cli-${{ matrix.os }}
+          cache-on-failure: "true"
       - name: Build lafiya-cli (all features)
         run: cargo build --locked -p lafiya-cli --all-features
       - name: Test lafiya-cli (all features)
@@ -505,6 +525,13 @@ jobs:
           name: release-wasm
           path: target/wasm32v1-none/release/*.wasm
           retention-days: 7
+      - name: Report sccache stats (#923)
+        if: always()
+        run: |
+          echo '### sccache stats (build-wasm)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          sccache --show-stats >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
   # Builds the shared QR codec for the browser verifier and enforces the
   # bundle size budget. The budget lives in the SDK package so PRs that
@@ -562,8 +589,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Check README contract tables
         run: python .github/scripts/check_readme_contracts.py
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-rust
       - name: Check generated API function tables are up to date
         run: cargo xtask docs-api --check
       - name: Check README versions match Cargo.toml
@@ -593,8 +619,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: ./.github/actions/setup-rust
       - name: Run seeded evaluation on reduced dataset
         run: >-
           cargo run --locked -p lafiya-fraud-scoring --bin fraud-scoring-eval --
@@ -644,8 +669,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: ./.github/actions/setup-rust
       - name: Regenerate seeded degradation corpus
         run: >-
           cargo run --locked -p lafiya-qr --bin qr-robustness --

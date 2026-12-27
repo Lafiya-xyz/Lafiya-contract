@@ -1,7 +1,8 @@
 name: Setup Rust
 description: >-
-  Install the pinned Rust toolchain (plus optional components/targets) and the
-  shared cargo cache. Single source of truth for Rust setup in CI.
+  Install the pinned Rust toolchain (plus optional components/targets), the
+  shared cargo cache, and sccache (issue #923). Single source of truth for
+  Rust setup in CI.
 
 inputs:
   components:
@@ -16,6 +17,10 @@ inputs:
     description: Whether to restore the Swatinem/rust-cache cache.
     required: false
     default: "true"
+  sccache:
+    description: Whether to install sccache and wrap rustc with it.
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -25,6 +30,23 @@ runs:
       with:
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
+
+    # sccache caches compiled object code by content hash via the GitHub
+    # Actions cache backend, on top of (not instead of) the registry/target
+    # cache below: it keeps paying off across dependency bumps that would
+    # otherwise invalidate a Cargo.lock-keyed cache, and across jobs that
+    # build overlapping subsets of the workspace for different targets.
+    # Sets RUSTC_WRAPPER and SCCACHE_GHA_ENABLED for the rest of this job.
+    - name: Set up sccache
+      if: inputs.sccache == 'true'
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+    # Separate cache scopes per target (docs/ci.md#build-caching): a job
+    # building wasm32v1-none and one building the host target never share a
+    # `target/` cache, so one target's churn can't evict the other's.
     - name: Restore cargo cache
       if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      with:
+        key: ${{ inputs.targets }}
+        cache-on-failure: "true"
