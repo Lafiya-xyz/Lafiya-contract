@@ -26,9 +26,13 @@ Create `crates/lafiya-contract-common` (#![no_std], depending only on soroban-sd
 
 ### Admin Module
 - `Admin::get<K: AdminKeys>()` → retrieve current admin
-- `Admin::propose<K: AdminKeys>(new_admin)` → propose new admin (current admin auth required)
-- `Admin::accept<K: AdminKeys>()` → accept pending transfer (pending admin auth required)
+- `Admin::propose<K: AdminKeys>(new_admin, ttl_seconds)` → propose new admin with an expiry (current admin auth required)
+- `Admin::accept<K: AdminKeys>()` → accept an unexpired transfer (pending admin auth required)
+- `Admin::cancel<K: AdminKeys>()` → discard the pending transfer (current admin auth required)
 - `Admin::require_auth<K: AdminKeys>()` → enforce admin authorization
+
+### Roles Module
+- `Roles::{grant, revoke, has, require}<K: RoleKeys>` → admin-managed role grants
 
 ### Pausable Module
 - `Pausable::is_paused<K: PausableKeys>()` → query pause state
@@ -46,26 +50,18 @@ To preserve per-contract `DataKey` variant order, each module uses a trait:
 
 ```rust
 pub trait AdminKeys {
-    type AdminKey;
-    type PendingAdminKey;
-    fn admin_key() -> Self::AdminKey;
-    fn pending_admin_key() -> Self::PendingAdminKey;
+    type Key: StorageKey + IntoVal<Env, Val>;
+    fn admin_key() -> Self::Key;
+    fn pending_admin_key() -> Self::Key;
+    fn pending_admin_expires_at_key() -> Self::Key;
 }
 ```
 
-Each contract implements this trait for its own `DataKey`:
-
-```rust
-// In attester-registry
-impl AdminKeys for AttesterRegistry {
-    type AdminKey = DataKey;
-    type PendingAdminKey = DataKey;
-    fn admin_key() -> DataKey { DataKey::Admin }
-    fn pending_admin_key() -> DataKey { DataKey::PendingAdmin }
-}
-
-// Contracts call: Admin::get::<AttesterRegistry>(env)?
-```
+Each contract implements this trait for its own `DataKey`, on a private adapter type
+(see `contracts/attester-registry/src/admin.rs`). Storage goes through the contract's
+`StorageKey` durability mapping, so keys and stores are the ones earlier versions wrote.
+`attester-registry` and `attestation-registry` use it; `incentive-pool` has no proposal
+expiry key yet and still needs migrating.
 
 This approach:
 - **Preserves ABI safety:** Each contract's `DataKey` enum variant order remains unchanged

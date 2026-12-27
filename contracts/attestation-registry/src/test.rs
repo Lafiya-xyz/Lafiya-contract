@@ -177,6 +177,7 @@ fn set_attester_registry_by_admin_succeeds() {
         seq: last_seq(&env, &client.address),
         previous: attester_registry.address.clone(),
         new: new_registry.clone(),
+        interface_version: attester_registry::INTERFACE_VERSION,
         contract_kind: Symbol::new(&env, "attestation_registry"),
         schema_version: EVENT_SCHEMA_VERSION,
     };
@@ -200,7 +201,50 @@ fn set_attester_registry_rejects_incompatible_contract() {
         client.try_set_attester_registry(&non_contract),
         Err(Ok(Error::InvalidRegistryWiring))
     );
+    let token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let newer_major = env.register(incompatible_registry::NewerRegistry, ());
+    for candidate in [token, newer_major] {
+        assert_eq!(
+            client.try_set_attester_registry(&candidate),
+            Err(Ok(Error::InvalidRegistryWiring))
+        );
+    }
     assert_eq!(client.get_attester_registry(), attester_registry.address);
+}
+
+/// An attester-registry with the right kind and entry points, but a breaking
+/// interface version this build does not support.
+mod incompatible_registry {
+    use soroban_sdk::{contract, contractimpl, Address, Env, IntoVal, Map, String, Symbol, Val};
+
+    #[contract]
+    pub struct NewerRegistry;
+
+    #[contractimpl]
+    impl NewerRegistry {
+        pub fn get_interface(env: Env) -> Map<Symbol, Val> {
+            let mut info = Map::new(&env);
+            info.set(
+                Symbol::new(&env, "contract_kind"),
+                Symbol::new(&env, super::ATTESTER_REGISTRY_KIND).into_val(&env),
+            );
+            info.set(
+                Symbol::new(&env, "interface_version"),
+                (super::ATTESTER_REGISTRY_INTERFACE_VERSION + 1).into_val(&env),
+            );
+            info
+        }
+
+        pub fn is_attester(_env: Env, _attester: Address) -> bool {
+            false
+        }
+
+        pub fn is_attester_for_region(_env: Env, _attester: Address, _region: String) -> bool {
+            false
+        }
+    }
 }
 
 #[test]
@@ -219,6 +263,101 @@ fn set_attester_registry_by_non_admin_fails() {
         },
     }]);
     assert!(client.try_set_attester_registry(&new_registry).is_err());
+}
+
+// ───────────────────────── Interface version negotiation ─────────────────────────
+
+#[test]
+fn set_attester_registry_records_dependency_major_version() {
+    let (env, client, attester_registry, admin) = setup();
+    let expected_major = attester_registry.get_interface().interface_version;
+
+    assert_eq!(
+        client.get_attester_registry_interface_version(),
+        Some(expected_major)
+    );
+
+    let new_registry = env.register(attester_registry::AttesterRegistry, (admin,));
+    client.set_attester_registry(&new_registry);
+    assert_eq!(
+        client.get_attester_registry_interface_version(),
+        Some(expected_major)
+    );
+}
+
+#[test]
+fn incompatible_attester_registry_major_fails_closed_until_refreshed() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let record_hash = hash(&env, 200);
+    attest_with_consent(&env, &client, &attester, &record_hash);
+
+    // Simulate the dependency being upgraded to an incompatible major version.
+    let incompatible_major = client.get_attester_registry_interface_version().unwrap() + 1;
+    env.as_contract(&attester_registry.address, || {
+        env.storage()
+            .instance()
+            .set(&attester_registry::DataKey::InterfaceVersion, &incompatible_major);
+    });
+
+    assert_eq!(
+        client.try_attest(
+            &attester,
+            &Address::generate(&env),
+            &hash(&env, 201)
+        ),
+        Err(Ok(Error::IncompatibleDependency))
+    );
+    assert_eq!(
+        client.try_is_verified(&record_hash),
+        Err(Ok(Error::IncompatibleDependency))
+    );
+
+    // Refreshing re-reads the dependency and records the new major version.
+    client.refresh_dependencies();
+    assert_eq!(
+        client.get_attester_registry_interface_version(),
+        Some(incompatible_major)
+    );
+    assert!(client.is_verified(&record_hash));
+}
+
+#[test]
+fn refresh_dependencies_requires_admin() {
+    let (env, client, _attester_registry, _admin) = setup();
+    let outsider = Address::generate(&env);
+
+    env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &outsider,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "refresh_dependencies",
+            args: ().into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(client.try_refresh_dependencies().is_err());
+}
+
+#[test]
+fn coordinated_pause_authorizes_through_shared_guardian_role() {
+    let (env, client, attester_registry, admin) = setup();
+    let guardian = Address::generate(&env);
+    client.grant_role(&Role::Guardian, &guardian);
+    attester_registry.grant_role(&attester_registry::Role::Guardian, &guardian);
+
+    // A single guardian identity is recognized by both contracts.
+    client.pause(&guardian);
+    attester_registry.pause(&guardian);
+
+    assert!(client.is_paused());
+    assert!(attester_registry.is_paused());
+
+    client.unpause();
+    attester_registry.unpause();
+    assert!(!client.is_paused());
+    assert!(!attester_registry.is_paused());
+    assert!(client.has_role(&Role::Guardian, &admin));
 }
 
 // ───────────────────────── Consent and attest ─────────────────────────
@@ -514,6 +653,54 @@ fn attest_version_rejects_unknown_or_self_reference() {
     );
 }
 
+/// Pins `MAX_BATCH_SIZE` to `budgets/attestation-registry-batch-attest.json`:
+/// a full worst-case batch (distinct attesters, rate limit on, every record
+/// linked to a previous version) must stay below 70% of the network's
+/// ledger-entry and event-size limits. CPU and memory are tracked from wasm by
+/// `lafiya-bench`, since native test contracts under-report them.
+#[test]
+fn batch_attest_at_max_size_stays_within_budget() {
+    let budget: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../budgets/attestation-registry-batch-attest.json"
+    ))
+    .unwrap();
+    assert_eq!(budget["max_batch_size"], MAX_BATCH_SIZE);
+
+    let (env, client, attester_registry, admin) = setup();
+    client.set_attestation_rate_limit(&1_000, &1_000);
+    let mut requests = Vec::new(&env);
+    for i in 0..MAX_BATCH_SIZE as u8 {
+        let attester = enroll(&env, &attester_registry, &admin);
+        let previous = hash(&env, 100 + i);
+        attest_with_consent(&env, &client, &attester, &previous);
+        let patient = Address::generate(&env);
+        let record_hash = hash(&env, 200 + i);
+        let expires_at = env.ledger().timestamp() + 10_000;
+        client.consent_attestation(&patient, &attester, &record_hash, &expires_at);
+        requests.push_back(AttestationRequest {
+            attester,
+            patient,
+            record_hash,
+            previous_record_hash: Some(previous),
+        });
+    }
+    client.batch_attest(&requests);
+
+    let used = env.cost_estimate().resources();
+    let entries = used.disk_read_entries + used.memory_read_entries + used.write_entries;
+    for (name, used) in [
+        ("write_entries", used.write_entries),
+        ("ledger_entries", entries),
+        ("events_size_bytes", used.contract_events_size_bytes),
+    ] {
+        let limit = budget["network_limits"][name].as_u64().unwrap();
+        assert!(
+            u64::from(used) * 100 < limit * 70,
+            "{name}: {used} is over 70% of {limit}"
+        );
+    }
+}
+
 #[test]
 fn batch_attest_records_each_request_and_enforces_limit() {
     let (env, client, attester_registry, admin) = setup();
@@ -539,7 +726,7 @@ fn batch_attest_records_each_request_and_enforces_limit() {
     }
 
     let mut too_many = Vec::new(&env);
-    for i in 0..=BATCH_LIMIT {
+    for i in 0..=MAX_BATCH_SIZE {
         too_many.push_back(AttestationRequest {
             attester: attester.clone(),
             patient: Address::generate(&env),
@@ -2120,4 +2307,103 @@ fn bounded_inputs_at_the_limit_are_accepted() {
         &region,
     );
     assert!(client.get_attestation(&record_hash).is_some());
+}
+
+// ── Quorum policy changes are prospective (#826) ──
+
+/// `attest` and `co_attest` both have to pin the policy.
+#[derive(Clone, Copy)]
+enum Via {
+    Attest,
+    CoAttest,
+}
+
+/// A record in class `critical`, given one co-attester while the policy
+/// requires `required`.
+fn quorum_record(
+    env: &Env,
+    client: &AttestationRegistryClient<'_>,
+    attester: &Address,
+    n: u8,
+    required: u32,
+    via: Via,
+) -> BytesN<32> {
+    let class = Symbol::new(env, "critical");
+    let record_hash = hash(env, n);
+    client.set_quorum_policy(&class, &required);
+    client.set_record_class(&record_hash, &class);
+    if let Via::Attest = via {
+        attest_with_consent(env, client, attester, &record_hash);
+        // The snapshot already exists, so this must not replace it.
+        client.set_quorum_policy(&class, &(required + 5));
+    }
+    client.co_attest(attester, &record_hash);
+    record_hash
+}
+
+#[test]
+fn raising_quorum_does_not_downgrade_a_verified_record() {
+    for (n, via) in [(200, Via::Attest), (201, Via::CoAttest)] {
+        let (env, client, attester_registry, admin) = setup();
+        let attester = enroll(&env, &attester_registry, &admin);
+        let class = Symbol::new(&env, "critical");
+        let record_hash = quorum_record(&env, &client, &attester, n, 1, via);
+        let before = client.get_quorum_status(&record_hash);
+        assert!(before.satisfied);
+        assert_eq!((before.required, before.policy_version), (1, 1));
+
+        client.set_quorum_policy(&class, &3);
+        assert_eq!(client.get_quorum_status(&record_hash), before);
+
+        let snapshot = client.reevaluate_record(&record_hash);
+        let after = client.get_quorum_status(&record_hash);
+        assert!(!after.satisfied);
+        assert_eq!(after.required, 3);
+        assert!(after.policy_version > before.policy_version);
+        assert_eq!(after.policy_version, snapshot.policy_version);
+    }
+}
+
+#[test]
+fn lowering_or_removing_quorum_does_not_upgrade_an_unverified_record() {
+    for (n, via) in [(202, Via::Attest), (203, Via::CoAttest)] {
+        let (env, client, attester_registry, admin) = setup();
+        let attester = enroll(&env, &attester_registry, &admin);
+        let class = Symbol::new(&env, "critical");
+        let record_hash = quorum_record(&env, &client, &attester, n, 2, via);
+        let before = client.get_quorum_status(&record_hash);
+        assert!(!before.satisfied);
+
+        for required in [1, 0] {
+            client.set_quorum_policy(&class, &required);
+            assert_eq!(client.get_quorum_status(&record_hash), before);
+        }
+        client.reevaluate_record(&record_hash);
+        assert!(client.get_quorum_status(&record_hash).satisfied);
+    }
+}
+
+#[test]
+fn policy_change_applies_to_records_attested_later() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    let old = quorum_record(&env, &client, &attester, 204, 1, Via::CoAttest);
+    let new = quorum_record(&env, &client, &attester, 205, 2, Via::CoAttest);
+    assert!(client.get_quorum_status(&old).satisfied);
+    let status = client.get_quorum_status(&new);
+    assert!(!status.satisfied);
+    assert_eq!((status.required, status.policy_version), (2, 2));
+}
+
+#[test]
+fn record_class_is_locked_once_attested() {
+    let (env, client, attester_registry, admin) = setup();
+    let attester = enroll(&env, &attester_registry, &admin);
+    for (n, via) in [(206, Via::Attest), (207, Via::CoAttest)] {
+        let record_hash = quorum_record(&env, &client, &attester, n, 1, via);
+        assert_eq!(
+            client.try_set_record_class(&record_hash, &Symbol::new(&env, "routine")),
+            Err(Ok(Error::RecordClassLocked))
+        );
+    }
 }

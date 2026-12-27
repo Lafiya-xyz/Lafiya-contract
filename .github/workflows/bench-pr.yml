@@ -1,0 +1,84 @@
+name: Benchmark budget gate
+
+# Measures contract budgets at a pull request's base and head with the same
+# harness, posts the diff table on the PR, and fails when a budget increases
+# without the `budget-change-approved` label (docs/benchmarks.md). Budgets are
+# deterministic, so the comparison is exact: no tolerance.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    paths:
+      - "contracts/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/bench_*"
+      - "scripts/bench_measure.sh"
+      - "budgets/trend.json"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: Budget diff
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          targets: wasm32v1-none
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      # Dev profile: the harness needs panic unwinding (see bench_measure.sh).
+      - name: Build the harness (once, from the PR head)
+        run: cargo build --locked -p lafiya-bench
+
+      - name: Measure base and head
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 scripts/bench_history.py measure --commit "$BASE" --out base.json
+          python3 scripts/bench_history.py measure --commit "$HEAD" --out head.json
+
+      - name: Diff budgets
+        id: diff
+        continue-on-error: true
+        env:
+          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'budget-change-approved') }}
+        run: |
+          set -o pipefail
+          flags=()
+          if [ "$APPROVED" = "true" ]; then flags+=(--allow-increase); fi
+          python3 scripts/bench_history.py diff --base base.json --head head.json \
+            --markdown diff.md "${flags[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Fork PRs get a read-only token, so the comment is only posted for
+      # branches of this repository. The gate below still applies to them.
+      - name: Post the diff table
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh pr comment "$PR" --body-file diff.md --edit-last --create-if-none
+
+      - name: Enforce the budget gate
+        if: steps.diff.outcome == 'failure'
+        run: exit 1

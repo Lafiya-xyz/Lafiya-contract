@@ -239,3 +239,48 @@ def test_measure_failure_is_a_skip(tmp_path: pathlib.Path) -> None:
     repo, commits = make_repo(tmp_path, [1])
     assert bench_history.measure(repo, commits[0], "false") is None
     assert bench_history.measure(repo, commits[0], CAT) == {"metrics": {KEY: 1}, "errors": {}}
+
+
+def measured(**metrics: float) -> dict[str, Any]:
+    return {"metrics": {f"c/s/{k}": v for k, v in metrics.items()}, "errors": {}}
+
+
+def test_budget_changes_only_tracked_metrics() -> None:
+    base = measured(cpu_instructions=100, other_thing=1)
+    head = measured(cpu_instructions=100, other_thing=2)
+    assert bench_history.budget_changes(base, head, CFG) == []
+
+
+def test_budget_increase_blocks_without_label(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base, head = tmp_path / "base.json", tmp_path / "head.json"
+    base.write_text(json.dumps(measured(cpu_instructions=100, memory_bytes=50)))
+    head.write_text(json.dumps(measured(cpu_instructions=101, memory_bytes=40)))
+    args = ["diff", "--base", str(base), "--head", str(head)]
+    assert bench_history.main(args) == 1
+    assert "needs `budget-change-approved`" in capsys.readouterr().out
+    assert bench_history.main([*args, "--allow-increase"]) == 0
+
+
+def test_budget_decrease_and_unchanged_pass(tmp_path: pathlib.Path) -> None:
+    base, head = tmp_path / "base.json", tmp_path / "head.json"
+    base.write_text(json.dumps(measured(cpu_instructions=100, memory_bytes=50)))
+    head.write_text(json.dumps(measured(cpu_instructions=90, memory_bytes=50)))
+    assert bench_history.main(["diff", "--base", str(base), "--head", str(head)]) == 0
+    assert bench_history.diff_markdown([], False) == "Contract budgets unchanged.\n"
+
+
+def test_added_and_removed_metrics_do_not_block() -> None:
+    base, head = measured(cpu_instructions=100), measured(memory_bytes=10)
+    changes = bench_history.budget_changes(base, head, CFG)
+    assert [bench_history._status(c) for c in changes] == ["removed", "added"]
+    assert not any(c.increased for c in changes)
+
+
+def test_measure_cli_writes_metrics(tmp_path: pathlib.Path) -> None:
+    repo, commits = make_repo(tmp_path, [7])
+    out = tmp_path / "head.json"
+    args = ["--repo", str(repo), "measure", "--commit", commits[0], "--out", str(out)]
+    assert bench_history.main([*args, "--measure-cmd", CAT]) == 0
+    assert json.loads(out.read_text())["metrics"] == {KEY: 7}

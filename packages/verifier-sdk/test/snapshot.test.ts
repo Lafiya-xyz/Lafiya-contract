@@ -163,9 +163,36 @@ describe("staleness semantics", () => {
   const fail: StalenessPolicy = { defaultMaxSeconds: 6 * HOUR, onStale: "fail" };
   const warn: StalenessPolicy = { ...fail, onStale: "warn" };
 
+  it("reuses an offline cached verdict only for the same snapshot ledger", async () => {
+    const reader = await openSnapshot(await sealSnapshot(bundle(), 31, 0, null));
+    const readAttestation = reader.getAttestation.bind(reader);
+    let reads = 0;
+    reader.getAttestation = async (...args) => {
+      reads++;
+      return readAttestation(...args);
+    };
+    const verifier = new LafiyaVerifier({
+      network: "testnet",
+      trust: TRUST,
+      chain: reader,
+      now: () => NOW,
+    });
+
+    const first = await verifier.verifyCard(card);
+    const second = await verifier.verifyCard(card);
+    expect(first).toMatchObject({ asOfLedger: 31, stale: false });
+    expect(second).toMatchObject({ asOfLedger: 31, stale: false });
+    expect(reads).toBe(1);
+  });
+
   it("verifies a fresh snapshot and reports staleAsOf", async () => {
     const result = await verdictFor(bundle(), fail);
-    expect(result).toMatchObject({ verdict: "verified", source: "offline" });
+    expect(result).toMatchObject({
+      verdict: "verified",
+      source: "offline",
+      asOfLedger: 1,
+      stale: false,
+    });
     expect(result.staleAsOf).toEqual(NOW);
   });
 
@@ -183,6 +210,7 @@ describe("staleness semantics", () => {
     const old = bundle({ snapshotAt: Number(NOW_S) - 7 * HOUR });
     const result = await verdictFor(old, fail);
     expect(result.verdict).toBe("unavailable");
+    expect(result).toMatchObject({ asOfLedger: 1, stale: true });
     expect(result.staleAsOf).toEqual(new Date(old.snapshotAt * 1000));
   });
 

@@ -164,8 +164,10 @@ pub fn evaluate(i: &Input) -> Outcome {
         (Verdict::AttesterCompromised, Reason::CompromiseWindow)
     } else if i.attester_status == AttesterStatus::Removed {
         (Verdict::AttesterRemoved, Reason::AttesterRemoved)
-    } else if i.facility_untrusted {
-        (Verdict::FacilityUntrusted, Reason::FacilityUntrusted)
+    // A facility deactivated for fraud taints the attestations it already
+    // made. The registry refuses facility-scoped attestations afterwards.
+    } else if facility_untrusted(i) {
+        (Verdict::FacilityUntrusted, Reason::FacilityDeactivationFraud)
     } else if i.age_exceeds_policy {
         (Verdict::Expired, Reason::AgeExceedsPolicy)
     } else if i.attester_status == AttesterStatus::Suspended {
@@ -183,6 +185,21 @@ pub fn evaluate(i: &Input) -> Outcome {
         verdict,
         reason,
         qualifier,
+    }
+}
+
+/// Whether a fraud deactivation taints the attestation, i.e. it was made at
+/// or before the deactivation. `closed` and `licence_lapsed` never do.
+fn facility_untrusted(i: &Input) -> bool {
+    let Some(facility) = i.facility else {
+        return false;
+    };
+    if facility.deactivation_reason != Some(DeactivationReason::Fraud) {
+        return false;
+    }
+    match facility.deactivated_at {
+        Some(deactivated_at) => i.attested_at <= deactivated_at,
+        None => false,
     }
 }
 

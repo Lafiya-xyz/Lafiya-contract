@@ -55,7 +55,7 @@ pub enum SlashStatus {
     Challengeable,
     /// The attester appealed; awaiting the admin's ruling.
     Appealed,
-    /// The admin rejected the appeal; executable immediately.
+    /// The admin rejected the appeal; executable once the window has ended.
     Upheld,
     Executed,
     Cancelled,
@@ -181,6 +181,76 @@ pub struct BondReconcile {
     pub drift_detected: bool,
 }
 
+/// Lifetime bond accounting (issue #828), kept per attester and in aggregate.
+///
+/// Invariant: `bonded + pending_slash + slashed == deposited`, where
+/// `deposited` is net of completed withdrawals.
+#[contracttype]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BondAccounting {
+    /// Everything received into escrow, less everything withdrawn.
+    pub deposited: i128,
+    /// Escrowed and not reserved by any slash case.
+    pub bonded: i128,
+    /// Escrowed but reserved by open slash cases; not yet moved.
+    pub pending_slash: i128,
+    /// Forfeited by executed slashes.
+    pub slashed: i128,
+}
+
+impl BondAccounting {
+    fn is_balanced(&self) -> bool {
+        self.bonded >= 0
+            && self.pending_slash >= 0
+            && self.slashed >= 0
+            && self.bonded + self.pending_slash + self.slashed == self.deposited
+    }
+}
+
+fn accounting(env: &Env, attester: &Address) -> BondAccounting {
+    env.storage()
+        .persistent()
+        .get(&DataKey::BondAccounting(attester.clone()))
+        .unwrap_or_default()
+}
+
+fn save_accounting(env: &Env, attester: &Address, value: &BondAccounting) {
+    let key = DataKey::BondAccounting(attester.clone());
+    env.storage().persistent().set(&key, value);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
+fn totals(env: &Env) -> BondAccounting {
+    env.storage()
+        .instance()
+        .get(&DataKey::BondAccountingTotals)
+        .unwrap_or_default()
+}
+
+/// Apply one movement to both the attester's accounting and the aggregate.
+fn account(env: &Env, attester: &Address, movement: impl Fn(&mut BondAccounting)) {
+    let mut own = accounting(env, attester);
+    movement(&mut own);
+    save_accounting(env, attester, &own);
+    let mut all = totals(env);
+    movement(&mut all);
+    env.storage()
+        .instance()
+        .set(&DataKey::BondAccountingTotals, &all);
+}
+
+/// O(1) aggregate check used by `check_invariants`: the accounting identity
+/// holds, agrees with the bond total, and the contract holds enough tokens to
+/// cover it. A surplus is not a violation, since anyone can send tokens here.
+pub(crate) fn invariants_hold(env: &Env) -> bool {
+    let all = totals(env);
+    all.is_balanced()
+        && all.bonded + all.pending_slash == total_bonds(env)
+        && reconcile(env).map_or(true, |snapshot| snapshot.drift >= 0)
+}
+
 fn config(env: &Env) -> Result<BondConfig, Error> {
     env.storage()
         .instance()
@@ -197,7 +267,9 @@ fn total_bonds(env: &Env) -> i128 {
 }
 
 fn set_total_bonds(env: &Env, value: i128) {
-    env.storage().instance().set(&DataKey::BondTotalBonds, &value);
+    env.storage()
+        .instance()
+        .set(&DataKey::BondTotalBonds, &value);
     env.storage()
         .instance()
         .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -226,7 +298,8 @@ fn reconcile(env: &Env) -> Result<BondReconcile, Error> {
     let total_bonds = total_bonds(env);
     let slashed_unswept = slashed_unswept(env);
     let accounted = total_bonds + slashed_unswept;
-    let token_balance = token::Client::new(env, &cfg.token).balance(&env.current_contract_address());
+    let token_balance =
+        token::Client::new(env, &cfg.token).balance(&env.current_contract_address());
     let drift = token_balance - accounted;
     Ok(BondReconcile {
         total_bonds,
@@ -237,7 +310,6 @@ fn reconcile(env: &Env) -> Result<BondReconcile, Error> {
         drift_detected: drift != 0,
     })
 }
-=======
 
 fn bond(env: &Env, attester: &Address) -> Option<BondInfo> {
     env.storage()
@@ -304,6 +376,14 @@ fn close_case(env: &Env, case_id: u64, value: &SlashCase, slashed: bool) {
             set_total_bonds(env, total_bonds(env) - value.amount);
         }
         save_bond(env, &value.attester, &info);
+        account(env, &value.attester, |a| {
+            a.pending_slash -= value.amount;
+            if slashed {
+                a.slashed += value.amount;
+            } else {
+                a.bonded += value.amount;
+            }
+        });
     }
 }
 
@@ -334,7 +414,20 @@ pub(crate) fn rotate(env: &Env, previous: &Address, new: &Address) {
         .persistent()
         .remove(&DataKey::Bond(previous.clone()));
 
+    // The accounting history follows the identity; the aggregate is unchanged.
+    let from = accounting(env, previous);
+    let mut to = accounting(env, new);
+    to.deposited += from.deposited;
+    to.bonded += from.bonded;
+    to.pending_slash += from.pending_slash;
+    to.slashed += from.slashed;
+    save_accounting(env, new, &to);
+    env.storage()
+        .persistent()
+        .remove(&DataKey::BondAccounting(previous.clone()));
+
     let mut ids = open_cases(env, new);
+    // loop-bound: MAX_OPEN_CASES -- <=5 open cases, one read and write each
     for id in open_cases(env, previous).iter() {
         if let Ok(mut moved) = case(env, id) {
             moved.attester = new.clone();
@@ -344,45 +437,6 @@ pub(crate) fn rotate(env: &Env, previous: &Address, new: &Address) {
     }
     save_open_cases(env, new, &ids);
     save_open_cases(env, previous, &Vec::new(env));
-}
-
-/// Release any bond held for a removed attester. Per the key-custody ADR
-/// addendum (issue #675), a scheduled removal does not migrate the bond to a
-/// successor: the escrowed funds are returned to the attester and any open
-/// slash cases are cancelled so no lock is left dangling.
-pub(crate) fn release_on_removal(env: &Env, attester: &Address) {
-    let ids = open_cases(env, attester);
-    for id in ids.iter() {
-        if let Ok(mut value) = case(env, id) {
-            if !matches!(value.status, SlashStatus::Executed | SlashStatus::Cancelled) {
-                value.status = SlashStatus::Cancelled;
-                save_case(env, id, &value);
-                SlashCancelled { case_id: id }.publish(env);
-            }
-        }
-    }
-    save_open_cases(env, attester, &Vec::new(env));
-
-    let Some(info) = bond(env, attester) else {
-        return;
-    };
-    env.storage()
-        .persistent()
-        .remove(&DataKey::Bond(attester.clone()));
-    if info.amount > 0 {
-        if let Ok(cfg) = config(env) {
-            token::Client::new(env, &cfg.token).transfer(
-                &env.current_contract_address(),
-                attester,
-                &info.amount,
-            );
-        }
-    }
-    BondWithdrawn {
-        attester: attester.clone(),
-        amount: info.amount,
-    }
-    .publish(env);
 }
 
 #[contractimpl]
@@ -399,6 +453,13 @@ impl AttesterRegistry {
     ) -> Result<(), Error> {
         Self::admin(&env)?.require_auth();
         if min_bond <= 0 || quorum == 0 || unbond_delay <= challenge_window {
+            return Err(Error::InvalidBondConfig);
+        }
+        // Escrowed amounts are denominated in the current token; switching it
+        // while funds are held would pay bonds and slashes in the wrong asset.
+        if config(&env).is_ok_and(|current| current.token != token)
+            && total_bonds(&env) + slashed_unswept(&env) != 0
+        {
             return Err(Error::InvalidBondConfig);
         }
         env.storage().instance().set(
@@ -439,6 +500,21 @@ impl AttesterRegistry {
     /// token balance and a drift flag. Mirrors the incentive-pool `reconcile`.
     pub fn bond_reconcile(env: Env) -> Result<BondReconcile, Error> {
         reconcile(&env)
+    }
+
+    /// Lifetime accounting for `attester` (issue #828):
+    /// `bonded + pending_slash + slashed == deposited`.
+    pub fn get_bond_accounting(env: Env, attester: Address) -> BondAccounting {
+        accounting(&env, &attester)
+    }
+
+    /// Whether `attester`'s accounting identity holds and matches its bond.
+    /// `check_invariants` covers the aggregate; this is the per-attester form.
+    pub fn check_bond_accounting(env: Env, attester: Address) -> bool {
+        let own = accounting(&env, &attester);
+        let (amount, locked) =
+            bond(&env, &attester).map_or((0, 0), |info| (info.amount, info.locked));
+        own.is_balanced() && own.pending_slash == locked && own.bonded + own.pending_slash == amount
     }
 
     /// Total slashed funds held by the contract awaiting sweep to the
@@ -522,6 +598,10 @@ impl AttesterRegistry {
         info.withdraw_at = None;
         save_bond(&env, &attester, &info);
         set_total_bonds(&env, total_bonds(&env) + received);
+        account(&env, &attester, |a| {
+            a.deposited += received;
+            a.bonded += received;
+        });
         BondPosted {
             attester,
             amount,
@@ -574,6 +654,10 @@ impl AttesterRegistry {
             return Err(Error::BondTransferMismatch);
         }
         set_total_bonds(&env, total_bonds(&env) - info.amount);
+        account(&env, &attester, |a| {
+            a.deposited -= info.amount;
+            a.bonded -= info.amount;
+        });
         BondWithdrawn {
             attester,
             amount: info.amount,
@@ -621,6 +705,10 @@ impl AttesterRegistry {
         info.locked += amount;
         info.open_cases += 1;
         save_bond(&env, &attester, &info);
+        account(&env, &attester, |a| {
+            a.bonded -= amount;
+            a.pending_slash += amount;
+        });
         let mut ids = open_cases(&env, &attester);
         ids.push_back(case_id);
         save_open_cases(&env, &attester, &ids);
@@ -712,9 +800,10 @@ impl AttesterRegistry {
         Ok(())
     }
 
-    /// Rule on an appeal. Requires the admin. Upholding the slash makes it
-    /// executable immediately; rejecting it cancels the case and unlocks the
-    /// bond.
+    /// Rule on an appeal. Requires the admin. Upholding the slash
+    /// (`uphold == true`) makes it executable once the challenge window has
+    /// ended; otherwise the appeal succeeds, cancelling the case and
+    /// unlocking the bond.
     pub fn resolve_appeal(env: Env, case_id: u64, uphold: bool) -> Result<(), Error> {
         Self::admin(&env)?.require_auth();
         let mut value = case(&env, case_id)?;
@@ -737,14 +826,14 @@ impl AttesterRegistry {
         Ok(())
     }
 
-    /// Execute a slash after the challenge window closes without an appeal,
-    /// or after an appeal was rejected. Callable by anyone.
+    /// Execute a slash once the challenge window has ended, provided no appeal
+    /// was filed or the admin upheld the slash. Never possible while an appeal
+    /// is open or the window is running. Callable by anyone.
     pub fn execute_slash(env: Env, case_id: u64) -> Result<(), Error> {
         let cfg = config(&env)?;
         let mut value = case(&env, case_id)?;
         match value.status {
-            SlashStatus::Upheld => {}
-            SlashStatus::Challengeable => {
+            SlashStatus::Upheld | SlashStatus::Challengeable => {
                 if env.ledger().timestamp() < value.window_ends_at {
                     return Err(Error::ChallengeWindowOpen);
                 }

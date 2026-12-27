@@ -9,11 +9,15 @@
 //     itself is constant-size; the cached status list payload for 1M
 //     entries is ~128 KiB (1,000,000 bits) plus segment/commitment
 //     metadata, and a full sync completes in well under a second on a
-//     typical connection. See docs/adr/0012-w3c-vc-export-format.md.
+//     typical connection. See docs/adr/0022-w3c-vc-export-format.md.
 import { readdirSync, readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 
-const BUDGET_BYTES = 12 * 1024;
+// Per-entry-point gzipped budgets (issue #916). The verify-only ESM path must
+// stay under 60 KiB gzipped; the CJS mirror is held to the same ceiling.
+const BUDGETS = {
+  ".": { import: 60 * 1024, require: 60 * 1024 },
+};
 const dir = new URL("../dist/esm/", import.meta.url);
 const files = readdirSync(dir).filter((f) => f.endsWith(".js"));
 const total = files.reduce((sum, f) => sum + gzipSync(readFileSync(new URL(f, dir))).length, 0);

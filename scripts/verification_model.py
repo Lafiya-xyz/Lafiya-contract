@@ -48,8 +48,36 @@ def explain(i: dict[str, Any]) -> tuple[str, str, str | None]:
     order of its own. `reason` names the rule (spec section 3) that matched;
     the differential harness compares it across implementations.
     """
-    rule = MODEL["precedence"][first_match(MODEL["precedence"], i)]
-    return rule["verdict"], rule["reason"], "as_of_bundle" if i["offline"] else None
+    qualifier = "as_of_bundle" if i["offline"] else None
+    if not i["network_matches"]:
+        return "WrongNetwork", "network_mismatch", qualifier
+    if i["attestation_read"] != "ok":
+        return "Indeterminate", "attestation_read_failed", qualifier
+    if not i["attestation_found"]:
+        return "NotFound", "attestation_missing", qualifier
+    if i["revoked"]:
+        return "Revoked", "revoked", qualifier
+    # Facility state: a fraud deactivation marks attestations made at or before
+    # the deactivation timestamp as untrusted; other reasons leave past
+    # attestations valid. Never guess facility state when it is needed.
+    if i.get("facility_untrusted"):
+        return "FacilityUntrusted", "facility_untrusted", qualifier
+    if i.get("facility_status_read", "ok") != "ok":
+        return "Indeterminate", "facility_status_read_failed", qualifier
+    # Everything below depends on attester state; never guess it.
+    if i["attester_status_read"] != "ok":
+        return "Indeterminate", "attester_status_read_failed", qualifier
+    if i["attested_in_compromise_window"]:
+        return "AttesterCompromised", "compromise_window", qualifier
+    if i["attester_status"] == "removed":
+        return "AttesterRemoved", "attester_removed", qualifier
+    if i["age_exceeds_policy"]:
+        return "Expired", "age_exceeds_policy", qualifier
+    if i["attester_status"] == "suspended":
+        return "AttesterSuspended", "attester_suspended", qualifier
+    if i["superseded"]:
+        return "Superseded", "superseded", qualifier
+    return "Verified", "none", qualifier
 
 
 def evaluate(i: dict[str, Any]) -> tuple[str, str | None]:

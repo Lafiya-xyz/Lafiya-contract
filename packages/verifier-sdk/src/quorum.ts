@@ -100,8 +100,6 @@ export function assertDistinctAttesters(
     }
   }
 }
-=======
-
 export interface QuorumMetrics {
   reads: number;
   disagreements: number;
