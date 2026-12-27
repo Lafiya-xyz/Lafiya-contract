@@ -1,4 +1,4 @@
-# ADR-0018: Define a Versioned, Domain-Separated Record Hashing Protocol
+# ADR-0032: Define a Versioned, Domain-Separated Record Hashing Protocol
 
 - **Status:** Accepted
 - **Date:** 2026-08-17

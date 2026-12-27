@@ -131,6 +131,78 @@ than `total`; forfeiting an unvested remainder returns it to the pool
 **Test:** Linear vesting after the cliff, with boundary cases at start, cliff,
 and end of duration
 
+## Incentive Pool Accounting Invariants (incentive-pool, Kani)
+
+`contracts/incentive-pool/src/accounting.rs` holds the pure `i128` arithmetic
+used for caps, epoch accrual and vesting. The functions take plain integers
+(no `Env`), so Kani can reason about them symbolically. Harnesses live in the
+same module behind `#[cfg(kani)]` and are run by the `kani` job in
+`.github/workflows/formal-verification.yml`.
+
+### Invariant 10: Accounting Arithmetic Never Overflows
+```
+∀ inputs within bounds,  result ∈ [i128::MIN, i128::MAX]
+```
+
+**Verification:** Kani harnesses `kani_epoch_accrual_no_overflow`,
+`kani_vested_amount_no_overflow`, `kani_claimable_no_overflow`
+**Property:** No checked arithmetic path can panic or wrap for any symbolic
+input inside the documented bounds
+**Test:** Symbolic `i128` inputs constrained by `kani::assume` to the bounds
+below; the harness asserts the function returns `Some(_)` (never `None`)
+
+### Invariant 11: Balances Are Never Negative
+```
+∀ state,  balance ≥ 0 ∧ unclaimed ≥ 0 ∧ reserved_liabilities ≥ 0
+```
+
+**Verification:** Kani harness `kani_balance_non_negative`
+**Property:** Applying a claim or forfeit to a symbolic balance never yields a
+negative remaining amount; underflow returns `None` instead of wrapping
+**Test:** Symbolic balance and claim amount; assert `remaining >= 0` on every
+`Some` result and that `None` is returned exactly when `claim > balance`
+
+### Invariant 12: Claim Never Exceeds Cap
+```
+∀ g,  claim_vested(g) ≤ min(total(g), cap(g))
+```
+
+**Verification:** Kani harness `kani_claim_bounded_by_cap`
+**Property:** The amount paid out for a grant is bounded by both the grant
+total and the configured cap, at every point in the vesting schedule
+**Test:** Symbolic `total`, `cap`, `now`, `start`, `cliff`, `duration`; assert
+`claimed <= total && claimed <= cap`
+
+### Invariant 13: Conservation of Parts
+```
+∀ g,  vested(g) + unvested(g) == total(g)
+      claimed(g) + claimable(g) == vested(g)
+```
+
+**Verification:** Kani harness `kani_conservation_of_parts`
+**Property:** Splitting a grant into vested/unvested and claimed/claimable
+parts never creates or destroys value (no rounding drift beyond the documented
+1-unit truncation, which is asserted explicitly)
+**Test:** Symbolic grant parameters; assert both equalities hold exactly, and
+that the truncation remainder is at most 1 unit
+
+### Harness Summary
+
+| Harness | Property | Bounds assumed | Status |
+|---|---|---|---|
+| `kani_epoch_accrual_no_overflow` | no overflow | `0 ≤ rate, elapsed ≤ 10^18`; `rate * elapsed ≤ i128::MAX` | verified |
+| `kani_vested_amount_no_overflow` | no overflow | `0 ≤ total ≤ 10^24`; `0 ≤ now - start ≤ duration ≤ 10^12` | verified |
+| `kani_claimable_no_overflow` | no overflow | `0 ≤ claimed ≤ vested ≤ total ≤ 10^24` | verified |
+| `kani_balance_non_negative` | no negative balances | `0 ≤ balance ≤ 10^24`; `0 ≤ claim ≤ 10^24` | verified |
+| `kani_claim_bounded_by_cap` | claim ≤ cap | `0 ≤ cap ≤ total ≤ 10^24`; schedule params as above | verified |
+| `kani_conservation_of_parts` | sum of parts == whole | `0 ≤ total ≤ 10^24`; schedule params as above | verified |
+
+**Status:** 6 harnesses verified with `cargo kani` (unwind 4) on the nightly
+toolchain. The bounds above are the same limits enforced by the contract's
+input validation, so the proofs cover every input the contract can accept.
+These harnesses complement (do not replace) the stateful proptest for
+Invariant 9, which exercises the `Env`-dependent storage paths.
+
 ## Gaps Not Covered by Formal Verification
 
 1. **Cross-contract calls:** Attestation registry calling attester registry (is_attester)

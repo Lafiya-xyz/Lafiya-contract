@@ -1,4 +1,4 @@
-openapi: 3.0.3
+openapi: 3.1.0
 info:
   title: Lafiya indexer API
   version: 0.2.0
@@ -34,7 +34,7 @@ paths:
         - name: Last-Event-ID
           in: header
           required: false
-          schema: { type: string, example: "1234-0" }
+          schema: { type: string, examples: ["1234-0"] }
           description: Resume cursor; the last event id the client processed.
         - { name: contract, in: query, schema: { type: string } }
         - name: event_type
@@ -64,7 +64,7 @@ paths:
                 required: [items, next_cursor]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Subscription" } }
-                  next_cursor: { type: string, nullable: true }
+                  next_cursor: { type: [string, "null"] }
         "400": { $ref: "#/components/responses/Error" }
     post:
       summary: Create a webhook subscription
@@ -118,7 +118,7 @@ paths:
                 required: [items, next_cursor]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Delivery" } }
-                  next_cursor: { type: string, nullable: true }
+                  next_cursor: { type: [string, "null"] }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
   /health:
@@ -136,8 +136,8 @@ paths:
               schema:
                 type: object
                 properties:
-                  status: { type: string, example: ok }
-                  checkpoint_ledger: { type: integer, nullable: true }
+                  status: { type: string, examples: [ok] }
+                  checkpoint_ledger: { type: [integer, "null"] }
                   lag_ledgers: { type: integer }
         "503": { $ref: "#/components/responses/Error" }
   /metrics:
@@ -175,7 +175,7 @@ paths:
                 required: [items, next_cursor]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Attester" } }
-                  next_cursor: { type: string, nullable: true }
+                  next_cursor: { type: [string, "null"] }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -200,7 +200,7 @@ paths:
                 required: [items, next_cursor]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Attestation" } }
-                  next_cursor: { type: string, nullable: true }
+                  next_cursor: { type: [string, "null"] }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -229,7 +229,7 @@ paths:
                 required: [items, next_cursor]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/HistoryEntry" } }
-                  next_cursor: { type: string, nullable: true }
+                  next_cursor: { type: [string, "null"] }
         "400": { $ref: "#/components/responses/Error" }
   /work-items:
     get:
@@ -251,7 +251,7 @@ paths:
                 required: [items, next_cursor]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/WorkItem" } }
-                  next_cursor: { type: string, nullable: true }
+                  next_cursor: { type: [string, "null"] }
         "400": { $ref: "#/components/responses/Error" }
   /payouts:
     get:
@@ -271,7 +271,7 @@ paths:
                 required: [items, next_cursor]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Payout" } }
-                  next_cursor: { type: string, nullable: true }
+                  next_cursor: { type: [string, "null"] }
         "400": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
@@ -303,16 +303,15 @@ components:
             type: object
             properties:
               error: { type: string }
-  securitySchemes: {}
   headers:
     XLafiyaSignature:
       description: >
         `sha256=<hex>` HMAC-SHA256 of the raw request body keyed by the
         subscription secret. Verify before processing.
-      schema: { type: string, example: "sha256=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }
+      schema: { type: string, examples: ["sha256=<hex digest>"] }
     XLafiyaEventId:
       description: Event id (`<ledger>-<event_index>`); use to deduplicate retries.
-      schema: { type: string, example: "1234-0" }
+      schema: { type: string, examples: ["1234-0"] }
   schemas:
     Hash:
       type: string
@@ -322,8 +321,8 @@ components:
       properties:
         address: { type: string }
         status: { type: string, enum: [active, suspended, removed] }
-        region: { type: string, nullable: true }
-        license_hash: { type: string, nullable: true }
+        region: { type: [string, "null"] }
+        license_hash: { type: [string, "null"] }
         first_seen_ledger: { type: integer }
         updated_ledger: { type: integer }
     WorkItem:
@@ -333,8 +332,8 @@ components:
         attester: { type: string }
         status: { type: string, enum: [approved, claimed, withdrawn] }
         amount: { type: string, description: Token amount as a decimal string }
-        approved_ledger: { type: integer, nullable: true }
-        claimed_ledger: { type: integer, nullable: true }
+        approved_ledger: { type: [integer, "null"] }
+        claimed_ledger: { type: [integer, "null"] }
         finalized_ledger: { type: integer, description: Last ledger considered final for this row }
     Payout:
       type: object
@@ -363,8 +362,8 @@ components:
       properties:
         event_id: { type: string }
         kind: { type: string, enum: [attested, revoked] }
-        attester: { type: string, nullable: true }
-        timestamp: { type: integer, nullable: true }
+        attester: { type: [string, "null"] }
+        timestamp: { type: [integer, "null"] }
         ledger: { type: integer }
         tx_hash: { type: string }
         finalized_ledger: { type: integer, description: Last ledger considered final for this row }

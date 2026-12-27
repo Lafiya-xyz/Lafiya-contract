@@ -262,7 +262,14 @@ document against the vendored CycloneDX schema
 - a statement lacks an advisory id (`RUSTSEC-`, `GHSA-`, `CVE-`), a state, or,
   for `not_affected`, a justification and a written reachability `detail`;
 - a statement's `affects` purl is not in any SBOM (unless its justification
-  is `code_not_present`), i.e. the dependency changed and the statement is stale.
+  is `code_not_present`), i.e. the dependency changed and the statement is stale;
+- a third-party component has no declared license, or its license is not in
+  `ALLOWED_LICENSES` (permissive SPDX ids; first-party workspace crates are exempt).
+  This covers Rust and npm components in one report, and fails the release.
+
+On a tag release, each SBOM is also attested with `actions/attest-build-provenance`
+(Sigstore, keyless). Verify one with
+`gh attestation verify dist/<sbom> --repo Lafiya-xyz/Lafiya-contract`.
 
 When a new advisory appears, check reachability against the artifact's SBOM
 and code, then add a statement: `not_affected` with a justification, or

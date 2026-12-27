@@ -94,6 +94,24 @@ cargo build -p lafiya-bench
 scripts/bench_measure.sh | jq .metrics
 ```
 
+## Pull-request budget gate
+
+`.github/workflows/bench-pr.yml` runs on pull requests that touch contracts,
+crates, or the bench scripts. It measures the PR base and head with the same
+harness and compares them exactly. The budgets are deterministic, so there is
+no tolerance here, unlike the drift alerts above.
+
+- The PR gets a comment with a diff table of every tracked metric that
+  changed (`scripts/bench_history.py diff`).
+- A metric that increases fails the check unless the PR has the
+  `budget-change-approved` label. Decreases, and metrics that are added or
+  removed, never fail.
+- Adding the label re-runs the check. Apply it only when the increase is
+  intended, and say why in the PR description.
+- Fork PRs get a read-only token, so they are gated but get no comment.
+
+Drift alerts still catch growth that is spread across many approved PRs.
+
 ## Incentive-pool disbursement batch size
 
 `incentive-pool` has two payout paths: `claim`, which the attester signs

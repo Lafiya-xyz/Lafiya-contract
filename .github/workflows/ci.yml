@@ -174,8 +174,28 @@ jobs:
             lints/target
           key: dylint-${{ hashFiles('lints/Cargo.lock', 'lints/rust-toolchain') }}
       - run: cargo install cargo-dylint dylint-link --locked
+      # Runs the lint crate's unit tests and the UI fixtures under lints/ui
+      # (positive fixtures must emit the lint, negative ones must not).
       - run: cargo test --manifest-path lints/Cargo.toml
       - run: cargo dylint --path lints --all -- --workspace --all-targets
+
+  # Semgrep rules for Soroban anti-patterns (missing require_auth, narrowing
+  # `as` casts, instance() storage key confusion). The rule test suite runs
+  # against .semgrep/soroban.rs fixtures; the scan fails on any new finding
+  # that is not allowlisted inline with a `semgrep-allow` reason comment.
+  semgrep:
+    name: Semgrep (Soroban anti-patterns)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-python
+      - name: Install semgrep
+        run: python -m pip install --upgrade "semgrep>=1.90,<2"
+      - name: Rule tests (positive + negative fixtures)
+        run: semgrep --test --config .semgrep/soroban.yml .semgrep/soroban.rs
+      - name: Scan contracts
+        run: semgrep scan --config .semgrep/soroban.yml --error --metrics=off contracts/
+=======
 
   # The Rust half of these vectors runs with the workspace tests
   # (crates/lafiya-commitment); this job checks the TypeScript and Python
@@ -193,9 +213,9 @@ jobs:
         run: node --experimental-strip-types crates/lafiya-commitment/reference-ts/lrc1.test.ts
       - name: LRC-1 (Python)
         run: python crates/lafiya-commitment/reference-py/lrc1_test.py --random-count 1000
-      - name: Salt derivation, ADR-0018 (TypeScript)
+      - name: Salt derivation, ADR-0029 (TypeScript)
         run: node --experimental-strip-types crates/lafiya-commitment/reference-ts/salt.test.ts
-      - name: Salt derivation, ADR-0018 (Python)
+      - name: Salt derivation, ADR-0029 (Python)
         run: python crates/lafiya-commitment/reference-py/salt_test.py
 
   fmt:
@@ -256,12 +276,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: nextest-archive
-      - run: >-
-          cargo nextest run --profile ci
-          --archive-file nextest-archive.tar.zst
-          --workspace-remap .
-          --partition count:${{ matrix.partition }}/2
-          -E 'not test(fuzz_test)'
+      - run: |
+          # Log the proptest seed first so any failure can be replayed.
+          seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+          echo "proptest seed: $seed (replay with PROPTEST_RNG_SEED=$seed)"
+          PROPTEST_RNG_SEED="$seed" cargo nextest run --profile ci \
+            --archive-file nextest-archive.tar.zst \
+            --workspace-remap . \
+            --partition count:${{ matrix.partition }}/2 \
+            -E 'not test(fuzz_test)'
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -279,11 +302,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: nextest-archive
-      - run: >-
-          cargo nextest run --profile ci
-          --archive-file nextest-archive.tar.zst
-          --workspace-remap .
-          -E 'test(fuzz_test)' --no-capture
+      - run: |
+          # Log the proptest seed first so any failure can be replayed.
+          seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+          echo "proptest seed: $seed (replay with PROPTEST_RNG_SEED=$seed)"
+          PROPTEST_RNG_SEED="$seed" cargo nextest run --profile ci \
+            --archive-file nextest-archive.tar.zst \
+            --workspace-remap . \
+            -E 'test(fuzz_test)' --no-capture
         env:
           PROPTEST_CASES: 256
 
@@ -535,12 +561,18 @@ jobs:
       - uses: actions/checkout@v7
       - name: Check README contract tables
         run: python .github/scripts/check_readme_contracts.py
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check generated API function tables are up to date
+        run: cargo xtask docs-api --check
       - name: Check README versions match Cargo.toml
         run: python .github/scripts/check_readme_versions.py
       - name: Check error/event catalogs are regenerated
         run: python3 scripts/conformance/gen_catalog.py --check
       - name: Check ADR numbering
         run: python3 scripts/check_adr_numbering.py
+      - name: Check runbooks record a last-drilled date
+        run: python3 scripts/check_runbook_drills.py
       - name: Mainnet readiness gate
         run: |
           python3 scripts/check_mainnet_readiness.py
@@ -576,6 +608,30 @@ jobs:
           path: target/fraud-scoring/report.json
           retention-days: 7
 
+  # Formal verification of the incentive-pool accounting arithmetic (issue
+  # #868). Kani proves no-overflow, non-negativity and conservation properties
+  # for all inputs within the harness bounds; results are summarized in
+  # formal-verification/invariants.md. Kani requires a nightly toolchain, so
+  # this job is allowed to be slow and runs only when Rust paths change.
+  kani:
+    name: Kani (incentive-pool accounting)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Kani
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/model-checking/kani/release/kani-latest-x86_64-unknown-linux-gnu.tar.gz \
+            -o /tmp/kani.tar.gz
+          mkdir -p "$HOME/.kani"
+          tar -xzf /tmp/kani.tar.gz -C "$HOME/.kani"
+          echo "$HOME/.kani/kani-$(ls "$HOME/.kani" | head -1)/bin" >> "$GITHUB_PATH"
+      - name: Run incentive-pool Kani harnesses
+        run: cargo kani -p incentive-pool --locked
+
   # QR physical-robustness harness. Regenerates the seeded degradation corpus
   # and fails if the committed data under docs/specs/ is stale.
   qr-robustness:
@@ -603,7 +659,9 @@ jobs:
   ci-success:
     name: ci-success
     if: always()
-    needs: [shell-lint, changes, workspace-lint, msrv, fmt, clippy, build-tests, test, test-report, crates-build, crates-clippy, crates-test, cli-cross-platform, crates-deny, bindings-drift, build-wasm, docs-checks]
+    # Every blocking job must be listed here. `fuzz` is intentionally absent
+    # (continue-on-error, non-blocking).
+    needs: [shell-lint, changes, loop-bounds, dashboard, dylint, commitment-vectors, workspace-lint, msrv, fmt, clippy, build-tests, test, test-report, crates-build, crates-clippy, crates-test, cli-cross-platform, crates-deny, bindings-drift, build-wasm, build-qr-wasm, qr-vector-parity, docs-checks, fraud-scoring-eval, qr-robustness]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate results

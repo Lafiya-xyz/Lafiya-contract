@@ -12,6 +12,29 @@ reflects what the deployed artifact actually emits, not just what the Rust
 source declares. See [`docs/architecture/event-indexing.md`](architecture/event-indexing.md)
 for how these events are consumed.
 
+## Generated decoders
+
+The indexer does not hand-write event decoding. `crates/lafiya-events/build.rs`
+reads the same event spec that produces the TypeScript bindings and emits the
+Rust decoders used by `crates/lafiya-indexer/src/decode.rs`. Each decoder is
+keyed by the `(contract, topic, schema_version)` triple and validates the
+topic list and data map against the layout documented below.
+
+`make conformance` checks that the event spec, the events emitted by the
+contracts' built Wasm, and the generated decoders agree. A mismatch fails CI;
+regenerate the reference and bindings with `make conformance-update`.
+
+## Unknown events
+
+Events whose `(contract, topic, schema_version)` triple is not present in the
+spec are never dropped or best-effort parsed. They are quarantined in the
+`raw_events_unknown` table with the raw topics, raw data, ledger, transaction
+hash and event index, and the indexer increments the
+`indexer_unknown_events_total` metric (labelled by contract and topic) so that
+alerts fire on any unknown event version. Quarantined rows can be replayed
+once a decoder for the new version has been generated.
+=======
+
 ## `attestation-registry`
 
 ### `AdminTransferred`
