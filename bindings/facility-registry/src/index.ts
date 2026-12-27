@@ -248,6 +248,50 @@ export class FacilityRegistryClient {
   }
 
   // ---------------------------------------------------------------------
+  // Administration (all but `acceptAdmin` need the admin's authorization)
+  // ---------------------------------------------------------------------
+
+  /** Block enrolment, reactivation and new affiliations. */
+  async pause(): Promise<void> {
+    await this.client.call("pause");
+  }
+
+  /** Resume normal operation. */
+  async unpause(): Promise<void> {
+    await this.client.call("unpause");
+  }
+
+  /** Whether the contract is paused. */
+  async isPaused(): Promise<boolean> {
+    return Boolean(scValToNative(await this.client.call("is_paused")));
+  }
+
+  /** Propose a new admin; the proposal lapses after 30 days. */
+  async proposeAdmin(newAdmin: string): Promise<void> {
+    await this.client.call("propose_admin", toScValAddress(newAdmin));
+  }
+
+  /** Accept a pending transfer. Needs the pending admin's authorization. */
+  async acceptAdmin(): Promise<void> {
+    await this.client.call("accept_admin");
+  }
+
+  /** Withdraw the pending admin proposal. */
+  async cancelAdminProposal(): Promise<void> {
+    await this.client.call("cancel_admin_proposal");
+  }
+
+  /** Replace the contract wasm with an already uploaded one. */
+  async upgrade(newWasmHash: Uint8Array): Promise<void> {
+    await this.client.call("upgrade", nativeToScVal(newWasmHash, { type: "bytes" }));
+  }
+
+  /** Move storage to the current schema version after an upgrade. */
+  async migrate(): Promise<void> {
+    await this.client.call("migrate");
+  }
+
+  // ---------------------------------------------------------------------
   // Affiliation management
   // ---------------------------------------------------------------------
 
@@ -410,7 +454,8 @@ export class FacilityRegistryClient {
    * attestation made at `facilityId` at `attestationTimestamp`.
    *
    * Returns `facility_untrusted` when the facility was deactivated for fraud
-   * before the attestation timestamp; otherwise `valid`.
+   * at or after the attestation timestamp (docs/specs/verification-model.md
+   * section 2.2).
    */
   async facilityStatusAt(params: {
     facilityId: FacilityId;
@@ -426,7 +471,7 @@ export class FacilityRegistryClient {
     if (
       facility.deactivationReason === DeactivationReason.Fraud &&
       facility.deactivatedAt !== null &&
-      params.attestationTimestamp >= facility.deactivatedAt
+      params.attestationTimestamp <= facility.deactivatedAt
     ) {
       return "facility_untrusted";
     }

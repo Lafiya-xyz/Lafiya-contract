@@ -231,8 +231,9 @@ pub fn bounded_extend_to(current_remaining: u32, extend_to: u32) -> u32 {
 
 /// Extend a persistent storage entry's TTL to a bounded horizon.
 ///
-/// `extend_to` is clamped via [`bounded_extend_to`] so the entry can never be
-/// shortened and never exceeds `MAX_TTL_HORIZON`. Returns the horizon applied.
+/// `extend_to` is capped at `MAX_TTL_HORIZON`. The host only ever lengthens a
+/// TTL, so an entry already living longer is left alone. Returns the horizon
+/// requested; contracts cannot read an entry's remaining TTL.
 pub fn extend_persistent_ttl<K>(env: &Env, key: &K, extend_to: u32) -> u32
 where
     K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,

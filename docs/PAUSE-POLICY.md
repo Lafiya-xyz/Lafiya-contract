@@ -38,8 +38,13 @@ When a contract is paused, core write operations are blocked to prevent new atte
 
 | Operation | Status | Reason |
 |-----------|--------|--------|
-| `register_facility` | **Blocked** | Core write; prevents new facility registrations during incident |
-| `update_facility` | **Blocked** | Core write; prevents facility metadata changes during incident |
+| `enroll_facility` | **Blocked** | Core write; prevents new facility enrolments during incident |
+| `reactivate_facility` | **Blocked** | Core write; prevents a removed facility from being restored during incident |
+| `affiliate_attester` | **Blocked** | Core write; prevents new affiliations during incident |
+| `disaffiliate_attester` | **Allowed** | Remediation; must remain available to detach compromised attesters |
+| `set_attester_registry` | **Allowed** | Administrative; switching to a safe allowlist may be needed in incident |
+| `cancel_admin_proposal` | **Allowed** | Remediation; must be able to stop a hostile admin transfer |
+| `touch` | **Allowed** | Keep-alive only; changes no registry data |
 | `deactivate_facility` | **Allowed** | Remediation; must remain available to remove compromised facilities |
 | `get_facility` | **Allowed** | Read-only; essential for authorization and operational queries |
 | `is_paused` | **Allowed** | Read-only; needed for cross-contract pause coordination (ADR-0021) |
