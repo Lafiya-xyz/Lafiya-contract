@@ -37,6 +37,21 @@ const result = await verifier.verifyCard(qrPayload, { disclosedFields, maxAgeDay
 
 `verifyCard` never throws: RPC and parsing failures become verdicts.
 
+### Resolving attester DIDs
+
+```ts
+import { resolveDid } from "@lafiya/verifier";
+
+const { didDocument, didDocumentMetadata, didResolutionMetadata } = await resolveDid(
+  "did:lafiya:pkh:testnet:G...",
+  { trustAnchors },
+);
+```
+
+`resolveDid` returns a W3C DID resolution result and never throws. Do not accept
+credentials from a DID whose `didDocumentMetadata.deactivated` is true. See the
+[method spec](specs/did-method-lafiya-pkh.md).
+
 ### Cancellation, timeouts, and retries
 
 Every chain read accepts an `AbortSignal` and a per-call deadline:

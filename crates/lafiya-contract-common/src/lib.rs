@@ -11,6 +11,7 @@
 pub mod admin;
 pub mod migration;
 pub mod pausable;
+pub mod roles;
 pub mod storage;
 pub mod time;
 pub mod ttl;

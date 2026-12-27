@@ -43,6 +43,8 @@ impl StorageKey for DataKey {
             | DataKey::PatientConsent(..)
             | DataKey::PatientConsentValidity(..)
             | DataKey::AttestationExpiry(..)
+            | DataKey::AttestationScope(..)
+            | DataKey::AttestationCoverage(..)
             | DataKey::AttestationBatch(..)
             | DataKey::AttestationWithdrawn(..)
             | DataKey::RecordRevoked(..)

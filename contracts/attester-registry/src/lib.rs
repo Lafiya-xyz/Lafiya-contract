@@ -862,6 +862,7 @@ impl AttesterRegistry {
             &rotated_at,
         );
         Self::clear_attester_sessions(&env, &previous_attester);
+        tiers::rotate(&env, &previous_attester, &new_attester);
         Self::record_status_change(&env, &previous_attester, false);
         Self::record_status_change(&env, &new_attester, !suspended);
         Self::emit_state_changed(&env, &previous_attester);
@@ -898,6 +899,7 @@ impl AttesterRegistry {
             probation::clear(&env, &attester);
             Self::bump_session_generation(&env, &attester);
             Self::clear_attester_sessions(&env, &attester);
+            tiers::clear(&env, &attester);
             let count = Self::attester_count(&env);
             if count > 0 {
                 storage::set(&env, &DataKey::AttesterCount, &(count - 1));
@@ -1002,32 +1004,6 @@ impl AttesterRegistry {
         Self::identity_key(&env, &attester)
     }
 
-    /// Return the current admin address.
-    pub fn get_admin(env: Env) -> Result<Address, Error> {
-        Self::admin(&env)
-    }
-
-    /// Grant a registrar or guardian capability. Only the owner may change roles.
-    pub fn grant_role(env: Env, role: Role, account: Address) -> Result<(), Error> {
-        Self::admin(&env)?.require_auth();
-        storage::set(&env, &DataKey::Role(role, account.clone()), &true);
-        storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
-        Ok(())
-    }
-
-    /// Revoke a registrar or guardian capability. Only the owner may change roles.
-    pub fn revoke_role(env: Env, role: Role, account: Address) -> Result<(), Error> {
-        Self::admin(&env)?.require_auth();
-        storage::remove(&env, &DataKey::Role(role, account.clone()));
-        storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
-        Ok(())
-    }
-
-    /// Return whether `account` holds `role`.
-    pub fn has_role(env: Env, role: Role, account: Address) -> bool {
-        storage::has(&env, &DataKey::Role(role, account))
-    }
-
     /// Return the effective capability snapshot for `account`: whether it is
     /// the admin, which roles it holds, and its regional registrar assignment
     /// (if any). Read-only; used by clients and the cross-contract property
@@ -1083,80 +1059,6 @@ impl AttesterRegistry {
     /// Return the number of enrolled attesters attributed to `registrar`.
     pub fn get_regional_registrar_count(env: Env, registrar: Address) -> u32 {
         Self::regional_registrar_count(&env, &registrar)
-    }
-
-    /// Propose a new admin address. The caller must authorize as the current admin.
-    /// Calling this a second time before `accept_admin` overwrites any pending proposal — the most recent call wins.
-    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
-        let current_admin = Self::admin(&env)?;
-        current_admin.require_auth();
-        if new_admin == current_admin || new_admin == env.current_contract_address() {
-            return Err(Error::InvalidAdminProposal);
-        }
-        let expires_at = env
-            .ledger()
-            .timestamp()
-            .saturating_add(ADMIN_PROPOSAL_TTL.value());
-        storage::set(&env, &DataKey::PendingAdmin, &new_admin);
-        storage::set(&env, &DataKey::PendingAdminExpiresAt, &expires_at);
-        AdminTransferProposed {
-            current_admin,
-            proposed_admin: new_admin,
-            expires_at,
-            seq: storage::next_event_seq(&env),
-        }
-        .publish(&env);
-        storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
-        Ok(())
-    }
-
-    /// Accept the proposed admin transfer. The caller must authorize as the pending admin.
-    pub fn accept_admin(env: Env) -> Result<(), Error> {
-        let previous_admin = Self::admin(&env)?;
-        let pending_admin: Address =
-            storage::get(&env, &DataKey::PendingAdmin).ok_or(Error::NoPendingTransfer)?;
-        let expires_at: u64 = storage::get(&env, &DataKey::PendingAdminExpiresAt).unwrap_or(0);
-        if env.ledger().timestamp() > expires_at {
-            storage::remove(&env, &DataKey::PendingAdmin);
-            storage::remove(&env, &DataKey::PendingAdminExpiresAt);
-            return Err(Error::ProposalExpired);
-        }
-
-        pending_admin.require_auth();
-
-        storage::set(&env, &DataKey::Admin, &pending_admin);
-        storage::remove(&env, &DataKey::PendingAdmin);
-        storage::remove(&env, &DataKey::PendingAdminExpiresAt);
-
-        AdminTransferred {
-            previous_admin,
-            new_admin: pending_admin,
-            contract_kind: Symbol::new(&env, "attester_registry"),
-            schema_version: EVENT_SCHEMA_VERSION,
-            seq: storage::next_event_seq(&env),
-        }
-        .publish(&env);
-
-        storage::extend_instance_ttl(&env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
-
-        Ok(())
-    }
-
-    /// Cancel the pending admin transfer. Requires the current admin's authorization.
-    pub fn cancel_admin_proposal(env: Env) -> Result<(), Error> {
-        let admin = Self::admin(&env)?;
-        admin.require_auth();
-        let proposed_admin: Address =
-            storage::get(&env, &DataKey::PendingAdmin).ok_or(Error::NoPendingTransfer)?;
-        storage::remove(&env, &DataKey::PendingAdmin);
-        storage::remove(&env, &DataKey::PendingAdminExpiresAt);
-        AdminTransferCancelled {
-            admin,
-            proposed_admin,
-            seq: storage::next_event_seq(&env),
-        }
-        .publish(&env);
-        Ok(())
     }
 
     /// Pause the contract, blocking `add_attester`, `add_attester_with_info`,
@@ -1549,6 +1451,7 @@ impl AttesterRegistry {
                 probation::clear(&env, &attester);
                 Self::bump_session_generation(&env, &attester);
                 Self::clear_attester_sessions(&env, &attester);
+                tiers::clear(&env, &attester);
                 count = count.saturating_sub(1);
                 Self::record_status_change(&env, &attester, false);
                 Self::emit_state_changed(&env, &attester);
@@ -1590,6 +1493,7 @@ impl AttesterRegistry {
             probation::clear(&env, &attester);
             Self::bump_session_generation(&env, &attester);
             Self::clear_attester_sessions(&env, &attester);
+            tiers::clear(&env, &attester);
         }
         if was_present {
             let count = Self::attester_count(&env);
@@ -2572,19 +2476,6 @@ impl AttesterRegistry {
         } else {
             AttesterStatusKind::Active
         }
-    }
-
-    fn admin(env: &Env) -> Result<Address, Error> {
-        storage::get(env, &DataKey::Admin).ok_or(Error::NotInitialized)
-    }
-
-    fn require_role(env: &Env, role: Role, account: &Address) -> Result<(), Error> {
-        Self::admin(env)?;
-        if !storage::has(env, &DataKey::Role(role, account.clone())) {
-            return Err(Error::RoleNotGranted);
-        }
-        account.require_auth();
-        Ok(())
     }
 
     fn require_not_paused(env: &Env) -> Result<(), Error> {

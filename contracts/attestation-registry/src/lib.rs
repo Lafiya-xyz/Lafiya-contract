@@ -51,6 +51,9 @@ pub trait AttesterRegistryInterface {
     fn is_attester(env: Env, attester: Address) -> bool;
     fn is_attester_for_region(env: Env, attester: Address, region: String) -> bool;
     fn get_attester_trust_revoked_after(env: Env, attester: Address) -> Option<u64>;
+    /// Whether `attester` is allowlisted and its tier meets the capability
+    /// matrix minimum for `class`.
+    fn is_class_allowed(env: Env, attester: Address, class: Symbol) -> bool;
     /// Resolve a delegated session key to its owning attester and validate
     /// that it is unexpired and permitted to perform `scope`. Returns the
     /// owning attester on success, or a registry error code on failure.
@@ -70,6 +73,26 @@ pub trait AttesterRegistryInterface {
     /// Record that a dispute against `attester` was upheld. One-way hook;
     /// see `record_attestation_receipt`.
     fn record_dispute_upheld_receipt(env: Env, attester: Address);
+}
+
+/// The subset of the `facility-registry` contract this crate calls.
+#[contractclient(name = "FacilityRegistryClient")]
+pub trait FacilityRegistryInterface {
+    fn is_affiliated(env: Env, facility_id: u64, attester: Address) -> bool;
+    fn get_effective_affiliation(
+        env: Env,
+        facility_id: u64,
+        attester: Address,
+    ) -> EffectiveAffiliation;
+}
+
+/// Mirror of `facility-registry`'s `EffectiveAffiliation`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EffectiveAffiliation {
+    pub affiliated: bool,
+    pub attester_active: bool,
+    pub facility_active: bool,
 }
 
 /// Maximum number of distinct attester slots retained per record hash.
@@ -346,6 +369,12 @@ enum DataKey {
     StatusListRoot,
     /// A dispute nonce already consumed by an ed25519 signer key.
     DisputeNonce(BytesN<32>, u64),
+    /// The `facility-registry` consulted for facility-scoped attestations.
+    FacilityRegistry,
+    /// Class and facility of the attestation at a specific sequence number.
+    AttestationScope(BytesN<32>, u64),
+    /// Field coverage declared by an attester for a record hash.
+    AttestationCoverage(BytesN<32>, Address),
 }
 
 /// Revoker-configured per-attester attestation rate limit: at most
@@ -395,6 +424,16 @@ pub struct Attestation {
 pub const COVERAGE_VERSION: u32 = 1;
 /// Coverage bits (version 1): blood group, genotype, allergies, medications, conditions.
 pub const COVERAGE_BITS_V1: u32 = 0b1_1111;
+/// Attestation class of each coverage bit (index = bit), looked up in the
+/// `attester-registry` capability matrix. Keep in step with the mapping table
+/// in `docs/specs/attester-tiers.md`.
+pub const COVERAGE_CLASSES_V1: [&str; 5] = [
+    "blood_group",
+    "genotype",
+    "allergies",
+    "medication",
+    "conditions",
+];
 
 /// Which categories of the emergency card an attester actually verified.
 /// Bits (v1): 0 blood group, 1 genotype, 2 allergies, 3 medications,
@@ -453,6 +492,26 @@ pub struct AttestationRequest {
     pub patient: Address,
     pub record_hash: BytesN<32>,
     pub previous_record_hash: Option<BytesN<32>>,
+}
+
+/// Context an attestation was made under: the class checked against the
+/// attester's tier, and the facility the attester acted for.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttestationScope {
+    pub class: Option<Symbol>,
+    pub facility_id: Option<u64>,
+}
+
+/// One entry of `batch_attest_with_scope`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScopedAttestationRequest {
+    pub attester: Address,
+    pub patient: Address,
+    pub record_hash: BytesN<32>,
+    pub previous_record_hash: Option<BytesN<32>>,
+    pub scope: AttestationScope,
 }
 
 /// Summary state for a record hash, distinguishing absent verification from
@@ -1275,7 +1334,8 @@ impl AttestationRegistry {
     }
 
     /// Record an attestation that also declares which card categories were
-    /// verified (`FieldCoverage`, version `COVERAGE_VERSION`). Re-attesting
+    /// verified (`FieldCoverage`, version `COVERAGE_VERSION`). The attester's
+    /// tier must permit every declared category. Re-attesting
     /// replaces this attester's coverage; a plain `attest` resets it to
     /// unknown.
     pub fn attest_with_coverage(
@@ -1421,7 +1481,7 @@ impl AttestationRegistry {
             record_hash,
             0,
             None,
-            Some(AttestationScope { class, facility_id }),
+            Some(scope),
         )
     }
 
@@ -1464,6 +1524,47 @@ impl AttestationRegistry {
         requests: Vec<AttestationRequest>,
     ) -> Result<Vec<Attestation>, Error> {
         batch::batch_attest(env, requests)
+    }
+
+    /// Like `batch_attest`, but each request carries a scope that is enforced
+    /// exactly as in `attest_with_scope`. One rejected scope fails the batch.
+    pub fn batch_attest_with_scope(
+        env: Env,
+        requests: Vec<ScopedAttestationRequest>,
+    ) -> Result<Vec<Attestation>, Error> {
+        if requests.len() > BATCH_LIMIT {
+            return Err(Error::BatchTooLarge);
+        }
+        Self::require_not_paused(&env)?;
+
+        let mut checked_attesters: Vec<Address> = Vec::new(&env);
+        let mut checked_scopes: Vec<(Address, AttestationScope)> = Vec::new(&env);
+        let mut results = Vec::new(&env);
+
+        // loop-bound: BATCH_LIMIT -- <=50 requests; registry calls once per distinct scope
+        for request in requests.iter() {
+            if !checked_attesters.contains(&request.attester) {
+                request.attester.require_auth();
+                Self::require_allowlisted_attester(&env, &request.attester)?;
+                checked_attesters.push_back(request.attester.clone());
+            }
+            let checked = (request.attester.clone(), request.scope.clone());
+            if !checked_scopes.contains(&checked) {
+                Self::require_scope_permitted(&env, &request.attester, &request.scope)?;
+                checked_scopes.push_back(checked);
+            }
+            results.push_back(Self::record_attestation(
+                &env,
+                request.attester,
+                request.patient,
+                request.record_hash,
+                0,
+                request.previous_record_hash,
+                Some(request.scope),
+            )?);
+        }
+
+        Ok(results)
     }
 
     /// Anchor a Merkle root containing multiple record commitments.
@@ -2195,17 +2296,64 @@ impl AttestationRegistry {
             .try_record_dispute_upheld_receipt(attester);
     }
 
-    fn admin(env: &Env) -> Result<Address, Error> {
-        storage::get(env, &DataKey::Admin).ok_or(Error::NotInitialized)
+    /// Enforce a scope: the attester's tier must permit the class, and the
+    /// attester must be effectively affiliated with the facility.
+    fn require_scope_permitted(
+        env: &Env,
+        attester: &Address,
+        scope: &AttestationScope,
+    ) -> Result<(), Error> {
+        if let Some(class) = &scope.class {
+            Self::require_class_permitted(env, attester, class)?;
+        }
+        if let Some(facility_id) = &scope.facility_id {
+            let facility_registry: Address =
+                storage::get(env, &DataKey::FacilityRegistry).ok_or(Error::FacilityRegistryNotSet)?;
+            // Prefer the effective-affiliation view, which reports whether the
+            // attester is still active. Fall back to the plain affiliation
+            // check for facility registries that predate the effective view.
+            let facility = FacilityRegistryClient::new(env, &facility_registry);
+            let affiliated = match facility.try_get_effective_affiliation(facility_id, attester) {
+                Ok(Ok(view)) => view.affiliated && view.attester_active && view.facility_active,
+                Ok(Err(_)) => false,
+                Err(_) => matches!(
+                    facility.try_is_affiliated(facility_id, attester),
+                    Ok(Ok(true))
+                ),
+            };
+            if !affiliated {
+                return Err(Error::FacilityNotAffiliated);
+            }
+        }
+        Ok(())
     }
 
-    fn require_role(env: &Env, role: Role, account: &Address) -> Result<(), Error> {
-        Self::admin(env)?;
-        if !storage::has(env, &DataKey::Role(role, account.clone())) {
-            return Err(Error::RoleNotGranted);
+    /// Check every coverage category in `bitmap` against the attester's tier.
+    fn require_coverage_permitted(
+        env: &Env,
+        attester: &Address,
+        bitmap: u32,
+    ) -> Result<(), Error> {
+        // loop-bound: COVERAGE_CLASSES_V1 -- 5 categories
+        for (bit, class) in COVERAGE_CLASSES_V1.iter().enumerate() {
+            if bitmap & (1 << bit) != 0 {
+                Self::require_class_permitted(env, attester, &Symbol::new(env, class))?;
+            }
         }
-        account.require_auth();
         Ok(())
+    }
+
+    fn require_class_permitted(
+        env: &Env,
+        attester: &Address,
+        class: &Symbol,
+    ) -> Result<(), Error> {
+        let registry_id = Self::attester_registry(env)?;
+        match AttesterRegistryClient::new(env, &registry_id).try_is_class_allowed(attester, class) {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(Error::ScopeNotPermitted),
+            _ => Err(Error::AttesterRegistryUnavailable),
+        }
     }
 
     fn attester_registry(env: &Env) -> Result<Address, Error> {
