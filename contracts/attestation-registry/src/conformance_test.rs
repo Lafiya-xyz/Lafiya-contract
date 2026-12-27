@@ -191,9 +191,16 @@ fn model_input(s: &Scenario) -> model::Input {
         revoked: s.lifecycle == Lifecycle::Revoked,
         attester_status: s.attester,
         attested_in_compromise_window: false,
+        facility_untrusted: false,
         age_exceeds_policy: s.expired,
         superseded: false,
         offline: false,
+        quorum_required: 1,
+        distinct_attesters: 1,
+        // Divergence D1: `is_verified` ignores disputes, so the model is
+        // evaluated without them; the overlay is checked separately.
+        disputed: false,
+        status_list_state: model::StatusListState::NotChecked,
     }
 }
 
@@ -266,8 +273,7 @@ fn on_chain_reads_conform_to_verification_model_and_canonical_read() {
                 "{ctx}"
             ),
         }
-        // Divergence D1: the model crate has no dispute overlay, and neither
-        // does `is_verified`, so they must agree exactly.
+        // `is_verified` agrees with the dispute-free verdict (D1).
         assert_eq!(
             client.is_verified(&record_hash),
             verdict == model::Verdict::Verified,
@@ -326,4 +332,91 @@ fn get_interface_lists_deprecated_reads() {
         assert!(deprecated.contains(Symbol::new(&env, name)));
     }
     assert!(!deprecated.contains(Symbol::new(&env, "get_verification_state")));
+}
+
+// ───────────────────────── #819: exhaustive decision table ─────────────────────────
+
+const VECTORS: &str = include_str!("../../../docs/specs/vectors/verification-vectors.json");
+
+/// `get_verification_state` on every combination of the `contract_state`
+/// inputs in `verification-model.json`.
+#[test]
+fn get_verification_state_matches_exhaustive_table() {
+    let doc: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+    let table = &doc["contract_state"];
+    let inputs = table["inputs"].as_array().unwrap();
+    let expected = table["expected"].as_str().unwrap().as_bytes();
+    assert_eq!(expected.len(), 1 << inputs.len());
+
+    let (env, client, registry, admin) = setup();
+    env.cost_estimate().budget().reset_unlimited();
+    let active = enroll(&env, &registry, &admin);
+    let suspended = enroll(&env, &registry, &admin);
+    let class = Symbol::new(&env, "genotype");
+    client.set_quorum_policy(&class, &2);
+    let now = env.ledger().timestamp();
+
+    let mut records = std::vec::Vec::new();
+    for row in 0..expected.len() {
+        // The first input varies slowest, so it is the highest bit.
+        let on = |name: &str| {
+            let i = inputs.iter().position(|d| d["name"] == name).unwrap();
+            (row >> (inputs.len() - 1 - i)) & 1 == 1
+        };
+        let mut raw = [0xab; 32];
+        raw[..8].copy_from_slice(&(row as u64).to_be_bytes());
+        let record = BytesN::from_array(&env, &raw);
+        let attester = if on("attester_suspended") {
+            &suspended
+        } else {
+            &active
+        };
+        if on("attestation_exists") {
+            let patient = Address::generate(&env);
+            client.consent_attestation(&patient, attester, &record, &(now + 10_000));
+            client.attest(attester, &patient, &record);
+            if on("withdrawn") {
+                client.withdraw_attestation(attester, &record);
+            }
+        }
+        // Remaining facts are written directly: most cannot be reached through
+        // the API for a record that was never attested.
+        env.as_contract(&client.address, || {
+            let store = env.storage().persistent();
+            if on("revoked") {
+                store.set(&DataKey::RecordRevoked(record.clone()), &true);
+            }
+            if on("disputed") {
+                store.set(&DataKey::DisputeCount(record.clone()), &1u32);
+            }
+            if on("expiry_passed") {
+                store.set(&DataKey::AttestationExpiry(record.clone(), 1), &(now + 1));
+            } else if on("max_age_exceeded") {
+                // Without a stored expiry, the current max age applies.
+                store.remove(&DataKey::AttestationExpiry(record.clone(), 1));
+            }
+            if on("quorum_unmet") {
+                store.set(&DataKey::RecordClass(record.clone()), &class);
+            }
+            if on("batch_leaf_revoked") {
+                store.set(
+                    &DataKey::BatchRevocationChunk(attester.clone(), record.clone(), 0),
+                    &BytesN::from_array(&env, &[0xff; 32]),
+                );
+            }
+            // `facility_unaffiliated` lives in facility-registry, which the
+            // function never calls, so both values share the same setup.
+        });
+        records.push(record);
+    }
+    client.set_max_attestation_age(&50);
+    registry.suspend_attester(&admin, &suspended);
+    env.ledger().set_timestamp(now + 100);
+
+    for (row, record) in records.iter().enumerate() {
+        let rule = (expected[row] as char).to_digit(36).unwrap() as usize;
+        let want = table["rules"][rule]["state"].as_str().unwrap();
+        let got = std::format!("{:?}", client.get_verification_state(record));
+        assert_eq!(got, want, "row {row:010b}");
+    }
 }

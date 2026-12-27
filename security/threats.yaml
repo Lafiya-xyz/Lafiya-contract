@@ -601,6 +601,22 @@ threats:
       - "sec_t152_dispute_rejects_expired_message"
       - "sec_t152_dispute_rejects_reused_nonce"
 
+  T-153:
+    title: "One actor fills every dispute slot on a record, blocking other disputes"
+    component: "attestation-registry"
+    stride: "D"
+    mitigation: "Each ed25519 key holds at most one open dispute per record whatever signer address it names, and clear_dispute releases the slot (ADR-0026)"
+    owner: "@scriptnovaa"
+    status: "partial"
+    code:
+      - "contracts/attestation-registry/src/lib.rs::dispute_attestation"
+      - "contracts/attestation-registry/src/lib.rs::clear_dispute"
+    tests:
+      - "sec_t153_one_key_cannot_fill_the_dispute_slots"
+      - "sec_t153_clearing_a_dispute_frees_its_slot"
+    gap: "An actor with five distinct keys can still fill a record until an attester or the admin clears the disputes"
+    issue: "#820"
+
   # Build and distribution of off-chain artifacts
   T-151:
     title: "Compromised build injects code into CLI, indexer, watchdog, or SDK releases"

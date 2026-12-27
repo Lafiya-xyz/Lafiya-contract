@@ -108,8 +108,6 @@ const MAX_HISTORY: u64 = 10;
 pub const MAX_BATCH_SIZE: u32 = 8;
 /// Maximum number of leaves a single anchored Merkle batch may claim.
 pub const MAX_BATCH_LEAVES: u32 = 1024;
-/// Leaves tracked per batch leaf-revocation bitmap segment.
-const LEAF_SEGMENT_BITS: u32 = 128;
 /// Domain separator for off-chain patient consent tokens.
 const CONSENT_TOKEN_DOMAIN: &[u8] = b"lafiya-consent-token-v1";
 
@@ -151,7 +149,8 @@ pub mod time {
 /// Maximum number of distinct co-attesters retained per record hash.
 pub const MAX_CO_ATTESTERS: u32 = 10;
 
-/// Maximum number of disputes that may be raised against one record hash.
+/// Maximum number of disputes that may be open against one record hash at a
+/// time. Each disputer key holds at most one of them (ADR-0026).
 pub const MAX_DISPUTES_PER_RECORD: u32 = 5;
 
 /// Domain separator for patient dispute signatures (QR scheme).
@@ -167,7 +166,7 @@ const CONSENT_TTL_THRESHOLD: u32 = time::CONSENT_TTL_THRESHOLD.ledgers();
 const CONSENT_TTL_BUMP: u32 = time::CONSENT_TTL_BUMP.ledgers();
 
 /// Storage schema version of this build.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 /// Schema version stamped on emitted audit events.
 pub const EVENT_SCHEMA_VERSION: u32 = 2;
 
@@ -338,7 +337,9 @@ enum DataKey {
     AttesterBatch(Address, BytesN<32>),
     /// Whether an anchored batch was revoked as a whole.
     BatchRevoked(Address, BytesN<32>),
-    /// Revoked-leaf bitmap for one 128-leaf segment of an anchored batch.
+    /// Legacy (schema 4) revoked-leaf bitmap for one 128-leaf segment of an
+    /// anchored batch. Read-only: folded into `BatchRevocationChunk` when the
+    /// covering chunk is next written.
     BatchLeafRevoked(Address, BytesN<32>, u32),
     /// Single-use marker for a consumed consent token, keyed by its digest
     /// (temporary storage; expires after the token does).
@@ -361,7 +362,7 @@ enum DataKey {
     CoAttesters(BytesN<32>),
     /// A patient-raised dispute overlay for a record hash and signer.
     Disputed(BytesN<32>, Address),
-    /// Number of disputes raised for a record hash (anti-spam bound).
+    /// Number of disputes open for a record hash (anti-spam bound).
     DisputeCount(BytesN<32>),
     /// A status-list segment commitment keyed by segment index.
     StatusListSegment(u32),
@@ -1060,6 +1061,11 @@ impl AttestationRegistry {
     /// read or write of each record's history (see `load_history`), so this
     /// entry point only records the new version; existing `V1` entries remain
     /// readable and are upgraded in place as they are touched.
+    ///
+    /// Schema 5 packs batch leaf revocations into 256-leaf chunks. It is
+    /// lazy for the same reason: revoked batches cannot be enumerated on
+    /// chain, so `revoke_batch_leaf` folds the legacy segments of a chunk
+    /// when it first writes that chunk, and reads consult both layouts.
     pub fn migrate(env: Env) -> Result<(), Error> {
         admin::migrate(env)
     }
@@ -1602,8 +1608,10 @@ impl AttestationRegistry {
         batch::revoke_batch(env, caller, attester, root)
     }
 
-    /// Revoke one leaf of an anchored batch. Storage is one 128-bit bitmap per
-    /// segment containing a revoked leaf, so cost is O(revoked), not O(leaves).
+    /// Revoke one leaf of an anchored batch. Storage is one 256-bit bitmap per
+    /// chunk containing a revoked leaf, so a full batch needs at most four
+    /// entries. Revoking an already revoked leaf succeeds without emitting a
+    /// second event.
     pub fn revoke_batch_leaf(
         env: Env,
         caller: Address,
@@ -1889,7 +1897,9 @@ impl AttestationRegistry {
     /// ed25519 key `signer_key` signs the v2 dispute message
     /// (docs/specs/dispute-signature-v2.md), which binds the network, this
     /// contract, the record, the signer, a nonce and an expiry. Each nonce is
-    /// single-use per key. Bounded per record.
+    /// single-use per key. A record has at most `MAX_DISPUTES_PER_RECORD`
+    /// open disputes and each key at most one of them, whatever `signer` it
+    /// names; either bound returns `DisputeLimitReached` (ADR-0026).
     #[allow(clippy::too_many_arguments)]
     pub fn dispute_attestation(
         env: Env,
@@ -1912,6 +1922,8 @@ impl AttestationRegistry {
     }
 
     /// Clear a dispute overlay. Only an attester or the admin may clear.
+    /// Clearing frees the record's dispute slot; once no dispute is open the
+    /// record stops reporting `Disputed`.
     pub fn clear_dispute(
         env: Env,
         caller: Address,
@@ -2724,6 +2736,38 @@ impl AttestationRegistry {
             storage::get::<_, AttestationBatch>(env, &DataKey::AttestationBatch(root.clone()))
                 .filter(|batch| &batch.attester == attester)
         })
+    }
+
+    /// Load a revocation chunk for writing. If the chunk does not exist yet,
+    /// migrate the legacy segments it covers: fold them in and delete them.
+    /// The caller must store the returned chunk.
+    fn take_leaf_chunk(
+        env: &Env,
+        attester: &Address,
+        root: &BytesN<32>,
+        chunk_index: u32,
+    ) -> leaf_bitmap::Chunk {
+        let key = DataKey::BatchRevocationChunk(attester.clone(), root.clone(), chunk_index);
+        if let Some(chunk) = storage::get::<_, BytesN<32>>(env, &key) {
+            return chunk.to_array();
+        }
+        let mut chunk = [0u8; 32];
+        let mut migration = Migration::idle();
+        // Neither call can fail: the migration starts idle and one step
+        // covers every segment of the chunk.
+        let _ = migration.begin(leaf_bitmap::SEGMENTS_PER_CHUNK);
+        let _ = migration.step(leaf_bitmap::SEGMENTS_PER_CHUNK, |segment| {
+            let legacy = DataKey::BatchLeafRevoked(
+                attester.clone(),
+                root.clone(),
+                chunk_index * leaf_bitmap::SEGMENTS_PER_CHUNK + segment,
+            );
+            if let Some(bits) = storage::get::<_, u128>(env, &legacy) {
+                leaf_bitmap::fold_legacy(&mut chunk, segment, bits);
+                storage::remove(env, &legacy);
+            }
+        });
+        chunk
     }
 
     /// Batch revocation is allowed for the anchoring attester or a Revoker.
