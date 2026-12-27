@@ -196,7 +196,6 @@ jobs:
         run: semgrep --test --config .semgrep/soroban.yml .semgrep/soroban.rs
       - name: Scan contracts
         run: semgrep scan --config .semgrep/soroban.yml --error --metrics=off contracts/
-=======
 
   # The Rust half of these vectors runs with the workspace tests
   # (crates/lafiya-commitment); this job checks the TypeScript and Python

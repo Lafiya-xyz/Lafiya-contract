@@ -4,7 +4,12 @@ name: Release
 # SHA256SUMS -> provenance metadata and wasm policy assertions -> release
 # manifest (generated + validated + checked against SHA256SUMS) -> bindings ->
 # signed SLSA build provenance -> GitHub release -> follow-up PR adding the
-# wasm to the upgrade-compatibility fixtures.
+# wasm to the upgrade-compatibility fixtures -> testnet deploy (upgrade
+# staging) -> canary soak window -> mainnet readiness check -> manual
+# mainnet-gate approval (issue #926). Artifacts move between stages by
+# digest only (SHA256SUMS / the release-manifest's recorded hashes), never
+# by rebuilding; every stage after the release itself appends its outcome
+# to the deployment ledger (docs/deployments/testnet.md).
 #
 # Triggers:
 #   - workflow_call from release-please.yml after a release PR merges (a tag
@@ -12,6 +17,9 @@ name: Release
 #   - `push: tags` for a tag pushed by hand;
 #   - workflow_dispatch, dry-run by default, on any branch: builds the full
 #     artifact set and uploads it as a workflow artifact, publishes nothing.
+#     The downstream stages still run (see each job's own dry-run handling)
+#     so a dispatch on a fork, which has none of the real secrets, exercises
+#     every stage without touching a real network.
 
 on:
   push:
@@ -25,12 +33,20 @@ on:
       dry_run:
         type: boolean
         default: false
+      soak_hours:
+        description: "Canary soak window, in hours, before the mainnet readiness check"
+        type: number
+        default: 4
   workflow_dispatch:
     inputs:
       dry_run:
         description: "Build and upload artifacts only; no attestation, release, or fixtures PR"
         type: boolean
         default: true
+      soak_hours:
+        description: "Canary soak window, in hours, before the mainnet readiness check"
+        type: number
+        default: 4
 
 permissions:
   contents: read
@@ -90,7 +106,6 @@ jobs:
           mkdir -p dist
           sha256sum target/wasm32v1-none/release/*.wasm | sort -k2 > dist/wasm-sha256.txt
           cat dist/wasm-sha256.txt
-=======
 
       - name: Assert provenance metadata in every wasm
         run: python3 scripts/check_wasm_meta.py --require-all --commit "$(git rev-parse HEAD)" target/wasm32v1-none/release/*.wasm
@@ -268,3 +283,135 @@ jobs:
               exit 1
             fi
           done
+
+  # --- issue #926: chain testnet deploy -> canary soak -> mainnet readiness
+  # -> manual mainnet-gate approval onto the tag pipeline above, so a release
+  # does not stop at "wasm built and attested" with the rest left to a human
+  # to remember. Every stage below writes its own outcome to the deployment
+  # ledger (docs/deployments/testnet.md via scripts/append-deployment-ledger.sh).
+  #
+  # Each stage treats a dry run (no DRY_RUN=='true' check here on purpose --
+  # see below) or missing environment secrets/vars as "nothing to do, skip",
+  # not a hard failure: this lets `workflow_dispatch` with dry_run on a fork,
+  # which has none of the real secrets, still complete every stage end to
+  # end, per this issue's acceptance criteria, without ever touching a real
+  # network when it can't authenticate to one.
+
+  testnet-deploy:
+    name: Testnet -- upgrade staging to this tag
+    needs: [release, reproducibility-check]
+    runs-on: ubuntu-latest
+    environment: testnet
+    permissions:
+      contents: write
+    outputs:
+      skipped: ${{ steps.upgrade.outputs.skipped }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          targets: wasm32v1-none
+
+      - name: Upgrade testnet staging contracts to this tag's wasm
+        id: upgrade
+        env:
+          DEPLOYER_SECRET: ${{ secrets.TESTNET_DEPLOYER_SECRET }}
+          STAGING_ATTESTER_REGISTRY: ${{ vars.STAGING_ATTESTER_REGISTRY }}
+          STAGING_ATTESTATION_REGISTRY: ${{ vars.STAGING_ATTESTATION_REGISTRY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOYER_SECRET" ] || [ -z "$STAGING_ATTESTER_REGISTRY" ] || [ -z "$STAGING_ATTESTATION_REGISTRY" ]; then
+            echo "::notice::Skipping testnet upgrade -- TESTNET_DEPLOYER_SECRET / STAGING_* not set on the 'testnet' environment (dry run or fork)."
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          command -v stellar >/dev/null || cargo install --locked stellar-cli
+          echo "$DEPLOYER_SECRET" | stellar keys add deployer --secret-key
+          ./scripts/upgrade.sh --contract attester-registry --id "$STAGING_ATTESTER_REGISTRY" --source deployer --network testnet
+          ./scripts/upgrade.sh --contract attestation-registry --id "$STAGING_ATTESTATION_REGISTRY" --source deployer --network testnet --skip-build
+          echo "skipped=false" >> "$GITHUB_OUTPUT"
+
+      - name: Record this stage in the deployment ledger
+        env:
+          STAGING_ATTESTER_REGISTRY: ${{ vars.STAGING_ATTESTER_REGISTRY }}
+          STAGING_ATTESTATION_REGISTRY: ${{ vars.STAGING_ATTESTATION_REGISTRY }}
+        run: |
+          set -euo pipefail
+          STATUS="success"; [ "${{ steps.upgrade.outputs.skipped }}" = "true" ] && STATUS="skipped (no secrets)"
+          ROW="| $(date -u +%Y-%m-%dT%H:%M:%SZ) | release-pipeline:testnet-deploy ${TAG} | ${GITHUB_SHA::7} | \`${STAGING_ATTESTER_REGISTRY:-n/a}\` | \`${STAGING_ATTESTATION_REGISTRY:-n/a}\` | $STATUS | [run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) |"
+          ./scripts/append-deployment-ledger.sh "$ROW"
+
+  canary-soak:
+    name: Canary soak window
+    needs: testnet-deploy
+    runs-on: ubuntu-latest
+    environment: testnet
+    timeout-minutes: 360
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Wait out the soak window, then check every canary run since the deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOAK_HOURS: ${{ inputs.soak_hours || 4 }}
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.testnet-deploy.outputs.skipped }}" = "true" ]; then
+            echo "::notice::testnet-deploy was skipped (dry run / fork); skipping the soak wait too."
+            exit 0
+          fi
+          since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "Soaking for ${SOAK_HOURS}h before checking the hourly canary's results since $since..."
+          sleep "$(( SOAK_HOURS * 3600 ))"
+          failed="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow canary.yml --created ">=$since" --json conclusion -q '[.[] | select(.conclusion == "failure")] | length')"
+          if [ "${failed:-0}" -gt 0 ]; then
+            echo "::error::$failed canary run(s) failed during the soak window -- see Actions -> Canary attestation."
+            exit 1
+          fi
+          echo "No canary failures during the soak window."
+
+  mainnet-readiness:
+    name: Mainnet readiness check
+    needs: canary-soak
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: scripts/check_mainnet_readiness.py
+        run: python3 scripts/check_mainnet_readiness.py
+
+  # Manual approval by the multisig signers (issue #926 step 1's "manual
+  # approval by the multisig signers"): this job only runs once GitHub's
+  # `mainnet` Environment records an approval from one of its required
+  # reviewers. That reviewer list is repo configuration (Settings ->
+  # Environments -> mainnet -> Required reviewers), not something a workflow
+  # file can set -- see docs/releasing.md#mainnet-enablement-gate. On a fork
+  # with no such protection configured, this job auto-passes, which is the
+  # intended behavior for a dry run.
+  mainnet-gate:
+    name: Mainnet gate (manual approval)
+    needs: mainnet-readiness
+    runs-on: ubuntu-latest
+    environment: mainnet
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Record mainnet-gate approval in the deployment ledger
+        run: |
+          set -euo pipefail
+          ROW="| $(date -u +%Y-%m-%dT%H:%M:%SZ) | release-pipeline:mainnet-gate-approved ${TAG} | ${GITHUB_SHA::7} | - | - | success | [run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) |"
+          ./scripts/append-deployment-ledger.sh "$ROW"

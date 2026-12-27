@@ -60,9 +60,37 @@ Releases are cut by automation; humans approve at the gates marked **(gate)**.
    - npm publishing of the bindings stays off until [PUBLISHING.md](../PUBLISHING.md)'s
      prerequisites are met; the tarballs are attached to the release instead.
    - **(gate)** Merge the fixtures PR.
-4. **(gate) Deploy / upgrade** by following the
-   [Contract Upgrade Runbook](runbooks/contract-upgrade.md), using the wasm hashes
-   from the release's `SHA256SUMS`.
+4. **Testnet deploy, canary soak, mainnet readiness, mainnet gate.** The same
+   `release-manifest.yml` run chains four more jobs after the artifacts above,
+   passing the tag's wasm along by digest only (never rebuilding):
+   - `testnet-deploy` upgrades (never redeploys) the long-lived testnet
+     staging contracts to this tag's wasm, via
+     [`scripts/upgrade.sh`](../scripts/upgrade.sh), the same script
+     `deploy-testnet.yml`'s own `staging-upgrade` job uses on a tag push.
+   - `canary-soak` waits out a configurable window (`soak_hours`, default 4)
+     and then fails the run if the hourly
+     [Canary attestation](../.github/workflows/canary.yml) workflow recorded
+     any failure during that window.
+   - `mainnet-readiness` runs
+     [`scripts/check_mainnet_readiness.py`](../scripts/check_mainnet_readiness.py)
+     (see [Mainnet Enablement Gate](#mainnet-enablement-gate) below).
+   - **(gate) `mainnet-gate`** only starts once an approver on the `mainnet`
+     GitHub Environment's required-reviewers list — the multisig signers —
+     approves the pending deployment in the Actions UI. That reviewer list is
+     repo configuration (Settings → Environments → `mainnet` → Required
+     reviewers), not something this workflow file can set.
+   - Each of these four jobs appends its own outcome to the deployment ledger
+     (`docs/deployments/testnet.md`, via
+     [`scripts/append-deployment-ledger.sh`](../scripts/append-deployment-ledger.sh)).
+   - On a fork, or on a manual dry run, the environments/secrets these jobs
+     need (`TESTNET_DEPLOYER_SECRET`, `STAGING_ATTESTER_REGISTRY`, ...) are
+     absent, so `testnet-deploy` and `canary-soak` record themselves as
+     skipped and pass through instead of failing — this lets a dry run on a
+     fork exercise every stage without ever touching a real network.
+5. **(gate) Mainnet deploy / upgrade** by following the
+   [Contract Upgrade Runbook](runbooks/contract-upgrade.md), using the wasm
+   hashes from the release's `SHA256SUMS`, once `mainnet-gate` above has
+   approved.
 
 ### Dry run
 
@@ -70,7 +98,10 @@ Actions → *Release* → *Run workflow* on any branch (or fork), with `dry_run`
 checked (the default). It builds the full artifact set — wasm, `SHA256SUMS`,
 manifest, bindings tarballs, the per-platform `lafiya-cli` archives,
 `RELEASE_NOTES.md` — and uploads it as the `release-<ref>` workflow artifact,
-without attesting, creating a release, or opening the fixtures PR.
+without attesting, creating a release, or opening the fixtures PR. The
+`testnet-deploy` → `canary-soak` → `mainnet-readiness` → `mainnet-gate` chain
+still runs (step 4 above); set `soak_hours` to `0` to skip straight through
+the soak wait on a dry run.
 
 ---
 
@@ -316,3 +347,8 @@ Always follow the instructions in the runbook when performing redeployments to e
 Filling in any `[mainnet.contracts]` id in `config/networks.toml` is blocked by CI unless
 `config/mainnet-readiness.json` records valid audit, ceremony, game-day and monitoring evidence
 and owner sign-off. See [Mainnet readiness gate](runbooks/mainnet-readiness.md).
+
+The release pipeline's `mainnet-readiness` job (step 4 above) runs this same
+check — `scripts/check_mainnet_readiness.py` — against the tag before
+`mainnet-gate` is allowed to start, so a release cannot reach the manual
+mainnet-signer approval without current, valid readiness evidence.

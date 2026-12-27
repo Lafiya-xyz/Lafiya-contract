@@ -245,7 +245,6 @@ pub fn migrate_step<F: FnMut(u32)>(
 }
 
 /// Dual-read routing for a layout rewrite that keys single-asset state by
-=======
 /// asset (e.g. `TotalDeposited` -> `TotalDeposited(asset)`).
 ///
 /// The old layout holds one value per logical item; the new layout holds one

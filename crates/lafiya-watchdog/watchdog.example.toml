@@ -130,7 +130,6 @@ alert_on_new_dispute = true
 max_disputes_per_signer = 5
 window_ledgers = 1000
 severity = "high"
-=======
 
 [[sinks]]
 type = "webhook"
