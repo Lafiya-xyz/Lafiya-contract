@@ -96,6 +96,57 @@ useful for budgeting because they are constant per entry — no input can make a
 single entry arbitrarily large, so per-entry rent stays predictable and cannot
 be inflated by a registrar storing free-form text on-chain.
 
+## TTL policy
+
+All TTLs are expressed in **seconds** and converted to ledgers in one place,
+`crates/lafiya-contract-common/src/ttl.rs`. Contracts must not write raw
+`extend_ttl` calls or ledger-count literals; the custom dylint in `lints/`
+rejects them outside `lafiya-contract-common` (see
+[`custom-lints.md`](custom-lints.md)).
+
+### Conversion constant
+
+The conversion assumes a fixed ledger close time:
+
+| Constant | Value | Meaning |
+|---|---:|---|
+| `LEDGER_CLOSE_TIME_SECONDS` | 5 | Documented assumption of one ledger per 5 seconds |
+| `SECONDS_PER_DAY` | 86,400 | Used to express day-based policies in seconds |
+
+`seconds_to_ledgers(seconds)` divides by `LEDGER_CLOSE_TIME_SECONDS` and
+rounds **up**, so a policy never silently shortens retention. Because the real
+close time can drift from the assumption, every derived ledger count is
+multiplied by a safety factor before use.
+
+### Policy table
+
+| Policy | Retention (seconds) | Retention (days) | Safety factor | Ledgers requested | Applied to |
+|---|---:|---:|---:|---:|---|
+| Attestation record | 31,536,000 | 365 | 1.2 | 7,568,640 | `attestation-registry` persistent `Attestation` |
+| Attestation TTL extension | 7,776,000 | 90 | 1.2 | 1,866,240 | `extend_attestation_ttl` default horizon |
+| Rate-limit override | 7,776,000 | 90 | 1.2 | 1,866,240 | `attestation-registry` persistent `RateLimitOverride` |
+| Rate-limit window | 86,400 | 1 | 1.0 | 17,280 | `attestation-registry` temporary `RateWindow` (capped at 30 days) |
+| Attester record | 31,536,000 | 365 | 1.2 | 7,568,640 | `attester-registry` persistent `Attester` |
+| Suspension record | 7,776,000 | 90 | 1.2 | 1,866,240 | `attester-registry` persistent `Suspension` |
+| Licence record | 31,536,000 | 365 | 1.2 | 7,568,640 | `licence-registry` persistent `Licence` |
+| Verifier record | 31,536,000 | 365 | 1.2 | 7,568,640 | `verifier-registry` persistent `Verifier` |
+| Status-list segment | 31,536,000 | 365 | 1.2 | 7,568,640 | `status-list` persistent `Segment` |
+
+The safety factor absorbs close-time drift: if the network closes ledgers
+faster than the assumed 5 seconds, the extra 20% keeps the real-world horizon
+at or above the policy value.
+
+### `max_entry_ttl` clamping
+
+The network's `max_entry_ttl` is the hard ceiling on any entry's TTL. The
+shared helper clamps every derived ledger count to `max_entry_ttl` at runtime
+where the SDK exposes it, and returns the clamped value so callers can log or
+assert on it. Clamping is monotonic: a request above the ceiling is reduced to
+the ceiling rather than rejected, so a network parameter change cannot make a
+write fail. The rate-limit window is additionally capped at 30 days of ledgers
+(`InvalidRateLimit` otherwise) so its temporary entry always fits under the
+ceiling.
+
 ## Attestation rate limiting
 =======
 
@@ -187,6 +238,54 @@ that must stay verifiable has to be extended before expiry. Anyone can call
 `extend_attestation_ttl(record_hash, extend_to)`; the call is permissionless
 and does not require the original attester.
 
+### TTL by storage key
+
+90 days here means 1,555,200 ledgers at 5 s. "On write" entries get that TTL whenever they are
+written. **No read function extends anything.**
+
+| Key | Store | Extended by |
+|---|---|---|
+| `Admin`, `AttesterRegistry`, `FacilityRegistry`, `SchemaVersion`, `Paused`, `RateLimit`, `MaxAttestationAge`, `QuorumPolicy`, `QuorumPolicyVersion`, `StatusListRoot`, `EventSeq` | instance | `touch` (anyone) and most writes, to 90 days |
+| `Attestation`, `AttestationSequence` | persistent | on write, 90 days; `extend_attestation_ttl` |
+| `AttestationExpiry` | persistent | on write, 90 days; `extend_attestation_ttl` (which also **changes the stored expiry**) |
+| `AttestationHistory`, `AttestationScope` | persistent | on write, 90 days |
+| `AttestationWithdrawn`, `RecordRevoked`, `RevokedThroughSequence` | persistent | on write, 90 days |
+| `PreviousRecordHash`, `NextRecordHash` | persistent | on write, 90 days |
+| `AttesterBatch`, `BatchRevoked`, `BatchLeafRevoked` | persistent | on write, 90 days |
+| `CoAttesters`, `Disputed`, `DisputeCount`, `DisputeNonce`, `StatusListSegment`, `RateLimitOverride` | persistent | on write, 90 days |
+| `PatientConsent`, `PatientConsentValidity` | persistent | on write, 14 days (a grant is valid for 7) |
+| `AttestationCoverage`, `RecordClass`, `RecordQuorumSnapshot`, `Role`, `PendingAdmin`, `PendingAdminExpiresAt` | persistent | **never**: network minimum persistent TTL only |
+| `AttestationBatch`, `AttestationCount` | persistent | legacy, no longer written |
+| `ConsentTokenUsed` | temporary | on write, 14 days (a token is valid for at most 7) |
+| `RateWindow`, `ProbationWindow` | temporary | on write, to the end of the window |
+
+### Worst-case idle period
+
+An attestation is valid for up to 365 days by default but its entries are funded for 90. A
+card that nobody re-attests or extends is archived from day 90, up to 275 days before it
+expires. Archived data isn't lost, but a transaction that uses it must first restore the
+entries (automatically through its footprint on protocol 23 and later, or with
+`RestoreFootprintOp`). That costs a fee and needs a signed transaction, and a responder in the
+field may have neither.
+
+A longer bump on write can't close this gap, because the network caps persistent TTLs
+(about 180 days on mainnet) below the 365-day validity. Use a keeper instead:
+
+1. The watchdog raises `attestation_expiring` (high below 7 days, critical below 1 day).
+2. A relayer-funded job submits an `ExtendFootprintTTLOp` for the record's `Attestation`,
+   `AttestationExpiry` and `AttestationSequence` keys, plus `AttestationHistory`,
+   `RevokedThroughSequence`, `AttestationScope`, `DisputeCount` and `RecordQuorumSnapshot`
+   where they exist.
+3. The same job calls `touch` for the contract instance.
+
+> [!WARNING]
+> Don't use `extend_attestation_ttl` for routine keep-alive. It also moves the attestation's
+> stored expiry to `extend_to`, past the date the patient chose, and anyone can call it.
+> `ExtendFootprintTTLOp` only pays rent.
+
+`contracts/attestation-registry/tests/registry_integrity.rs` asserts that reads leave the TTL
+unchanged, and that an idle attestation is archived and comes back intact after restoration.
+
 ### Bounded sponsor model
 
 `extend_attestation_ttl` is deliberately narrow so an open caller cannot
@@ -195,8 +294,9 @@ abuse it:
 - It only **extends**. If `extend_to` is at or below the entry's current
   `live_until_ledger`, the call is a no-op (or fails with `TtlNotExtended`);
   TTL can never be shortened.
-- It never writes attestation data. The stored record, attester, timestamp,
-  and revocation flag are untouched; only the entry's TTL is bumped.
+- It leaves the stored record, attester, timestamp and revocation flag
+  untouched, but it does move the stored expiry to `extend_to` (see the
+  warning above).
 - `extend_to` is capped to `current_ledger + MAX_TTL_EXTENSION_LEDGERS`
   (the network's maximum entry TTL). Requests beyond the cap are clamped, so
   no single call can pin an entry indefinitely.
@@ -307,13 +407,19 @@ Status-list indices are allocated so they do not reveal record identity: the
 index is derived from a keyed hash of the record, not from the record hash
 itself, and indices are assigned in allocation order rather than by any
 record-derived ordering. See
-[`adr/0012-w3c-vc-export-format.md`](adr/0012-w3c-vc-export-format.md) for
+[`adr/0022-w3c-vc-export-format.md`](adr/0022-w3c-vc-export-format.md) for
 the threat analysis of index correlation.
 
 ## Batch leaf revocation
 
-Revoking a leaf writes at most one persistent entry per 128-leaf segment
-(`BatchLeafRevoked`, a `u128` bitmap). Additional revocations in the same
-segment rewrite that entry instead of adding one, so the cost per revoked leaf
-is at most one entry and approaches 1/128 of an entry for dense revocation.
+Revoking a leaf writes one persistent entry per 256-leaf chunk
+(`BatchRevocationChunk`, a `BytesN<32>` bitmap). Additional revocations in the
+same chunk rewrite that entry instead of adding one.
+
+| Revoked leaves in a 1024-leaf batch | One entry per leaf | Schema 4 (`u128` per 128) | Schema 5 (256-bit chunks) |
+|---|---:|---:|---:|
+| 1 | 1 | 1 | 1 |
+| 1024 (all) | 1024 | 8 | 4 |
+
+These are entry counts derived from the layout, not measured fees.
 Whole-batch revocation is one boolean entry.

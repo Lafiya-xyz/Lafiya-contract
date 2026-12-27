@@ -65,9 +65,16 @@ required; legacy entries expire with their TTL.
 - `revoke_batch_leaf(caller, attester, root, leaf_index)` revokes one leaf.
 - Either may be called by the anchoring attester or a holder of the Revoker
   role, matching single-attestation revocation and withdrawal.
-- Per-leaf state is a 128-bit bitmap per 128-leaf segment
-  (`BatchLeafRevoked(attester, root, segment)`), so storage grows with
-  revoked segments, not with leaves.
+- Per-leaf state is a 256-bit bitmap per 256-leaf chunk
+  (`BatchRevocationChunk(attester, root, chunk)`), so a full 1024-leaf batch
+  needs at most four entries. Leaf `i` is bit `i % 256` of chunk `i / 256`,
+  least-significant bit of byte 0 first.
+- Revoking a leaf twice succeeds but emits only one event, so indexers can
+  count events without double-counting leaves.
+- Schema 4 stored a `u128` per 128 leaves (`BatchLeafRevoked`). Those entries
+  stay readable, and the first revocation that writes a chunk folds the two
+  segments it covers into it and deletes them. No batch has to be listed or
+  migrated by hand.
 - Verifiers call `is_batch_leaf_revoked(attester, root, leaf_index)` after a
   successful inclusion proof and return `revoked` when it is true.
 - Events: `AttestationBatchRevoked`, `AttestationBatchLeafRevoked`.

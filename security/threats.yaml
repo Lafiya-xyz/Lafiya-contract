@@ -578,7 +578,7 @@ threats:
     status: "mitigated"
     code:
       - "packages/verifier-sdk/src/chain.ts::OfflineChainReader"
-      - "docs/adr/0014-offline-attestation-receipts.md"
+      - "docs/adr/0025-offline-attestation-receipts.md"
     tests:
       - "crates/lafiya-qr/src/lib.rs::round_trip_offline_receipt"
       - "packages/verifier-sdk/test/verifier.test.ts::verifies offline from a snapshot bundle"
@@ -600,6 +600,22 @@ threats:
       - "sec_t152_dispute_rejects_different_signer_key"
       - "sec_t152_dispute_rejects_expired_message"
       - "sec_t152_dispute_rejects_reused_nonce"
+
+  T-153:
+    title: "One actor fills every dispute slot on a record, blocking other disputes"
+    component: "attestation-registry"
+    stride: "D"
+    mitigation: "Each ed25519 key holds at most one open dispute per record whatever signer address it names, and clear_dispute releases the slot (ADR-0026)"
+    owner: "@scriptnovaa"
+    status: "partial"
+    code:
+      - "contracts/attestation-registry/src/lib.rs::dispute_attestation"
+      - "contracts/attestation-registry/src/lib.rs::clear_dispute"
+    tests:
+      - "sec_t153_one_key_cannot_fill_the_dispute_slots"
+      - "sec_t153_clearing_a_dispute_frees_its_slot"
+    gap: "An actor with five distinct keys can still fill a record until an attester or the admin clears the disputes"
+    issue: "#820"
 
   # Build and distribution of off-chain artifacts
   T-151:

@@ -6,8 +6,8 @@ import {
   LOCALES,
   resolveLocale,
   VERDICT_SEVERITY,
-  VERDICTS,
-} from "../src/index.js";
+} from "../src/i18n.js";
+import { VERDICTS } from "../src/verdict.js";
 import { catalog as en } from "../src/locales/en.js";
 
 describe("localizeVerdict", () => {
@@ -15,6 +15,15 @@ describe("localizeVerdict", () => {
     const text = await localizeVerdict("revoked", "en-NG");
     expect(text).toMatchObject({ locale: "en", requested: "en-NG", fallback: false, severity: "stop" });
     expect(text.title).toBe(en.revoked.title);
+  });
+
+  it("gives responders a clear action for a disputed record", async () => {
+    const text = await localizeVerdict("disputed", "en");
+    expect(text).toMatchObject({
+      severity: "stop",
+      title: "Patient disputes record",
+      action: "Do not rely on it until a health worker reviews the concern.",
+    });
   });
 
   it("falls back to English, flagged, for an unsupported locale", async () => {

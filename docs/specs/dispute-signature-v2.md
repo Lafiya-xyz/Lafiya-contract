@@ -34,7 +34,10 @@ Soroban gives the same bytes from `Address::to_xdr`, and `@stellar/stellar-sdk` 
 1. The contract is not paused.
 2. `ledger.timestamp <= expires_at`, otherwise `DisputeExpired` (34).
 3. `(signer_key, nonce)` hasn't been used yet, otherwise `DisputeNonceUsed` (35).
-4. The existing per-signer duplicate check and per-record bound still apply.
+4. `signer` has no open dispute on the record, otherwise `InvalidDisputeSignature`.
+   `signer_key` has none either, and the record has fewer than 5 open disputes,
+   otherwise `DisputeLimitReached` (28). `clear_dispute` frees both
+   ([ADR-0026](../adr/0026-dispute-slot-griefing.md)).
 5. `ed25519_verify(signer_key, message, signature)` succeeds, otherwise the host traps.
 
 Wallets should use a random 64-bit nonce or a per-key counter, and an expiry of minutes to
@@ -52,4 +55,10 @@ disputes to keep verifying.
 `scripts/gen_dispute_vectors.py` from synthetic inputs. Both implementations consume it:
 
 - Rust: `contracts/attestation-registry/src/dispute_test.rs::dispute_v2_matches_shared_vectors`
-- TypeScript: `packages/verifier-sdk/test/dispute.test.ts` (`disputeMessageV2`)
+- TypeScript: `packages/verifier-sdk/test/dispute.test.ts` (`disputeMessageV2`,
+  `verifyDisputeSignatureV2`)
+
+The TypeScript verifier checks the fixed v2 domain, signature bytes, and
+expiry. Callers must provide `authorizeSigner`, which resolves the signer
+identity and confirms its patient role; verification fails closed when that
+authorization is absent or false.
