@@ -9,7 +9,7 @@
 //     itself is constant-size; the cached status list payload for 1M
 //     entries is ~128 KiB (1,000,000 bits) plus segment/commitment
 //     metadata, and a full sync completes in well under a second on a
-//     typical connection. See docs/adr/0012-w3c-vc-export-format.md.
+//     typical connection. See docs/adr/0022-w3c-vc-export-format.md.
 import { readdirSync, readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 

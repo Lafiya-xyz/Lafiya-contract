@@ -15,7 +15,7 @@ use lafiya_indexer::metrics::Metrics;
 use lafiya_indexer::prune::{self, PruneConfig};
 use lafiya_indexer::reconcile::Reconciler;
 use lafiya_indexer::rpc::{EventSource, RpcClient};
-use lafiya_indexer::store::MIGRATOR;
+use lafiya_indexer::store::{self, MIGRATOR};
 use lafiya_indexer::webhook::{self, WebhookDispatcher};
 use sqlx::postgres::PgPoolOptions;
 
@@ -57,6 +57,13 @@ enum Command {
         /// Skip checkpoint verification. Only for trusted local exports.
         #[arg(long, env = "LAFIYA_ARCHIVE_INSECURE")]
         insecure: bool,
+    },
+    /// Delete derived rows past a ledger and move the checkpoint back to it.
+    /// Used to recover after a ledger-hash continuity error halts ingestion.
+    Rewind {
+        /// Ledger to rewind to; must not be ahead of the current checkpoint.
+        #[arg(long)]
+        to_ledger: u32,
     },
 }
 
@@ -164,6 +171,26 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
             tracing::info!(applied, "backfill complete");
+            Ok(())
+        }
+        Command::Rewind { to_ledger } => {
+            let current = store::load_checkpoint(&pool).await?;
+            if let Some(checkpoint) = &current {
+                if to_ledger > checkpoint.ledger {
+                    anyhow::bail!(
+                        "refusing to rewind to ledger {to_ledger}: current checkpoint is at ledger {}",
+                        checkpoint.ledger
+                    );
+                }
+            }
+            let deleted = store::rewind_to_ledger(&pool, to_ledger).await?;
+            let checkpoint = store::load_checkpoint(&pool).await?;
+            tracing::info!(
+                to_ledger,
+                deleted_rows = deleted,
+                checkpoint = ?checkpoint,
+                "rewind complete"
+            );
             Ok(())
         }
         Command::Run(args) => run(pool, *args).await,

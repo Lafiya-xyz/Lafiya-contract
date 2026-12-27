@@ -34,7 +34,11 @@ impl StorageKey for DataKey {
             | DataKey::RegionalRegistrar(..)
             | DataKey::ProbationPolicy
             | DataKey::SlashedUnswept
-            | DataKey::BondReconcile => Durability::Instance,
+            | DataKey::ProbationConfig
+            | DataKey::BondConfig
+            | DataKey::BondTotalBonds
+            | DataKey::BondAccountingTotals
+            | DataKey::SlashCaseCount => Durability::Instance,
             DataKey::Attester(..)
             | DataKey::Suspended(..)
             | DataKey::AttesterRotation(..)
@@ -47,6 +51,14 @@ impl StorageKey for DataKey {
             | DataKey::AttesterCounters(..)
             | DataKey::AttesterIdentity(..)
             | DataKey::IdentityCanonical(..)
+            | DataKey::ScheduledRemoval(..)
+            | DataKey::AttesterRotatedAt(..)
+            | DataKey::Probation(..)
+            | DataKey::ProbationCounters(..)
+            | DataKey::Bond(..)
+            | DataKey::BondAccounting(..)
+            | DataKey::SlashCase(..)
+            | DataKey::AttesterCases(..)
             | DataKey::RotatedFrom(..) => Durability::Persistent,
         }
     }

@@ -29,28 +29,21 @@ jobs:
         run: |
           mkdir -p results
           for i in $(seq 1 "$RUNS"); do
-            cargo nextest run --profile flaky --archive-file archive.tar.zst \
+            # Fresh proptest seed per run, recorded so any failure can be replayed.
+            seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+            echo "$seed" > "results/run-$i.seed"
+            echo "run $i: PROPTEST_RNG_SEED=$seed"
+            PROPTEST_RNG_SEED="$seed" cargo nextest run --profile flaky --archive-file archive.tar.zst \
               --workspace-remap . --retries 0 || true
             cp target/nextest/flaky/junit.xml "results/run-$i.xml"
           done
-      - name: Find inconsistent tests
+      - name: Find inconsistent tests and generate quarantine list
         id: analyze
         run: |
-          python3 - <<'PY' > flaky.md
-          import glob, xml.etree.ElementTree as ET
-          outcomes = {}
-          for path in sorted(glob.glob("results/*.xml")):
-              for case in ET.parse(path).iter("testcase"):
-                  name = f"{case.get('classname')}::{case.get('name')}"
-                  failed = case.find("failure") is not None or case.find("error") is not None
-                  outcomes.setdefault(name, []).append(failed)
-          flaky = sorted(n for n, r in outcomes.items() if any(r) and not all(r))
-          for n in flaky:
-              r = outcomes[n]
-              print(f"- `{n}`: failed {sum(r)}/{len(r)} runs")
-          PY
+          python3 scripts/flaky_quarantine.py --results results \
+            --quarantine .config/quarantine.txt --report flaky.md --assignees assignees.txt
           if [ -s flaky.md ]; then echo "found=true" >> "$GITHUB_OUTPUT"; fi
-          cat flaky.md
+          cat flaky.md 2>/dev/null || true
       - name: Report to issue
         if: steps.analyze.outputs.found == 'true'
         env:
@@ -62,10 +55,18 @@ jobs:
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "$body"
           else
-            gh issue create --title "$title" --body "$body"
+            # Assign the CODEOWNERS users of the quarantined tests.
+            assignee_args=()
+            while read -r user; do
+              [ -n "$user" ] && assignee_args+=(--assignee "$user")
+            done < assignees.txt
+            gh issue create --title "$title" --body "$body" "${assignee_args[@]}"
           fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: flaky-junit
-          path: results/
+          path: |
+            results/
+            .config/quarantine.txt
+            flaky.md

@@ -1,5 +1,7 @@
 # Canary attestations
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Incident severity:** **SEV2** when the canary fails or exceeds
 `MAX_LATENCY_SECS`; **SEV3** for a single flake. Roles: IC = on-call maintainer,
 operations lead = on-call operator, communications lead = communications lead. See

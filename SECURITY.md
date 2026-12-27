@@ -253,3 +253,109 @@ breakage that passes on a stale PR branch but fails after merging with a
 newer `main` is exactly what "require branches to be up to date" catches;
 without required checks, a red CI run does not prevent merging. Enabling
 both settings above closes that gap.
+
+## Dependency supply-chain policy
+
+Contracts compile to Wasm and ship to mainnet, so every crate that ends up
+in a contract artifact is part of the trust base. The policy is enforced by
+two tools, both run by the `supply-chain` job in
+`.github/workflows/security-scan.yml` on every pull request and push to
+`main`:
+
+- **`cargo-deny`** (`deny.toml`) — license allowlist, banned crates,
+  duplicate-version detection, and RustSec advisory checks.
+- **`cargo-vet`** (`supply-chain/`) — an audit record for the dependency
+  graph, so a crate is only trusted once someone has reviewed it or it
+  carries an audit imported from a trusted source.
+
+The job fails the PR when a crate in the dependency graph of the
+`contracts/*` Wasm targets is unaudited, has a disallowed license, is
+banned, or has an unpatched advisory. Non-contract crates (tooling, tests,
+the CLI) are still checked for advisories and licenses, but the audit
+requirement is scoped to what can reach contract Wasm.
+
+### Running the checks locally
+
+```sh
+cargo deny --all-features check          # licenses, bans, duplicates, advisories
+cargo vet --locked                       # audit coverage for the dependency graph
+cargo vet --locked --target wasm32v1-none  # the contract Wasm targets specifically
+```
+
+Install the tools with `cargo install cargo-deny cargo-vet` (or use the
+pinned versions in the CI workflow). Both read the repository-root
+configuration, so run them from the workspace root.
+
+### Importing audits from trusted sources
+
+`supply-chain/config.toml` lists the audit sources we trust. Audits are
+imported from them rather than re-reviewed by hand:
+
+- **Mozilla** (`mozilla`)
+- **Google** (`google`)
+- **Bytecode Alliance** (`bytecode-alliance`)
+
+To refresh the imported audits after a dependency bump:
+
+```sh
+cargo vet
+```
+
+`cargo vet` fetches the latest audits from each configured source and
+records the ones that apply in `supply-chain/imports.lock`. Commit the
+updated `imports.lock` together with the dependency change. Do not edit
+`imports.lock` by hand — it is generated, and CI verifies it is in sync
+with `config.toml`.
+
+### Adding a new dependency
+
+1. Add the crate to the relevant `Cargo.toml` and run `cargo vet`.
+2. If the crate is already covered by an imported audit, `cargo vet`
+   records it and nothing else is needed.
+3. If it is not covered, review the crate's source (or ask a maintainer
+   to) and record the review with `cargo vet certify <crate> <version>`.
+   The certification is written to `supply-chain/audits.toml` and must be
+   committed with the change.
+4. If the crate cannot be reviewed before merge, add a time-boxed
+   exception (see below) rather than leaving the graph unaudited.
+
+### Adding an exception
+
+Exceptions are for crates that cannot be audited or replaced immediately.
+They are recorded in `supply-chain/config.toml` and must be justified in
+the PR description:
+
+- **`[[exemptions]]`** — a crate that is trusted without an audit (for
+  example, a first-party crate in this workspace, or a crate whose review
+  is tracked in a linked issue). Each exemption needs a `criteria` list and
+  a `notes` field explaining why, plus an owner and a review date.
+- **`[[policy]]`** — narrows or widens the audit criteria applied to a
+  crate or a dependency tree (for example, `criteria = "safe-to-deploy"`
+  for a crate that only runs at build time).
+
+Exceptions are reviewed like any other code change and should be removed
+once the crate is audited or replaced. `cargo vet suggest` lists the
+smallest set of exemptions that would satisfy the current graph; use it to
+keep the exception list as short as possible.
+
+### Bans, licenses, and advisories
+
+`deny.toml` is the single source of truth for:
+
+- **Licenses** — only the licenses in the `allow` list are permitted.
+  Adding a license is a policy change and needs maintainer review.
+- **Bans** — crates that must not appear in the graph (for example,
+  crates with known unsoundness or that pull in a disallowed license).
+- **Duplicates** — multiple versions of the same crate are flagged so the
+  Wasm size and audit surface stay under control.
+- **Advisories** — RustSec advisories fail the build unless a documented
+  `[advisories] ignore` entry with a rationale and expiry is present.
+
+### CI enforcement
+
+The `supply-chain` job in `.github/workflows/security-scan.yml` runs
+`cargo deny check` and `cargo vet --locked` on every pull request. It is a
+required status check for `main` (see the ruleset table above), so a new
+unaudited crate in the contract Wasm dependency graph blocks merge until it
+is audited, imported from a trusted source, or covered by a reviewed
+exception.
