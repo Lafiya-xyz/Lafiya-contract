@@ -1,6 +1,6 @@
 # ADR-0007: Keep multisig authorization unscoped during pre-alpha
 
-- **Status:** Proposed
+- **Status:** Superseded by [ADR-0008](0008-scoped-multisig-authorization.md)
 - **Date:** 2026-07-23
 - **Deciders:** Lafiya contract maintainers
 
@@ -98,7 +98,9 @@ limits, and operator duties are reviewable.
 ## Follow-up
 
 - Before production or mainnet, propose an ADR for configurable invocation scoping or explicitly
-  accept the residual unscoped-authority risk for that environment.
+  accept the residual unscoped-authority risk for that environment. **Done:** see
+  [ADR-0008](0008-scoped-multisig-authorization.md), which supersedes this ADR and makes
+  authorization context-scoped and default-deny.
 - If scoping is implemented, test rejection of out-of-scope contract functions, asset transfers,
   and disallowed nested invocations.
 - Add the deployment-record fields and independent authorization inspection to the deployment
@@ -110,3 +112,4 @@ limits, and operator duties are reviewable.
 - [SEC-03 audit finding](https://github.com/Lafiya-xyz/Lafiya-contract/issues/109)
 - [`multisig-account::__check_auth`](../../contracts/multisig-account/src/lib.rs)
 - [Authorization decoder (`lafiya-cli auth decode`)](../../crates/lafiya-cli/src/auth_decode.rs)
+- [ADR-0008: Scope multisig authorization by context](0008-scoped-multisig-authorization.md)

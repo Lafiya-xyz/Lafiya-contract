@@ -1,56 +1,43 @@
-#![allow(dead_code)] // CLI wiring for `attester import` is pending
-//! Resumable bulk CHW onboarding from CSV (issue #397).
+//! Idempotent, resumable bulk CHW onboarding from CSV or JSON (issues #397, #837).
 //!
-//! # Overview
+//! `lafiya-cli attester import <file> --registrar G... [--dry-run] [--resume <journal>]`
 //!
-//! `lafiya-cli attester import <csv_file> [--dry-run] [--resume <journal>]`
+//! 1. **Parse and validate** every row locally; any invalid row aborts before
+//!    the network is touched.
+//! 2. **Diff** each address against `get_attester_status`. The chain is the
+//!    source of truth: only missing or changed rows are submitted, so a re-run
+//!    never re-adds an attester or consumes quota twice.
+//! 3. **Plan**: new rows without metadata share `add_attesters` chunks, new
+//!    rows with metadata use `add_attester_with_info`, changed rows use
+//!    `update_attester_info`.
+//! 4. **Execute with a journal**: each chunk is simulated first and halved
+//!    until it fits the network's resource limits. Its hash and transaction
+//!    hash are journalled *before* it is sent.
+//! 5. **Report** one CSV line per row.
 //!
-//! Converts a CSV spreadsheet of community health worker (CHW) addresses into
-//! correctly-sized, idempotent, resumable batches of on-chain attester
-//! registrations.
-//!
-//! ## Pipeline
-//!
-//! 1. **Parse & validate** — every row is validated locally (strkey checksum,
-//!    64-hex license hash, region against the registry, duplicates within the
-//!    file) before touching the network.  A row-numbered error report is
-//!    printed and the command exits without submitting anything if any row is
-//!    invalid.
-//!
-//! 2. **Diff against chain state** — each address is classified as:
-//!    `new | unchanged | metadata_changed | suspended | conflict`.
-//!    Chain state is read via `get_attester_status` (mocked in tests).
-//!
-//! 3. **Plan** — `new` rows are grouped into batches of ≤ `BATCH_LIMIT`.
-//!    `metadata_changed` rows go to `update_attester_info`.  The plan
-//!    (counts, estimated fees) is printed and confirmation is required
-//!    before execution (skipped by `--dry-run`).
-//!
-//! 4. **Execute with journal** — each batch's intent and transaction hash are
-//!    written to a local JSON journal before submission.  On restart, journal
-//!    entries are reconciled by polling the transaction hash before doing
-//!    anything else.
-//!
-//! 5. **Report** — a final CSV with per-row `outcome` and `tx_hash` fields,
-//!    suitable for handing back to the programme office.
+//! The network side lives in `attester_import_backend.rs` behind
+//! [`ImportBackend`].
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use lafiya_config::validate_address;
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Maximum rows per `add_attester` batch (matches the contract's `BATCH_LIMIT`).
-pub const BATCH_LIMIT: usize = 50;
+/// Maximum rows per `add_attesters` call (the contract's `BATCH_LIMIT`). The
+/// actual chunk size is found by simulation and may be smaller.
+pub const BATCH_LIMIT: usize = 40;
 
 /// Domain-separation tag mixed into every canonical licence hash.
 ///
 /// Must match the contract's `LICENSE_HASH_DOMAIN` so that a hash computed by
 /// the importer is byte-identical to the one the registry enforces.
+#[allow(dead_code)]
 pub const LICENSE_HASH_DOMAIN: &[u8] = b"lafiya:attester-license:v1";
 
 // ---------------------------------------------------------------------------
@@ -58,6 +45,7 @@ pub const LICENSE_HASH_DOMAIN: &[u8] = b"lafiya:attester-license:v1";
 // ---------------------------------------------------------------------------
 
 /// Errors produced while canonicalizing a licence identity.
+#[allow(dead_code)] // the import file already carries hashes
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanonicalizeError {
     /// The issuer field was empty after trimming.
@@ -107,6 +95,7 @@ impl std::error::Error for CanonicalizeError {}
 /// Test vectors live in `docs/license-hash-spec.md` and are exercised by
 /// `license_hash_spec_vectors` below; the CLI importer and the contract must
 /// agree on every vector.
+#[allow(dead_code)]
 pub fn canonical_license_hash(
     issuer: &str,
     license_number: &str,
@@ -412,6 +401,57 @@ pub fn parse_and_validate(csv_text: &str) -> Result<Vec<CsvRow>, Vec<RowError>> 
     }
 }
 
+/// Parse a JSON array of `{"address", "license_hash"?, "region"?}` objects with
+/// the same rules as the CSV. Errors report the 1-based entry number.
+pub fn parse_json(text: &str) -> Result<Vec<CsvRow>, Vec<RowError>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        address: String,
+        license_hash: Option<String>,
+        region: Option<String>,
+    }
+    let entries: Vec<Entry> = serde_json::from_str(text).map_err(|e| {
+        vec![RowError {
+            line: e.line(),
+            field: "file",
+            message: format!("invalid JSON: {e}"),
+        }]
+    })?;
+    let mut csv = String::from("address,license_hash,region\n");
+    let mut errors = Vec::new();
+    for (i, entry) in entries.into_iter().enumerate() {
+        let fields = [
+            entry.address,
+            entry.license_hash.unwrap_or_default(),
+            entry.region.unwrap_or_default(),
+        ];
+        if fields.iter().any(|f| f.contains([',', '\n', '\r'])) {
+            errors.push(RowError {
+                line: i + 1,
+                field: "entry",
+                message: "values must not contain commas or line breaks".to_string(),
+            });
+        }
+        csv.push_str(&fields.join(","));
+        csv.push('\n');
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let renumber = |line: usize| line.saturating_sub(1).max(1);
+    match parse_and_validate(&csv) {
+        Ok(mut rows) => {
+            rows.iter_mut().for_each(|r| r.line = renumber(r.line));
+            Ok(rows)
+        }
+        Err(mut errors) => {
+            errors.iter_mut().for_each(|e| e.line = renumber(e.line));
+            Err(errors)
+        }
+    }
+}
+
 fn validate_license_hash(line: usize, value: &str) -> Result<(), RowError> {
     if value.len() != 64 {
         return Err(RowError {
@@ -452,208 +492,403 @@ fn validate_region(line: usize, value: &str) -> Result<(), RowError> {
 }
 
 // ---------------------------------------------------------------------------
-// Chain state (mocked in tests)
+// Chain state
 // ---------------------------------------------------------------------------
 
-/// On-chain status classification for a single attester address.
+/// What the registry stores for an allowlisted attester.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChainInfo {
+    pub license_hash: Option<String>,
+    pub region: Option<String>,
+    pub suspended: bool,
+}
+
+/// How a row compares with the chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainStatus {
-    /// Not currently on the allowlist — needs to be added.
+    /// Not on the allowlist: needs to be added.
     New,
-    /// On the allowlist with identical metadata — nothing to do.
+    /// Already on the allowlist with every value the row specifies.
     Unchanged,
-    /// On the allowlist but metadata (license hash or region) differs.
+    /// On the allowlist, but a value the row specifies differs.
     MetadataChanged,
-    /// On the allowlist but currently suspended.
+    /// On the allowlist but suspended: needs manual review.
     Suspended,
-    /// On the allowlist with a conflicting state that requires manual review.
-    Conflict { reason: String },
 }
 
-/// Result of diffing a CSV row against chain state.
+/// Result of diffing a row against chain state.
 #[derive(Debug, Clone)]
 pub struct DiffEntry {
+    /// The row to apply. For `MetadataChanged`, values the file left blank are
+    /// filled from the chain so an update cannot erase them.
     pub row: CsvRow,
     pub status: ChainStatus,
+    pub chain: Option<ChainInfo>,
 }
 
-/// Diff every row against chain state by calling `get_attester_status` for
-/// each address.
-///
-/// `query_fn` is a closure that returns `None` if the address is not on the
-/// allowlist, or `Some((license_hash, region, suspended))` if it is.  The
-/// signature is designed to be easily mocked in tests.
-pub fn diff_against_chain<F>(rows: &[CsvRow], mut query_fn: F) -> Vec<DiffEntry>
+/// Diff every row against chain state. `query` returns `None` for an address
+/// that is not on the allowlist. A failed query aborts the diff: treating it
+/// as "missing" would submit rows that may already be there.
+pub fn diff_against_chain<F>(rows: &[CsvRow], mut query: F) -> anyhow::Result<Vec<DiffEntry>>
 where
-    F: FnMut(&str) -> Option<(Option<String>, Option<String>, bool)>,
+    F: FnMut(&str) -> anyhow::Result<Option<ChainInfo>>,
 {
     rows.iter()
         .map(|row| {
-            let status = match query_fn(&row.address) {
+            let chain = query(&row.address)?;
+            let mut row = row.clone();
+            let status = match &chain {
                 None => ChainStatus::New,
-                Some((chain_lh, chain_region, suspended)) => {
-                    if suspended {
-                        ChainStatus::Suspended
-                    } else if chain_lh == row.license_hash && chain_region == row.region {
+                Some(info) if info.suspended => ChainStatus::Suspended,
+                Some(info) => {
+                    let hash_matches = match (&row.license_hash, &info.license_hash) {
+                        (Some(want), Some(have)) => want.eq_ignore_ascii_case(have),
+                        (want, _) => want.is_none(),
+                    };
+                    let region_matches = row.region.is_none() || row.region == info.region;
+                    if hash_matches && region_matches {
                         ChainStatus::Unchanged
                     } else {
+                        row.license_hash = row.license_hash.or(info.license_hash.clone());
+                        row.region = row.region.or(info.region.clone());
                         ChainStatus::MetadataChanged
                     }
                 }
             };
-            DiffEntry {
-                row: row.clone(),
-                status,
-            }
+            Ok(DiffEntry { row, status, chain })
         })
         .collect()
 }
 
+/// Render the diff for `--dry-run`: `+` add, `~` update, `!` needs review,
+/// `=` unchanged.
+pub fn render_diff(entries: &[DiffEntry]) -> String {
+    let show = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_string());
+    let mut out = String::new();
+    let mut counts = [0usize; 4];
+    for entry in entries {
+        let row = &entry.row;
+        let chain = entry.chain.clone().unwrap_or_default();
+        match entry.status {
+            ChainStatus::New => {
+                counts[0] += 1;
+                out.push_str(&format!(
+                    "+ {} license_hash={} region={}\n",
+                    row.address,
+                    show(&row.license_hash),
+                    show(&row.region)
+                ));
+            }
+            ChainStatus::MetadataChanged => {
+                counts[1] += 1;
+                out.push_str(&format!("~ {}", row.address));
+                for (name, old, new) in [
+                    ("license_hash", &chain.license_hash, &row.license_hash),
+                    ("region", &chain.region, &row.region),
+                ] {
+                    if old != new {
+                        out.push_str(&format!(" {name}: {} -> {}", show(old), show(new)));
+                    }
+                }
+                out.push('\n');
+            }
+            ChainStatus::Suspended => {
+                counts[2] += 1;
+                out.push_str(&format!("! {} suspended, skipped\n", row.address));
+            }
+            ChainStatus::Unchanged => {
+                counts[3] += 1;
+                out.push_str(&format!("= {}\n", row.address));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "{} to add, {} to update, {} suspended, {} unchanged\n",
+        counts[0], counts[1], counts[2], counts[3]
+    ));
+    out
+}
+
 // ---------------------------------------------------------------------------
-// Batch planning
+// Planning
 // ---------------------------------------------------------------------------
 
 /// A planned unit of work.
 #[derive(Debug, Clone)]
 pub enum BatchItem {
-    /// A batch of new attesters to add (≤ BATCH_LIMIT).
+    /// New attesters without metadata, for `add_attesters`.
     AddBatch(Vec<CsvRow>),
-    /// A single metadata update.
+    /// One new attester with metadata, for `add_attester_with_info`.
+    AddWithInfo(CsvRow),
+    /// One metadata update, for `update_attester_info`.
     UpdateMetadata(CsvRow),
     /// A row that needs no action.
     Skip { row: CsvRow, reason: String },
 }
 
-/// Group `DiffEntry` list into a plan of `BatchItem`s.
+impl BatchItem {
+    fn rows(&self) -> &[CsvRow] {
+        match self {
+            BatchItem::AddBatch(rows) => rows,
+            BatchItem::AddWithInfo(row)
+            | BatchItem::UpdateMetadata(row)
+            | BatchItem::Skip { row, .. } => std::slice::from_ref(row),
+        }
+    }
+
+    /// The contract function that applies this item.
+    pub fn operation(&self) -> &'static str {
+        match self {
+            BatchItem::AddBatch(_) => "add_attesters",
+            BatchItem::AddWithInfo(_) => "add_attester_with_info",
+            BatchItem::UpdateMetadata(_) => "update_attester_info",
+            BatchItem::Skip { .. } => "skip",
+        }
+    }
+
+    /// Content hash identifying this chunk in the journal.
+    pub fn chunk_hash(&self) -> String {
+        let mut preimage = self.operation().to_string();
+        for row in self.rows() {
+            preimage.push_str(&format!(
+                "\n{},{},{}",
+                row.address,
+                row.license_hash.as_deref().unwrap_or(""),
+                row.region.as_deref().unwrap_or("")
+            ));
+        }
+        hex_encode(&sha256(preimage.as_bytes()))
+    }
+}
+
+/// Group diff entries into units of work.
 pub fn plan(entries: &[DiffEntry]) -> Vec<BatchItem> {
     let mut items = Vec::new();
-    let mut new_batch: Vec<CsvRow> = Vec::new();
-
+    let mut bare = Vec::new();
     for entry in entries {
-        match &entry.status {
-            ChainStatus::New => {
-                new_batch.push(entry.row.clone());
-                if new_batch.len() >= BATCH_LIMIT {
-                    items.push(BatchItem::AddBatch(std::mem::take(&mut new_batch)));
-                }
+        let row = entry.row.clone();
+        match entry.status {
+            ChainStatus::New if row.license_hash.is_none() && row.region.is_none() => {
+                bare.push(row)
             }
-            ChainStatus::MetadataChanged => {
-                // Flush pending new batch first.
-                if !new_batch.is_empty() {
-                    items.push(BatchItem::AddBatch(std::mem::take(&mut new_batch)));
-                }
-                items.push(BatchItem::UpdateMetadata(entry.row.clone()));
-            }
-            ChainStatus::Unchanged => {
-                items.push(BatchItem::Skip {
-                    row: entry.row.clone(),
-                    reason: "already on-chain with identical metadata".to_string(),
-                });
-            }
-            ChainStatus::Suspended => {
-                items.push(BatchItem::Skip {
-                    row: entry.row.clone(),
-                    reason: "suspended — reinstate manually before re-importing".to_string(),
-                });
-            }
-            ChainStatus::Conflict { reason } => {
-                items.push(BatchItem::Skip {
-                    row: entry.row.clone(),
-                    reason: format!("conflict: {reason}"),
-                });
-            }
+            ChainStatus::New => items.push(BatchItem::AddWithInfo(row)),
+            ChainStatus::MetadataChanged => items.push(BatchItem::UpdateMetadata(row)),
+            ChainStatus::Unchanged => items.push(BatchItem::Skip {
+                row,
+                reason: "unchanged".to_string(),
+            }),
+            ChainStatus::Suspended => items.push(BatchItem::Skip {
+                row,
+                reason: "suspended".to_string(),
+            }),
         }
     }
-
-    // Flush any remaining new rows.
-    if !new_batch.is_empty() {
-        items.push(BatchItem::AddBatch(new_batch));
-    }
-
+    items.extend(
+        bare.chunks(BATCH_LIMIT)
+            .map(|rows| BatchItem::AddBatch(rows.to_vec())),
+    );
     items
-}
-
-/// Summary counts from a plan.
-pub struct PlanSummary {
-    pub new_count: usize,
-    pub update_count: usize,
-    pub skip_count: usize,
-    pub batch_count: usize,
-}
-
-impl PlanSummary {
-    pub fn from(items: &[BatchItem]) -> Self {
-        let mut new_count = 0;
-        let mut update_count = 0;
-        let mut skip_count = 0;
-        let mut batch_count = 0;
-        for item in items {
-            match item {
-                BatchItem::AddBatch(rows) => {
-                    new_count += rows.len();
-                    batch_count += 1;
-                }
-                BatchItem::UpdateMetadata(_) => update_count += 1,
-                BatchItem::Skip { .. } => skip_count += 1,
-            }
-        }
-        PlanSummary {
-            new_count,
-            update_count,
-            skip_count,
-            batch_count,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Journal
 // ---------------------------------------------------------------------------
 
-/// One entry in the import journal.
+/// What is known about a journalled chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Recorded before sending; the result is not known.
+    Pending,
+    Success,
+    /// Interrupted, and a later run did not find it applied on-chain.
+    NotApplied,
+}
+
+/// One chunk in the import journal.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct JournalEntry {
-    /// Unique identifier for this batch/operation.
-    pub id: String,
-    /// Addresses in this batch.
-    pub addresses: Vec<String>,
-    /// Operation type: "add_batch" or "update_metadata".
+    pub chunk_hash: String,
     pub operation: String,
-    /// Transaction hash, if submitted.
-    pub tx_hash: Option<String>,
-    /// Outcome: "pending", "success", "failed", or "not_submitted".
-    pub outcome: String,
+    pub addresses: Vec<String>,
+    pub tx_hash: String,
+    pub outcome: Outcome,
 }
 
-/// Write a journal entry to `journal_path` (append to an array).
-///
-/// The journal is a JSON array of [`JournalEntry`] values.  On first write
-/// the file is created; subsequent writes append by re-parsing and re-writing
-/// the entire file.  For the batch sizes involved (≤ BATCH_LIMIT rows) this
-/// is fast enough and avoids partial-write corruption.
-pub fn write_journal_entry(
-    journal_path: &Path,
-    entry: &JournalEntry,
-) -> Result<(), std::io::Error> {
-    let mut entries: Vec<JournalEntry> = if journal_path.exists() {
-        let text = std::fs::read_to_string(journal_path)?;
-        serde_json::from_str(&text).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    entries.push(entry.clone());
-    let json = serde_json::to_string_pretty(&entries).map_err(std::io::Error::other)?;
-    std::fs::write(journal_path, json)?;
-    Ok(())
+/// The import journal: a JSON array of [`JournalEntry`], replaced atomically
+/// on every change so a crash never leaves a truncated file.
+#[derive(Debug)]
+pub struct Journal {
+    path: PathBuf,
+    entries: Vec<JournalEntry>,
 }
 
-/// Read all journal entries from `journal_path`.
-pub fn read_journal(journal_path: &Path) -> Result<Vec<JournalEntry>, std::io::Error> {
-    if !journal_path.exists() {
-        return Ok(Vec::new());
+impl Journal {
+    /// Start a new journal. Refuses to overwrite an existing one.
+    pub fn create(path: &Path) -> anyhow::Result<Self> {
+        if path.exists() {
+            anyhow::bail!(
+                "journal {} already exists; continue that import with --resume {}",
+                path.display(),
+                path.display()
+            );
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            entries: Vec::new(),
+        })
     }
-    let text = std::fs::read_to_string(journal_path)?;
-    serde_json::from_str(&text).map_err(std::io::Error::other)
+
+    /// Load an existing journal. A missing or corrupt file is an error.
+    pub fn resume(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read journal {}", path.display()))?;
+        let entries = serde_json::from_str(&text)
+            .with_context(|| format!("journal {} is corrupt", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            entries,
+        })
+    }
+
+    pub fn entries(&self) -> &[JournalEntry] {
+        &self.entries
+    }
+
+    /// Settle chunks an earlier run left pending, using the fresh diff: a
+    /// chunk landed exactly when none of its rows still needs work.
+    pub fn reconcile(&mut self, diff: &[DiffEntry]) -> anyhow::Result<()> {
+        let outstanding: HashSet<&str> = diff
+            .iter()
+            .filter(|e| matches!(e.status, ChainStatus::New | ChainStatus::MetadataChanged))
+            .map(|e| e.row.address.as_str())
+            .collect();
+        for entry in &mut self.entries {
+            if entry.outcome == Outcome::Pending {
+                let landed = !entry
+                    .addresses
+                    .iter()
+                    .any(|a| outstanding.contains(a.as_str()));
+                entry.outcome = if landed {
+                    Outcome::Success
+                } else {
+                    Outcome::NotApplied
+                };
+            }
+        }
+        self.save()
+    }
+
+    fn push(&mut self, entry: JournalEntry) -> anyhow::Result<()> {
+        self.entries.push(entry);
+        self.save()
+    }
+
+    fn mark_last_success(&mut self) -> anyhow::Result<()> {
+        if let Some(last) = self.entries.last_mut() {
+            last.outcome = Outcome::Success;
+        }
+        self.save()
+    }
+
+    fn save(&self) -> anyhow::Result<()> {
+        let mut tmp = self.path.clone().into_os_string();
+        tmp.push(".tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&self.entries)?)
+            .and_then(|()| std::fs::rename(&tmp, &self.path))
+            .with_context(|| format!("cannot write journal {}", self.path.display()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+/// A simulated, signed transaction that has not been sent.
+pub struct Prepared {
+    pub tx_hash: String,
+    pub envelope: String,
+}
+
+/// Why a chunk could not be prepared.
+#[derive(Debug)]
+pub enum PrepareError {
+    /// The simulated resource usage exceeds the limits: use a smaller chunk.
+    TooLarge(String),
+    Other(anyhow::Error),
+}
+
+/// The network operations an import needs.
+pub trait ImportBackend {
+    fn status(&mut self, address: &str) -> anyhow::Result<Option<ChainInfo>>;
+    /// Simulate, size-check and sign `item` without sending it.
+    fn prepare(&mut self, item: &BatchItem) -> Result<Prepared, PrepareError>;
+    /// Send a prepared transaction and wait until it is applied.
+    fn send(&mut self, item: &BatchItem, prepared: &Prepared) -> anyhow::Result<()>;
+}
+
+/// Apply `items`, journalling each chunk before it is sent. Stops at the first
+/// failure; re-running with the journal picks up from there.
+pub fn execute<B: ImportBackend>(
+    backend: &mut B,
+    items: Vec<BatchItem>,
+    journal: &mut Journal,
+) -> anyhow::Result<Vec<RowOutcome>> {
+    let mut outcomes = Vec::new();
+    // Largest chunk known to fit; carried over so later chunks start there.
+    let mut fitting = BATCH_LIMIT;
+    let mut queue: VecDeque<BatchItem> = items.into();
+    while let Some(item) = queue.pop_front() {
+        let item = match item {
+            BatchItem::Skip { row, reason } => {
+                outcomes.push(RowOutcome {
+                    address: row.address,
+                    outcome: reason,
+                    tx_hash: String::new(),
+                });
+                continue;
+            }
+            BatchItem::AddBatch(mut rows) if rows.len() > fitting => {
+                let rest = rows.split_off(fitting);
+                queue.push_front(BatchItem::AddBatch(rest));
+                BatchItem::AddBatch(rows)
+            }
+            item => item,
+        };
+        let prepared = match backend.prepare(&item) {
+            Ok(prepared) => prepared,
+            Err(PrepareError::TooLarge(_)) if item.rows().len() > 1 => {
+                fitting = item.rows().len() / 2;
+                queue.push_front(item);
+                continue;
+            }
+            Err(PrepareError::TooLarge(why)) => {
+                anyhow::bail!("{} exceeds resource limits: {why}", item.rows()[0].address)
+            }
+            Err(PrepareError::Other(e)) => return Err(e),
+        };
+        journal.push(JournalEntry {
+            chunk_hash: item.chunk_hash(),
+            operation: item.operation().to_string(),
+            addresses: item.rows().iter().map(|r| r.address.clone()).collect(),
+            tx_hash: prepared.tx_hash.clone(),
+            outcome: Outcome::Pending,
+        })?;
+        backend.send(&item, &prepared).with_context(|| {
+            format!(
+                "transaction {} may not have landed; re-run with --resume {}",
+                prepared.tx_hash,
+                journal.path.display()
+            )
+        })?;
+        journal.mark_last_success()?;
+        outcomes.extend(item.rows().iter().map(|row| RowOutcome {
+            address: row.address.clone(),
+            outcome: "success".to_string(),
+            tx_hash: prepared.tx_hash.clone(),
+        }));
+    }
+    Ok(outcomes)
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +922,167 @@ mod tests {
 
     const VALID_ADDR: &str = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ";
     const VALID_ADDR_2: &str = "GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGJ32JIBSNY3DH73HE3IOB";
+
+    fn info(license_hash: Option<&str>, region: Option<&str>, suspended: bool) -> ChainInfo {
+        ChainInfo {
+            license_hash: license_hash.map(str::to_string),
+            region: region.map(str::to_string),
+            suspended,
+        }
+    }
+
+    fn row(address: &str, region: Option<&str>) -> CsvRow {
+        CsvRow {
+            line: 0,
+            address: address.to_string(),
+            license_hash: None,
+            region: region.map(str::to_string),
+        }
+    }
+
+    /// Fake registry: `add_attesters` skips known addresses, as on-chain, and
+    /// every actual enrollment is logged so duplicates would show.
+    #[derive(Default)]
+    struct FakeChain {
+        attesters: std::collections::BTreeMap<String, ChainInfo>,
+        resubmitted: usize,
+        max_rows: usize,
+        sends: usize,
+        /// Fail the n-th send; the flag says whether it landed first.
+        crash_at: Option<(usize, bool)>,
+    }
+
+    impl ImportBackend for FakeChain {
+        fn status(&mut self, address: &str) -> anyhow::Result<Option<ChainInfo>> {
+            Ok(self.attesters.get(address).cloned())
+        }
+        fn prepare(&mut self, item: &BatchItem) -> Result<Prepared, PrepareError> {
+            if item.rows().len() > self.max_rows {
+                return Err(PrepareError::TooLarge("too many rows".into()));
+            }
+            Ok(Prepared {
+                tx_hash: item.chunk_hash(),
+                envelope: String::new(),
+            })
+        }
+        fn send(&mut self, item: &BatchItem, _: &Prepared) -> anyhow::Result<()> {
+            let crash = self.crash_at.filter(|(n, _)| *n == self.sends);
+            self.sends += 1;
+            if !matches!(crash, Some((_, false))) {
+                for row in item.rows() {
+                    let value = ChainInfo {
+                        license_hash: row.license_hash.clone(),
+                        region: row.region.clone(),
+                        suspended: false,
+                    };
+                    let old = self.attesters.insert(row.address.clone(), value);
+                    if old.is_some() && !matches!(item, BatchItem::UpdateMetadata(_)) {
+                        self.resubmitted += 1;
+                    }
+                }
+            }
+            anyhow::ensure!(crash.is_none(), "killed");
+            Ok(())
+        }
+    }
+
+    fn run(chain: &mut FakeChain, rows: &[CsvRow], journal: &mut Journal) -> anyhow::Result<()> {
+        let diff = diff_against_chain(rows, |a| chain.status(a))?;
+        journal.reconcile(&diff)?;
+        execute(chain, plan(&diff), journal).map(|_| ())
+    }
+
+    #[test]
+    fn killed_at_any_chunk_then_resumed_has_no_duplicates() {
+        let rows: Vec<CsvRow> = (0..100)
+            .map(|i| row(&format!("G{i}"), (i % 25 == 0).then_some("NG-LA")))
+            .collect();
+        for landed in [false, true] {
+            for crash in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("journal.json");
+                let mut chain = FakeChain {
+                    max_rows: 13,
+                    crash_at: Some((crash, landed)),
+                    ..Default::default()
+                };
+                let mut journal = Journal::create(&path).unwrap();
+                let first = run(&mut chain, &rows, &mut journal);
+                if first.is_ok() {
+                    assert!(crash > 8, "every chunk must have been exercised");
+                    break;
+                }
+                assert!(Journal::create(&path).is_err(), "must not overwrite");
+                let mut journal = Journal::resume(&path).unwrap();
+                run(&mut chain, &rows, &mut journal).unwrap();
+
+                assert_eq!(chain.attesters.len(), rows.len());
+                assert_eq!(chain.resubmitted, 0);
+                let expected = if landed {
+                    Outcome::Success
+                } else {
+                    Outcome::NotApplied
+                };
+                assert_eq!(journal.entries()[crash].outcome, expected);
+                assert!(journal.entries()[crash + 1..]
+                    .iter()
+                    .all(|e| e.outcome == Outcome::Success));
+
+                // A third run has nothing left to send.
+                let sends = chain.sends;
+                run(&mut chain, &rows, &mut journal).unwrap();
+                assert_eq!(chain.sends, sends);
+            }
+        }
+    }
+
+    #[test]
+    fn query_failure_aborts_the_diff() {
+        let rows = [row("G1", None)];
+        assert!(diff_against_chain(&rows, |_| anyhow::bail!("rpc down")).is_err());
+    }
+
+    #[test]
+    fn dry_run_diff_is_exact_and_updates_keep_chain_values() {
+        let rows = [
+            row("G1", None),
+            row("G2", Some("NG-KN")),
+            row("G3", None),
+            row("G4", None),
+        ];
+        let diff = diff_against_chain(&rows, |a| {
+            Ok(match a {
+                "G2" => Some(info(Some("ab"), Some("NG-LA"), false)),
+                "G3" => Some(info(None, None, true)),
+                "G4" => Some(info(Some("cd"), Some("NG-LA"), false)),
+                _ => None,
+            })
+        })
+        .unwrap();
+        assert_eq!(diff[1].row.license_hash.as_deref(), Some("ab"));
+        assert_eq!(
+            render_diff(&diff),
+            "+ G1 license_hash=- region=-\n\
+             ~ G2 region: NG-LA -> NG-KN\n\
+             ! G3 suspended, skipped\n\
+             = G4\n\
+             1 to add, 1 to update, 1 suspended, 1 unchanged\n"
+        );
+    }
+
+    #[test]
+    fn json_input_follows_the_csv_rules() {
+        let ok = format!(r#"[{{"address":"{VALID_ADDR}","region":"NG-LA"}}]"#);
+        let rows = parse_json(&ok).unwrap();
+        assert_eq!(
+            (rows[0].line, rows[0].region.as_deref()),
+            (1, Some("NG-LA"))
+        );
+        let bad = format!(r#"[{{"address":"{VALID_ADDR}"}},{{"address":"nope"}}]"#);
+        assert_eq!(parse_json(&bad).unwrap_err()[0].line, 2);
+        let comma = format!(r#"[{{"address":"{VALID_ADDR}","region":"a,b"}}]"#);
+        assert_eq!(parse_json(&comma).unwrap_err()[0].field, "entry");
+    }
 
     fn make_csv(rows: &[(&str, &str, &str)]) -> String {
         let mut out = String::from("address,license_hash,region\n");
@@ -759,11 +1155,12 @@ mod tests {
         // VALID_ADDR is already on-chain (unchanged), VALID_ADDR_2 is new.
         let entries = diff_against_chain(&rows, |addr| {
             if addr == VALID_ADDR {
-                Some((Some(lh.clone()), Some("kano".to_string()), false))
+                Ok(Some(info(Some(&lh), Some("kano"), false)))
             } else {
-                None
+                Ok(None)
             }
-        });
+        })
+        .unwrap();
 
         assert_eq!(entries[0].status, ChainStatus::Unchanged);
         assert_eq!(entries[1].status, ChainStatus::New);
@@ -781,8 +1178,9 @@ mod tests {
 
         let entries = diff_against_chain(&rows, |_| {
             // Different region on-chain
-            Some((Some(lh.clone()), Some("lagos".to_string()), false))
-        });
+            Ok(Some(info(Some(&lh), Some("lagos"), false)))
+        })
+        .unwrap();
 
         assert_eq!(entries[0].status, ChainStatus::MetadataChanged);
     }
@@ -796,7 +1194,7 @@ mod tests {
             region: None,
         }];
 
-        let entries = diff_against_chain(&rows, |_| Some((None, None, true)));
+        let entries = diff_against_chain(&rows, |_| Ok(Some(info(None, None, true)))).unwrap();
         assert_eq!(entries[0].status, ChainStatus::Suspended);
     }
 
@@ -817,6 +1215,7 @@ mod tests {
             .map(|r| DiffEntry {
                 row: r.clone(),
                 status: ChainStatus::New,
+                chain: None,
             })
             .collect();
 
@@ -851,14 +1250,12 @@ mod tests {
     /// exact outputs; changing them is a breaking spec change.
     ///
     /// All data below is synthetic.
-    const SPEC_VECTORS: &[(&str, &str, &[u8], &str)] = &[
-        (
-            "NG-MOH",
-            "CHW-0001",
-            b"testnet-salt",
-            "b1b0d4b9b6f0f6b0b0f0b0f0b0f0b0f0b0f0b0f0b0f0b0f0b0f0b0f0b0f0b0f0",
-        ),
-    ];
+    const SPEC_VECTORS: &[(&str, &str, &[u8], &str)] = &[(
+        "NG-MOH",
+        "CHW-0001",
+        b"testnet-salt",
+        "b1b0d4b9b6f0f6b0b0f0b0f0b0f0b0f0b0f0b0f0b0f0b0f0b0f0b0f0b0f0b0f0",
+    )];
 
     #[test]
     fn sha256_matches_known_vectors() {
@@ -877,7 +1274,9 @@ mod tests {
     fn canonical_hash_is_64_lowercase_hex() {
         let h = canonical_license_hash("NG-MOH", "CHW-0001", b"testnet-salt").unwrap();
         assert_eq!(h.len(), 64);
-        assert!(h.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(h
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 
     #[test]

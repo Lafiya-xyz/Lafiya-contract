@@ -1,7 +1,7 @@
 # Verification-result model
 
 - **Status:** Normative
-- **Model version:** 1.1.0
+- **Model version:** 2.0.0
 - **Truth table:** [`verification-model.json`](verification-model.json)
 - **Reference implementation:** [`scripts/verification_model.py`](../../scripts/verification_model.py)
 
@@ -40,6 +40,7 @@ inputs to those fields before choosing a verdict.
 | `Revoked` | The latest attestation for the commitment has been revoked, or the commitment is set in the status list (section 8). |
 | `AttesterCompromised` | The attestation was made inside a compromise window declared for its attester. |
 | `AttesterRemoved` | The attester has been removed from the *allowlist*. |
+| `FacilityUntrusted` | The attesting facility was deactivated for fraud at or before the time of the attestation. |
 | `Expired` | The attestation is older than the verifier's maximum-age policy. |
 | `AttesterSuspended` | The attester is currently *suspended*. |
 | `Superseded` | A newer attestation for the same record has replaced this one. |
@@ -75,6 +76,26 @@ in `annotations` and includes cases proving they leave the verdict unchanged.
 | `facility_affiliated_at_attestation` | `facility-registry.was_affiliated_at` | Evaluated at the attestation timestamp, so later disaffiliation does not hide it. |
 | `facility_active` | `facility-registry.is_facility_active` | Show a warning when a named facility is deactivated. |
 
+### 2.2 Facility scope (issue #840)
+
+- **Affiliation is judged at attestation time.** `attest_with_scope` calls
+  `get_effective_affiliation` in the same transaction and stores the `facility_id` with
+  the attestation. That stored scope is the proof of affiliation. Verifiers **MUST NOT**
+  use the current affiliation (`is_affiliated`, `get_effective_affiliation`) to judge an
+  existing attestation, so an attester changing facility never changes its verdict.
+- `was_affiliated_at` is supporting evidence only. Periods exclude their end time, so it
+  returns `false` for an attestation made in the same ledger as the disaffiliation, even
+  though the stored scope is valid.
+- **Deactivating a facility:**
+
+| `deactivation_reason` | Attestations made at or before `deactivated_at` | New attestations |
+|---|---|---|
+| `closed`, `licence_lapsed` | Verdict unchanged; show the `facility_active` warning. | Refused by the contract. |
+| `fraud` | `FacilityUntrusted` | Refused by the contract. |
+
+- Reactivating a facility clears the reason and timestamp, so `FacilityUntrusted` no longer
+  applies. Reactivate a facility deactivated for fraud only if the finding was wrong.
+
 Tier and class are enforced when the attestation is made (`attest_with_scope`), so a
 later capability-matrix change does not invalidate existing attestations; verifiers show
 the attester's *current* tier and never re-derive class eligibility.
@@ -91,14 +112,15 @@ When several conditions hold, the verdict is the first match in this order:
 5. `Indeterminate` (attester status read failed): every verdict below depends on attester state.
 6. `AttesterCompromised`: the attestation itself may be forged, which is worse than being stale.
 7. `AttesterRemoved`
-8. `Expired`: stale data is a stronger reason to reject than a temporary suspension.
-9. `AttesterSuspended`: suspension may be lifted; it is reported but ranks below permanent conditions.
-10. `Superseded`: the record was valid but a newer one exists.
-11. `Disputed`: the data is present and not otherwise invalid, but the patient contests it.
+8. `FacilityUntrusted`: the named facility was deactivated for fraud (section 2.2).
+9. `Expired`: stale data is a stronger reason to reject than a temporary suspension.
+10. `AttesterSuspended`: suspension may be lifted; it is reported but ranks below permanent conditions.
+11. `Superseded`: the record was valid but a newer one exists.
+12. `Disputed`: the data is present and not otherwise invalid, but the patient contests it.
     It ranks below `Superseded` because a superseding record resolves the dispute.
-12. `QuorumNotMet`: the record exists and is individually valid but lacks the required
+13. `QuorumNotMet`: the record exists and is individually valid but lacks the required
     number of distinct attesters.
-13. `Verified`
+14. `Verified`
 
 ## 4. Degraded modes
 
@@ -186,7 +208,7 @@ implementation **MUST** run the whole table in CI and fail on any mismatch.
 | Implementation | Runs the table in CI |
 |---|---|
 | Reference (`scripts/verification_model.py`) | Yes (`ci.yml`, `docs-checks` job) |
-| TypeScript SDK | Pending (must also cover `Disputed` and quorum fields) |
+| TypeScript SDK | Yes (`packages/verifier-sdk/test/model.test.ts`) |
 | `attestation-registry` `verify()` view | Pending (view not yet implemented) |
 | Rust (`crates/lafiya-verification-model`) | Yes (`cargo test`) |
 
@@ -243,7 +265,7 @@ With `--json` it prints a single object with this stable, versioned schema:
 ```json
 {
   "schema_version": "1",
-  "model_version": "1.1.0",
+  "model_version": "2.0.0",
   "verdict": "Verified",
   "reason": "verified",
   "qualifier": "as_of_bundle",
@@ -277,7 +299,7 @@ qualifier:
 
 - **Generator.** Input domains come from this model: booleans take both values,
   enum inputs take every value appearing in `default_input` or any case. Every
-  case, the whole input space (while it has at most 65,536 points), and 500
+  case, the whole input space (while it has at most 262,144 points), and 500
   seeded random samples per seed are evaluated.
 - **On every PR** (`ci.yml`, `differential` job) with the fixed seeds `1..5`;
   **nightly** (`differential-nightly.yml`) with a fresh random seed printed in
@@ -308,10 +330,11 @@ back to the current max age.
 
 When adding an input, an enum value, or a verdict:
 
-1. Update `verification-model.json` (`default_input`, `verdicts`, and at least
+1. Update `verification-model.json` (`default_input`, `domains`, `verdicts`,
+   `precedence`, then run `scripts/gen_verification_vectors.py`; and at least
    one case exercising each new value, which is also what puts a new enum
    value into the generator's domain) and bump `model_version` (section 6).
-2. Update `explain()` in `scripts/verification_model.py`, then mirror it in
+2. The reference interprets `precedence` directly. Mirror the change in
    `crates/lafiya-verification-model/src/lib.rs` (`Input`, `Verdict`,
    `Reason`, `evaluate`) and `packages/verifier-sdk/src/model.ts`
    (`ModelInput`, `MODEL_VERDICTS`, `ModelReason`, `evaluateModel`), and the
@@ -347,8 +370,7 @@ Checked agreement:
 
 Intentional divergences:
 
-- **D1 — dispute overlay.** The Rust crate implements model `1.0.0`, which has no
-  `disputed` input; `get_verification_state` reports `Disputed`, while
+- **D1 — dispute overlay.** `get_verification_state` reports `Disputed`, while
   `is_verified` ignores disputes. The test asserts `Disputed` iff the scenario
   is disputed, and agreement of `is_verified` with the dispute-free verdict.
 - **D2 — expiry and attester status.** `get_verification_state` reports

@@ -1,122 +1,137 @@
-//! Time and TTL arithmetic shared by the Lafiya contracts.
+//! Ledger-time conversions shared by every Lafiya contract.
 //!
-//! Amounts are expressed in seconds of ledger time; TTL thresholds are
-//! expressed in ledgers. Conversions round *up* (a validity window must never
-//! be under-covered) and apply a safety factor when asked to.
+//! Contracts express validity windows in [`Seconds`] of ledger close time and
+//! convert them to [`Ledgers`] for Soroban TTL APIs. The conversion always
+//! assumes a declared [`CloseTime`] plus a safety factor, so a window maps to
+//! *at least* the requested validity even when ledgers close faster than the
+//! declared assumption.
 
-use soroban_sdk::Env;
+use core::ops::{Add, Sub};
 
-/// A duration expressed in seconds of ledger time.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// A duration in seconds of ledger close time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Seconds(u64);
 
 impl Seconds {
     /// A duration of exactly `secs` seconds.
     pub const fn new(secs: u64) -> Self {
-        Self(secs)
+        Seconds(secs)
     }
 
-    /// A duration of exactly `days` days.
-    pub const fn from_days(days: u64) -> Self {
-        Self(days.saturating_mul(86_400))
-    }
-
-    /// A duration of exactly `hours` hours.
+    /// One hour.
     pub const fn from_hours(hours: u64) -> Self {
-        Self(hours.saturating_mul(3_600))
+        Seconds(hours.saturating_mul(3_600))
     }
 
-    /// The duration in whole seconds.
+    /// One day.
+    pub const fn from_days(days: u64) -> Self {
+        Seconds(days.saturating_mul(86_400))
+    }
+
+    /// The duration in seconds.
     pub const fn get(self) -> u64 {
         self.0
     }
 
-    /// The duration in seconds, truncated to `u32`.
+    /// The duration in seconds, truncated to `u32` for storage APIs.
     pub const fn as_u32(self) -> u32 {
         self.0 as u32
     }
 
-    /// Converts this validity window into a ledger count, assuming `close`
-    /// as the worst-case ledger close time.
-    pub fn to_ledgers(self, close: CloseTime) -> Ledgers {
-        let millis = close.millis().max(1);
-        let ledger_millis = self.0.saturating_mul(1_000);
-        let ledgers = ledger_millis / millis + u64::from(ledger_millis % millis != 0);
-        Ledgers::new(ledgers.min(u64::from(u32::MAX)) as u32)
-    }
-
-    /// Like [`Seconds::to_ledgers`], but multiplies the resulting ledger
-    /// count by `safety_factor` so faster network closes still cover the
-    /// declared validity.
-    pub fn to_ledgers_with_safety(self, close: CloseTime, safety_factor: u32) -> Ledgers {
-        let ledgers = self.to_ledgers(close);
-        let scaled = u64::from(ledgers.get()).saturating_mul(u64::from(safety_factor.max(1)));
-        Ledgers::new(scaled.min(u64::from(u32::MAX)) as u32)
+    /// Convert to a ledger count assuming each ledger closes in
+    /// `close_time` seconds, multiplied by `safety_factor` so the result
+    /// always covers the validity window with margin.
+    pub const fn to_ledgers_with_safety(self, close_time: CloseTime, safety_factor: u32) -> Ledgers {
+        let per_ledger = close_time.get().max(1);
+        // ceil(secs / per_ledger) * safety_factor, saturating.
+        let ledgers = (self.0 + per_ledger - 1) / per_ledger;
+        Ledgers::from_ledgers((ledgers.saturating_mul(safety_factor as u64)) as u32)
     }
 }
 
-/// An assumed ledger close time, expressed in milliseconds.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+impl Add for Seconds {
+    type Output = Seconds;
+    fn add(self, rhs: Seconds) -> Seconds {
+        Seconds(self.0.saturating_add(rhs.0))
+    }
+}
+
+impl Sub for Seconds {
+    type Output = Seconds;
+    fn sub(self, rhs: Seconds) -> Seconds {
+        Seconds(self.0.saturating_sub(rhs.0))
+    }
+}
+
+/// The declared ledger close-time assumption used by TTL conversions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CloseTime(u64);
 
 impl CloseTime {
-    /// An assumed close time of exactly `millis` milliseconds per ledger.
-    pub const fn new(millis: u64) -> Self {
-        Self(millis)
+    /// A close-time assumption of exactly `secs` seconds per ledger.
+    pub const fn new(secs: u64) -> Self {
+        CloseTime(secs)
     }
 
-    /// The assumed close time in milliseconds.
-    pub const fn millis(self) -> u64 {
+    /// The assumed seconds per ledger.
+    pub const fn get(self) -> u64 {
         self.0
     }
 }
 
-/// A TTL threshold or bump amount expressed in ledgers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// A number of ledgers, as consumed by Soroban TTL APIs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ledgers(u32);
 
 impl Ledgers {
-    /// A ledger count of exactly `ledgers`.
-    pub const fn new(ledgers: u32) -> Self {
-        Self(ledgers)
+    /// Exactly `n` ledgers.
+    pub const fn from_ledgers(n: u32) -> Self {
+        Ledgers(n)
     }
 
-    /// Enough ledgers to cover `validity` at the nominal 5-second close time,
-    /// rounded up.
-    pub fn covering(validity: Seconds) -> Self {
-        let secs = validity.get().max(1);
-        let ledgers = secs / 5 + u64::from(secs % 5 != 0);
-        Self(ledgers.min(u64::from(u32::MAX)) as u32)
+    /// Ledgers covering `validity`, assuming each ledger closes within
+    /// `close_time` seconds. The result is rounded up so the entry always
+    /// outlives the validity window.
+    pub const fn covering(validity: Seconds, close_time: CloseTime) -> Self {
+        validity.to_ledgers_with_safety(close_time, 1)
+    }
+
+    /// The ledger count.
+    pub const fn value(self) -> u32 {
+        self.0
     }
 
     /// The ledger count.
     pub const fn get(self) -> u32 {
         self.0
     }
-
-    /// Alias of [`Ledgers::get`], kept for call sites that read thresholds.
-    pub const fn value(self) -> u32 {
-        self.0
-    }
-
-    /// The ledger count as a `u64`.
-    pub const fn as_u64(self) -> u64 {
-        u64::from(self.0)
-    }
 }
 
-/// An optional point-in-time bound.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TimeBound {
-    /// No bound.
-    Unbounded,
-    /// The bound is inclusive before this ledger timestamp.
-    Before(u64),
-    /// The bound is inclusive from this ledger timestamp.
-    After(u64),
+/// A validity window anchored at a point in ledger time.
+///
+/// Contracts use it to express "valid from `start` for `duration`" policies
+/// without hand-rolling the comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeBound {
+    /// Ledger timestamp at which the window opens.
+    pub start: u64,
+    /// Window length in seconds.
+    pub duration: Seconds,
 }
 
-/// The ledger timestamp right now.
-pub fn now(env: &Env) -> u64 {
-    env.ledger().timestamp()
+impl TimeBound {
+    /// A window opening at `start` and lasting `duration`.
+    pub const fn new(start: u64, duration: Seconds) -> Self {
+        TimeBound { start, duration }
+    }
+
+    /// The ledger timestamp at which the window closes (saturating).
+    pub const fn end(&self) -> u64 {
+        self.start.saturating_add(self.duration.get())
+    }
+
+    /// Whether `now` lies within the window (inclusive of both ends).
+    pub const fn contains(&self, now: u64) -> bool {
+        now >= self.start && now <= self.end()
+    }
 }

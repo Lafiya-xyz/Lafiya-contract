@@ -36,6 +36,11 @@ stellar-address  = 56 * base32-char   ; G... strkey, RFC 4648 without padding
 did:pkh:eip155:stellar:GAHJJJKMOKYE4RVPZEWZTKH5FVI4PA3VL7GK2LFNUBSGBKM7SFGNUQ2
 ```
 
+The network-qualified form `did:lafiya:pkh:<network>:<stellar-address>` (for
+example `did:lafiya:pkh:testnet:G...`) names the same document and is preferred,
+because it says which registry to query. The legacy form needs the network from
+the resolution options.
+
 ---
 
 ## 3. CRUD Operations
@@ -53,23 +58,27 @@ The DID is deterministic: given a Stellar address, the DID is
 
 Given `did:pkh:eip155:stellar:<address>`, a resolver:
 
-1. Queries `attester-registry::is_attester(<address>)` on the Lafiya network.
-2. Queries `attester-registry::get_attester_status(<address>)` for suspension
-   state. If the attester was never added, this returns `None`.
-3. Derives the Ed25519 public key from the Stellar address (last 32 bytes of the
-   decoded strkey payload, after removing the 1-byte version prefix and 2-byte
-   CRC16 checksum).
-4. Returns a DID Document (see Section 4) with `deactivated: true` if either
-   `is_attester` is `false` or `suspended` is `true`.
+1. Decodes the address and rejects a bad checksum with `invalidDid`.
+2. Reads `get_attester_status`, `get_attester_rotation`,
+   `get_attester_trust_revoked_after` and `get_identity_key` from the network's
+   `attester-registry`.
+3. Derives the document from the address (see Section 4).
+4. Sets the document metadata from the first matching row:
 
-**Resolution metadata:**
+| On-chain state | `status` | `deactivated` |
+|---|---|---|
+| Enrolled and suspended | `suspended` | `true` |
+| Enrolled and valid now | `active` | `false` |
+| Enrolled, outside its validity window | `inactive` | `true` |
+| Rotated to another key | `rotated` | `true` |
+| Removed (trust-revocation time is set) | `removed` | `true` |
+| Never added | error `notFound` | n/a |
 
-```json
-{
-  "contentType": "application/did+ld+json",
-  "deactivated": false
-}
-```
+**Document metadata:** `versionId` is the Stellar address. `nextVersionId` is the
+successor address of a rotated attester; resolve the DID of that address to
+follow the history. `identityKey` is the registry's identity key, which stays the
+same across rotations. Failures return a `null` document and one of the errors
+`invalidDid`, `methodNotSupported`, `notFound` or `internalError`.
 
 ### 3.3 Update
 
@@ -127,8 +136,9 @@ A Stellar `G...` address encodes a 32-byte Ed25519 public key. Decoding:
 2. Byte 0: version byte (`0x30` for account).
 3. Bytes 1–32: Ed25519 public key.
 4. Bytes 33–34: CRC16 checksum (verified, not included in the key).
-5. Multibase-encode bytes 1–32 with prefix `z` (base58btc) to produce
-   `publicKeyMultibase`.
+5. Prepend the Ed25519 multicodec prefix `0xed01` to bytes 1–32, as
+   `Ed25519VerificationKey2020` requires, and multibase-encode the result with
+   prefix `z` (base58btc) to produce `publicKeyMultibase` (`z6Mk...`).
 
 ---
 
@@ -177,10 +187,12 @@ any personal data.
 
 A conformant Lafiya DID resolver MUST:
 
-- Accept DIDs matching `did:pkh:eip155:stellar:[A-Z2-7]{56}`.
-- Query `attester-registry::is_attester` and `get_attester_status` on the
-  network specified in the resolution options.
-- Return `deactivated: true` for suspended or removed attesters.
+- Accept DIDs matching `did:lafiya:pkh:<network>:G[A-Z2-7]{55}` and
+  `did:pkh:eip155:stellar:G[A-Z2-7]{55}`.
+- Query `attester-registry` on the network named by the DID or, for the legacy
+  form, by the resolution options.
+- Pass every vector in [`vectors/did/`](vectors/did/resolution-vectors.json).
+- Return `deactivated: true` for suspended, removed or rotated attesters.
 - Return an error document for addresses that have never been added.
 - Derive `publicKeyMultibase` from the Stellar address as specified in §4.
 - Not include any off-chain metadata (name, employer, license number) in the
@@ -190,27 +202,12 @@ A conformant Lafiya DID resolver MUST:
 
 ## 8. Reference Implementation
 
-A reference Rust resolver (`LafiyaDidResolver`) will be added to
-`crates/lafiya-did/` as part of post-M1 work. It implements the
-[`did-resolver`](https://docs.rs/did-resolver) crate trait and uses
-`crates/lafiya-config` for network configuration.
-
-A Universal Resolver HTTP driver wrapping `LafiyaDidResolver` will be published
-in a separate repository under the `lafiya-xyz` GitHub organisation.
+`resolveDid` in `packages/verifier-sdk/src/did.ts`.
 
 ---
 
 ## 9. Test Vectors
 
-The following test vectors cover the resolver's expected behaviour against all
-attester states:
-
-| Scenario | `is_attester` | `suspended` | Expected `deactivated` |
-|---|---|---|---|
-| Active attester | `true` | `false` | `false` |
-| Suspended attester | `true` | `true` | `true` |
-| Removed attester | `false` | n/a | `true` |
-| Never added | `false` | n/a | `true` |
-
-All four states are covered by unit tests in `crates/lafiya-did/src/tests.rs`
-(post-M1).
+[`vectors/did/resolution-vectors.json`](vectors/did/resolution-vectors.json)
+covers every state in Section 3.2 and every error, and is run by
+`packages/verifier-sdk/test/did.test.ts`.

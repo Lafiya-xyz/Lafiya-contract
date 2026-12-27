@@ -9,7 +9,9 @@ Reads `crates/lafiya-indexer/openapi.yaml` and emits:
 - `components` schemas as TypeScript interfaces (nullable -> `| null`,
   enums -> string literal unions, `$ref` -> interface name),
 - one `paths` entry per operation with its method, path template, path/query
-  parameters and the JSON response schema per status code.
+  parameters and the JSON response schema per status code,
+- a thin typed fetch client (`createIndexerClient`) with path/query
+  substitution, retry with backoff and pagination helpers.
 
 The generated file is committed; CI runs `--check` so a spec change that is
 not regenerated fails the build. Requires PyYAML.
@@ -170,20 +172,188 @@ def _response_map(responses):
     return "{ " + inner + " }"
 
 
+CLIENT_RUNTIME = """\
+/** One HTTP operation of the indexer API. */
+export interface OperationSpec {
+  operationId: string;
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  path: string;
+  pathParams: [string, string][];
+  queryParams: [string, string][];
+  responses: Record<string, string>;
+}
+
+export interface RequestOptions {
+  /** Query string parameters; values are stringified and undefined/null skipped. */
+  query?: Record<string, string | number | boolean | undefined | null>;
+  /** Path parameter values, substituted into `{name}` placeholders. */
+  params?: Record<string, string | number>;
+  /** JSON request body. */
+  body?: unknown;
+  /** Extra headers merged over the client defaults. */
+  headers?: Record<string, string>;
+  /** Abort signal for the request. */
+  signal?: AbortSignal;
+  /** Per-request retry override. */
+  retries?: number;
+}
+
+export interface ClientOptions {
+  /** Base URL of the indexer, e.g. `http://localhost:8080`. */
+  baseUrl: string;
+  /** Default headers sent with every request. */
+  headers?: Record<string, string>;
+  /** Number of retries for transient failures (default 3). */
+  retries?: number;
+  /** Base delay in milliseconds for exponential backoff (default 250). */
+  retryDelayMs?: number;
+  /** Custom fetch implementation (defaults to globalThis.fetch). */
+  fetch?: typeof fetch;
+}
+
+export class IndexerApiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+  constructor(status: number, body: unknown, message?: string) {
+    super(message ?? `indexer request failed with status ${status}`);
+    this.name = "IndexerApiError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
+const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function buildPath(template: string, params?: Record<string, string | number>): string {
+  return template.replace(/\\{([^}]+)\\}/g, (_match, name: string) => {
+    const value = params?.[name];
+    if (value === undefined) {
+      throw new Error(`missing path parameter: ${name}`);
+    }
+    return encodeURIComponent(String(value));
+  });
+}
+
+function buildQuery(query?: Record<string, string | number | boolean | undefined | null>): string {
+  if (!query) return "";
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null) continue;
+    search.append(key, String(value));
+  }
+  const encoded = search.toString();
+  return encoded ? `?${encoded}` : "";
+}
+
+export interface IndexerClient {
+  request<T = unknown>(op: OperationSpec, options?: RequestOptions): Promise<T>;
+  /** Iterate every page of a paginated endpoint, yielding each item. */
+  paginate<T = unknown>(
+    op: OperationSpec,
+    options?: RequestOptions & { pageParam?: string; limitParam?: string; limit?: number },
+  ): AsyncGenerator<T, void, void>;
+  /** Fetch every page of a paginated endpoint and return the concatenated items. */
+  paginateAll<T = unknown>(
+    op: OperationSpec,
+    options?: RequestOptions & { pageParam?: string; limitParam?: string; limit?: number },
+  ): Promise<T[]>;
+  /** Call an operation by its operationId. */
+  call<T = unknown>(operationId: string, options?: RequestOptions): Promise<T>;
+}
+
+export function createIndexerClient(options: ClientOptions): IndexerClient {
+  const baseUrl = options.baseUrl.replace(/\\/+$/, "");
+  const defaultRetries = options.retries ?? 3;
+  const retryDelayMs = options.retryDelayMs ?? 250;
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+
+  async function request<T = unknown>(op: OperationSpec, opts: RequestOptions = {}): Promise<T> {
+    const url = baseUrl + buildPath(op.path, opts.params) + buildQuery(opts.query);
+    const headers: Record<string, string> = { accept: "application/json", ...options.headers, ...opts.headers };
+    let body: string | undefined;
+    if (opts.body !== undefined) {
+      headers["content-type"] = "application/json";
+      body = JSON.stringify(opts.body);
+    }
+    const retries = opts.retries ?? defaultRetries;
+    let attempt = 0;
+    for (;;) {
+      let response: Response;
+      try {
+        response = await fetchImpl(url, { method: op.method, headers, body, signal: opts.signal });
+      } catch (err) {
+        if (attempt >= retries || (err as { name?: string })?.name === "AbortError") throw err;
+        await sleep(retryDelayMs * 2 ** attempt);
+        attempt += 1;
+        continue;
+      }
+      if (response.ok) {
+        if (response.status === 204) return undefined as T;
+        const text = await response.text();
+        return (text ? JSON.parse(text) : undefined) as T;
+      }
+      const errorBody = await response.text().catch(() => "");
+      if (RETRYABLE_STATUS.has(response.status) && attempt < retries) {
+        await sleep(retryDelayMs * 2 ** attempt);
+        attempt += 1;
+        continue;
+      }
+      let parsed: unknown = errorBody;
+      try {
+        parsed = errorBody ? JSON.parse(errorBody) : undefined;
+      } catch {
+        /* keep raw text */
+      }
+      throw new IndexerApiError(response.status, parsed);
+    }
+  }
+
+  async function* paginate<T = unknown>(
+    op: OperationSpec,
+    opts: RequestOptions & { pageParam?: string; limitParam?: string; limit?: number } = {},
+  ): AsyncGenerator<T, void, void> {
+    const pageParam = opts.pageParam ?? "cursor";
+    const limitParam = opts.limitParam ?? "limit";
+    let cursor: string | number | undefined | null = opts.query?.[pageParam];
+    for (;;) {
+      const query = { ...opts.query, [pageParam]: cursor, [limitParam]: opts.limit ?? opts.query?.[limitParam] };
+      const page = await request<Record<string, unknown>>(op, { ...opts, query });
+      const items = (page?.items ?? page?.data ?? []) as T[];
+      for (const item of items) yield item;
+      const next = (page?.nextCursor ?? page?.next_cursor ?? page?.cursor) as string | number | undefined | null;
+      if (!next || next === cursor || items.length === 0) return;
+      cursor = next;
+    }
+  }
+
+  async function paginateAll<T = unknown>(
+    op: OperationSpec,
+    opts: RequestOptions & { pageParam?: string; limitParam?: string; limit?: number } = {},
+  ): Promise<T[]> {
+    const out: T[] = [];
+    for await (const item of paginate<T>(op, opts)) out.push(item);
+    return out;
+  }
+
+  async function call<T = unknown>(operationId: string, opts?: RequestOptions): Promise<T> {
+    const op = OPERATIONS.find((candidate) => candidate.operationId === operationId);
+    if (!op) throw new Error(`unknown operation: ${operationId}`);
+    return request<T>(op as OperationSpec, opts);
+  }
+
+  return { request, paginate, paginateAll, call };
+}
+"""
+
+
 def render(spec):
     parts = [HEADER]
     parts.extend(emit_schemas(spec))
-    parts.append(
-        "/** One HTTP operation of the indexer API. */\n"
-        "export interface OperationSpec {\n"
-        "  operationId: string;\n"
-        '  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";\n'
-        "  path: string;\n"
-        "  pathParams: [string, string][];\n"
-        "  queryParams: [string, string][];\n"
-        "  responses: Record<string, string>;\n"
-        "}\n"
-    )
+    parts.append(CLIENT_RUNTIME)
     parts.append("export const OPERATIONS = [\n" + "\n".join(emit_operations(spec)) + "\n] as const;\n")
     return "\n".join(parts)
 

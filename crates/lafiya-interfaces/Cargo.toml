@@ -3,12 +3,6 @@ name = "lafiya-interfaces"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
 publish = false
-
-[lib]
-crate-type = ["rlib"]
-doctest = false
-
 [dependencies]
 soroban-sdk = { workspace = true }

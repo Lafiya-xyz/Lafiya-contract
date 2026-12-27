@@ -22,8 +22,13 @@ and distribution) are modelled in the
 [off-chain threat model](threat-model-offchain.md).
 
 Issue links point to [Lafiya-xyz/Lafiya-contract](https://github.com/Lafiya-xyz/Lafiya-contract/issues).
-There is no security traceability registry yet. [#380](https://github.com/Lafiya-xyz/Lafiya-contract/issues/380)
-will map each leaf below to a regression test.
+
+Every threat in §4 carries a stable ID (`TB<n>-<STRIDE>-<n>`), a mitigation
+reference, and the test(s) that enforce it. `scripts/check_threat_traceability.py`
+parses the tables below and fails when a threat has no mitigation reference or
+no enforcing test, so the mapping is checked in CI rather than maintained by
+hand. When you add a threat, add its ID, mitigation and test in the same PR.
+=======
 
 ## 1. Assets
 
@@ -59,47 +64,68 @@ will map each leaf below to a regression test.
 
 ```mermaid
 flowchart LR
-    subgraph Field["TB1: field device (CHW)"]
+    subgraph Field["TB1: wallet / field device (CHW)"]
         CHW["CHW app + attester key"]
+        WAL["wallet (signing, consent token)"]
     end
     subgraph Ops["TB2: operator workstation"]
         CLI["lafiya-cli / scripts + config/networks.toml"]
         MS["multisig signers"]
     end
-    subgraph Relay["TB3: relayer (planned)"]
+    subgraph Relay["TB3: relayer / fee sponsor"]
         R["relayer / fee sponsor"]
     end
     subgraph RPCB["TB4: RPC providers"]
         RPC["Soroban RPC (failover list)"]
     end
-    subgraph Chain["TB5: Stellar ledger"]
+    subgraph Chain["TB5: Stellar ledger (contracts)"]
         MSA["multisig-account"]
         AR["attester-registry"]
         ATT["attestation-registry"]
+        POOL["incentive-pool"]
+        FAC["facility-registry"]
+        MERK["merkle-batch / status-list"]
     end
     subgraph Read["TB6: read side"]
         IDX["indexer / watchdog"]
         WEB["lafiya-web + TS bindings"]
         RESP["responder (QR scan)"]
     end
-    CI["TB7: CI / release pipeline"]
+    subgraph Ver["TB7: verifier"]
+        VER["verifier SDK / offline receipt"]
+    end
+    CI["TB8: CI / release pipeline"]
 
     CHW -- "signed attest(record_hash)" --> R
+    WAL -- "consent token" --> R
     CHW -. "direct submit" .-> RPC
     R --> RPC
     CLI -- "admin txs" --> MS --> RPC
     RPC --> MSA -- "__check_auth" --> AR
     RPC --> ATT -- "is_attester (cross-contract)" --> AR
+    RPC --> ATT -- "facility check" --> FAC
+    RPC --> POOL -- "active attestation" --> ATT
+    RPC --> MERK -- "batch root / status list" --> ATT
     ATT -- "events" --> IDX
     AR -- "events" --> IDX
+    POOL -- "events" --> IDX
+    MERK -- "events" --> IDX
     RPC -- "get_attestation" --> WEB --> RESP
+    RPC -- "get_attestation" --> VER
+    IDX -- "indexed views" --> VER
     CI -- "wasm, bindings, manifest" --> CLI
     CI -- "bindings" --> WEB
+    CI -- "bindings" --> VER
 ```
 
 Every arrow that crosses a TB box is a trust boundary. The only boundary
 enforced **on-chain** is TB5 (Soroban `require_auth` plus `__check_auth`).
-Everything else relies on off-chain controls.
+Everything else relies on off-chain controls. The STRIDE tables in §4 are
+organised by these boundaries: TB1 (wallet/field device), TB2 (operator
+workstation), TB3 (relayer), TB4 (RPC), TB5 (contracts), TB6 (indexer/read
+side) and TB7 (verifier). TB8 (CI/release) is covered in the bindings and
+release pipeline table.
+=======
 
 ## 4. STRIDE per component
 
@@ -134,6 +160,7 @@ Everything else relies on off-chain controls.
 | D | Attestation flood causes rent growth and revocation burden | mitigated (by per-attester rate limit, [`storage-cost.md`](../storage-cost.md#attestation-rate-limiting)) |
 | S/T | Sybil evasion: colluders split activity across many allowlisted keys so no single key trips the per-attester rate limit | open ([#531](https://github.com/Lafiya-xyz/Lafiya-contract/issues/531)); partially mitigated (by cross-key collusion scoring in `lafiya-fraud-scoring`, see §7) |
 | T | Low-and-slow evasion: jittered timing and round-robin record sharing keep per-key volume under thresholds | open ([#531](https://github.com/Lafiya-xyz/Lafiya-contract/issues/531)); partially mitigated (by temporal and sharing-graph features, see §7) |
+| D | One actor fills every dispute slot on a record, blocking other disputes and holding it in `Disputed` (T-153) | mitigated for a single key (by one open dispute per key and record, [ADR-0026](../adr/0026-dispute-slot-griefing.md)); accepted for an actor with five keys, whose disputes an attester or the admin can clear |
 | D | Registry wiring failure makes `attest` trap instead of returning an error | open ([#352](https://github.com/Lafiya-xyz/Lafiya-contract/issues/352)) |
 | D | Admin `pause()` or wide `revoke_attestation` | accepted (ADR-0003: admin trusted); open ([#365](https://github.com/Lafiya-xyz/Lafiya-contract/issues/365), [#364](https://github.com/Lafiya-xyz/Lafiya-contract/issues/364)) |
 | E | Admin transfer to a mistyped address, or a stale pending admin | open ([#330](https://github.com/Lafiya-xyz/Lafiya-contract/issues/330)) |

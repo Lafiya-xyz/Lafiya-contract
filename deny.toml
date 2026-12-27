@@ -1,0 +1,82 @@
+# cargo-deny configuration for the workspace.
+#
+# Enforced in CI by .github/workflows/security-scan.yml (job: supply-chain).
+# See SECURITY.md for the process and how to add/update entries.
+#
+# Run locally with:
+#   cargo deny check
+#   cargo deny check bans licenses advisories sources
+
+[graph]
+# Only the contract crates and their transitive dependencies are in scope for
+# the supply-chain policy. Workspace members that are not contracts (tooling,
+# test harnesses, etc.) are still checked for advisories by default, but the
+# allowlist below is what gates what may end up in contract Wasm.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "wasm32-unknown-unknown",
+]
+all-features = false
+no-default-features = false
+
+[advisories]
+# Fail on any advisory that is not explicitly ignored below.
+version = 2
+yanked = "deny"
+unmaintained = "workspace"
+ignore = [
+    # Add entries here only with a linked issue and an expiry date in the
+    # comment, e.g.:
+    # "RUSTSEC-0000-0000", # <reason> — tracked in #<issue>, review by YYYY-MM-DD
+]
+
+[licenses]
+version = 2
+# Only OSI-approved / permissive licenses are allowed in contract Wasm.
+# Anything else requires an explicit exception with a documented rationale.
+confidence-threshold = 0.93
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+]
+exceptions = [
+    # Per-crate exceptions go here, each with a comment explaining why the
+    # license is acceptable for that crate and who approved it.
+]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
+# Crates that must never appear in the contract dependency graph.
+deny = [
+    # Add entries here as `{ crate = "name", reason = "...", use-instead = "..." }`.
+]
+# Crates that are allowed to appear more than once (with a reason).
+skip = [
+    # { crate = "name", reason = "..." },
+]
+skip-tree = [
+    # { crate = "name", reason = "..." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    # Git dependencies must be pinned to a specific revision and listed here
+    # with a comment explaining why a crates.io release is not used.
+]
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

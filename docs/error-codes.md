@@ -38,6 +38,9 @@ For programmatic decoding, use the generated [`catalog/errors.json`](../catalog/
 | `25` | `BondTokenBalanceMismatch` | A token transfer moved a different amount than requested during deposit, withdraw, or slash. |
 | `26` | `SlashExceedsBond` | The requested slash amount exceeds the attester's current bond. |
 | `27` | `NothingToSweep` | `sweep_slashed` was called while no slashed funds are pending. |
+| `28` | `TierMatrixTooLarge` | The proposed tier matrix exceeds `MAX_TIER_CLASSES` entries. |
+| `29` | `NoPendingTierMatrix` | No tier matrix proposal is pending. |
+| `30` | `TierMatrixTimelocked` | The pending tier matrix is still inside its timelock. |
 
 ## `attestation-registry`
 
@@ -67,18 +70,28 @@ For programmatic decoding, use the generated [`catalog/errors.json`](../catalog/
 | `22` | `InvalidRecordVersion` | The supplied previous hash or version relationship is invalid. |
 | `23` | `BatchTooLarge` | The batch contains more requests than the supported maximum. |
 | `24` | `InvalidCommitmentVersion` | The commitment scheme version does not fit in one byte. |
-| `25` | `InvalidTtlExtension` | `extend_attestation_ttl` was called with an `extend_to` that is not strictly greater than the attestation's current expiry, or that exceeds the maximum TTL horizon. TTL can only be extended, never shortened. |
-| `26` | `QuorumPolicyNotFound` | No quorum policy is configured for the record class of the referenced attestation. |
-| `27` | `InvalidQuorumPolicy` | The quorum policy is invalid (e.g. required attester count is zero or exceeds the supported maximum). |
-| `28` | `DuplicateAttester` | The same attester attempted to co-attest the same record twice; distinct attesters are required to satisfy a quorum. |
-| `29` | `DisputeAlreadyExists` | A dispute is already recorded for this record hash and signer; the existing dispute must be cleared by an attester or admin before a new one can be filed. |
-| `30` | `InvalidDisputeSignature` | The patient dispute signature failed verification against the commitment, or the signature domain separator is invalid (replay protection). |
-| `31` | `DisputeLimitExceeded` | The per-record dispute spam bound has been reached; further disputes are rejected until existing ones are cleared. |
-| `32` | `InvalidStatusListProof` | The supplied status-list inclusion proof does not validate against the signed segment root. |
-| `33` | `StatusListSegmentNotFound` | No status-list segment exists for the requested version or index. |
-| `34` | `InputTooLong` | A `String` or `Bytes` parameter exceeds its documented maximum length (see `docs/storage-cost.md`). |
-| `35` | `InvalidInputCharset` | A `String` parameter contains characters outside its allowed set. |
-| `36` | `EmptyInput` | A `String` or `Bytes` parameter that must be non-empty was supplied empty. |
+| `25` | `TtlNotExtended` | `extend_attestation_ttl` was asked to shorten or not advance the TTL. |
+| `26` | `TtlHorizonExceeded` | The requested TTL horizon exceeds `MAX_TTL_HORIZON`. |
+| `27` | `InvalidDisputeSignature` | The dispute signature was invalid or replayed. |
+| `28` | `DisputeLimitReached` | The per-record dispute bound has been reached. |
+| `29` | `DisputeClearUnauthorized` | The caller is not permitted to clear this dispute. |
+| `30` | `InvalidStatusListSegment` | The supplied status-list segment is malformed or stale. |
+| `31` | `RecordClassLocked` | The record already has attestations, so its class can no longer change. |
+| `32` | `InvalidConsentToken` | The consent token is malformed or valid for longer than seven days. |
+| `33` | `BatchNotFound` | No batch with this root was anchored by the attester. |
+| `34` | `DisputeExpired` | The dispute signature has expired. |
+| `35` | `DisputeNonceUsed` | The dispute nonce was already used by this signer key. |
+| `36` | `LeafIndexOutOfRange` | The leaf index is outside the anchored batch. |
+| `37` | `ConsentTokenReplayed` | The consent token was already used. |
+| `38` | `InvalidCoverage` | The field-coverage bitmap or version is not supported. |
+| `39` | `AttesterTierInsufficient` | The attester's tier does not allow this attestation class. |
+| `40` | `FacilityRegistryNotSet` | A facility was given but no `facility-registry` is configured. |
+| `41` | `FacilityNotAffiliated` | The attester is not effectively affiliated with the facility. |
+| `42` | `ProbationRateLimited` | The attester reached its probation rate cap. |
+| `43` | `SessionNotFound` | The session key is unknown or revoked. |
+| `44` | `SessionExpired` | The session key has expired. |
+| `45` | `SessionScopeMismatch` | The session key may not perform this operation. |
+| `46` | `StatusListRootMismatch` | The status-list root does not commit to the published segments. |
 
 ## `multisig-account`
 
@@ -125,24 +138,26 @@ For programmatic decoding, use the generated [`catalog/errors.json`](../catalog/
 | `22` | `ReconciliationRequired` | The pool's token balance diverged from internal accounting; `claim` is blocked until the admin calls `resolve_drift`. |
 | `23` | `TokenBalanceMismatch` | A token transfer moved a different amount than requested. |
 | `24` | `VestingGrantNotFound` | No vesting grant exists for the supplied grant id. |
-| `26` | `NothingToClaim` | Nothing has vested yet, or the vested amount was already fully claimed (#848). |
-| `27` | `VestingGrantForfeited` | The grant was forfeited (e.g. attester removed for cause) and its unvested remainder can no longer be claimed. |
-| `28` | `InvalidVestingSchedule` | The vesting schedule is invalid: zero total, zero duration, a cliff longer than the duration, or a start in the past. |
-| `30` | `InputTooLong` | A `String` or `Bytes` parameter exceeds its documented maximum length (`MAX_METADATA_BYTES`, see `docs/storage-cost.md`). |
-| `31` | `InvalidInputCharset` | A `String` or `Bytes` parameter contains characters outside printable ASCII. |
-| `33` | `RecipientCannotReceive` | The payout recipient cannot currently receive the pool token (revoked trustline authorization); see `can_receive` (#847). |
-| `34` | `WorkItemHeld` | The payout is held pending dispute resolution over its backing attestation; it resumes once the dispute clears (#849). |
-| `35` | `AttestationNotActive` | The attester has no active (unrevoked, unwithdrawn) attestation for the record hash backing the work item (#849). |
-| `36` | `EpochBudgetExceeded` | The approval would exceed the epoch-budget cap in force for the current epoch (#846). |
+| `25` | `VestingNotStarted` | `claim_vested` was called before the grant's cliff has elapsed; nothing is claimable yet. |
+| `26` | `VestingNothingToClaim` | `claim_vested` was called but the vested amount has already been fully claimed. |
+| `27` | `VestingGrantForfeited` | The grant was forfeited (e.g. attester removed for cause) and can no longer be claimed. |
+| `28` | `InvalidVestingSchedule` | The vesting schedule is invalid: zero total, zero duration, or a cliff longer than the duration. |
+| `29` | `VestingReservedLiability` | The requested withdrawal would drain tokens reserved for unvested or unclaimed vesting grants. |
+| `30` | `InputTooLong` | A `String` or `Bytes` parameter exceeds its documented maximum length (see `docs/storage-cost.md`). |
+| `31` | `InvalidInputCharset` | A `String` parameter contains characters outside its allowed set. |
+| `32` | `EmptyInput` | A `String` or `Bytes` parameter that must be non-empty was supplied empty. |
+
+| `33` | `BatchSizeInvalid` | The batch is empty or larger than `MAX_BATCH_APPROVALS`. |
+| `34` | `DuplicateWorkItemInBatch` | The same work item appears twice in one batch. |
+| `35` | `EpochBudgetExceeded` | The approval would exceed the current epoch budget. |
+| `36` | `NoPendingEpochConfig` | No pending epoch configuration exists. |
 | `37` | `InvalidEpochConfig` | Epoch length or budget is invalid (zero / negative). |
-| `38` | `NoPendingEpochConfig` | No pending epoch configuration exists. |
-| `39` | `DelayNotElapsed` | The admin delay for the pending epoch change has not elapsed. |
-| `40` | `BatchSizeInvalid` | The batch is empty or larger than `MAX_BATCH_APPROVALS`. |
-| `41` | `DuplicateWorkItemInBatch` | The same work item appears twice in one batch. |
-| `42` | `ScheduleEntryNotFound` | No payout-rate entry exists for the requested schedule cell. |
-| `43` | `NoPendingScheduleChange` | No pending payout-rate change exists for the schedule cell. |
-| `44` | `TimelockNotElapsed` | The payout-rate timelock has not elapsed yet. |
-| `45` | `PayoutNotEligible` | The attester is allowlisted but currently ineligible for payouts (probation). |
-| `46` | `TouchTooSoon` | `touch` was called within `TOUCH_MIN_INTERVAL` of the previous call. |
-| `47` | `DependencyError` | A cross-contract dependency trapped or returned an unexpected type. |
-| `48` | `WorkItemAttesterRotated` | The work item was approved for a rotated-away key; re-approve it under the successor key via `reapprove_rotated_work_item` (#675). |
+| `38` | `DelayNotElapsed` | The admin delay for the pending change has not elapsed. |
+| `39` | `ScheduleEntryNotFound` | No schedule entry exists for the (work_type, region_class) pair. |
+| `40` | `TimelockNotElapsed` | The payout-schedule timelock has not elapsed yet. |
+| `41` | `NoPendingScheduleChange` | No pending payout-schedule change exists for the pair. |
+| `42` | `RecipientCannotReceive` | The payout recipient cannot receive tokens right now. |
+| `43` | `SweepLimitInvalid` | `sweep_expired` was called with a zero or oversized limit. |
+| `44` | `PayoutBindingNotPending` | `cancel_payout_address_change` found no pending binding change. |
+| `45` | `NothingToClaim` | `claim_vested` found nothing vested-but-unclaimed. |
+| `46` | `VestingGrantAlreadyForfeited` | `forfeit_vesting_grant` called on an already-forfeited grant. |

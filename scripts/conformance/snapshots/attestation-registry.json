@@ -1280,6 +1280,11 @@
           "location": "topic_list",
           "name": "new",
           "type": "address"
+        },
+        {
+          "location": "data",
+          "name": "interface_version",
+          "type": "u32"
         }
       ],
       "prefix_topics": [

@@ -10,9 +10,16 @@
 //! - each work item pays at most once
 //! - per-attester claimed totals never exceed the cap in force at claim time
 //! - vesting grants vest linearly after their cliff, never pay more than
-//!   `total`, the final claim releases the rounding remainder (#848), and
-//!   reserved liabilities (unclaimed grant amounts) are never drained by
-//!   `withdraw`
+//!   `total`
+//! - outstanding obligations (approved, unclaimed work items plus
+//!   unvested and vested-but-unclaimed grant amounts) never exceed custody
+//!
+//! `withdraw` must leave enough custody to cover every outstanding
+//! obligation, and `check_invariants` is evaluated after every step.
+//!
+//! Shrinking yields a minimal `Vec<Op>`; on failure proptest prints it in
+//! `Debug` form, which is a replayable trace: paste it into
+//! `replay(vec![...])` in a `#[test]`.
 //!
 //! Profiles:
 //! - CI (default): 64 cases.
@@ -147,29 +154,20 @@ struct Model {
 }
 
 impl Model {
-    /// Sum of reserved vesting liabilities across all grants.
-    fn reserved_vesting(&self) -> i128 {
+    /// Sum of unclaimed vesting liabilities across all live grants.
+    fn vesting_obligations(&self) -> i128 {
         self.grants.values().map(GrantModel::reserved).sum()
     }
 
-    /// Sum of approved-but-unclaimed work-item reservations.
-    fn reserved_items(&self) -> i128 {
-        self.items
+    /// Approved, unclaimed work items plus live vesting obligations.
+    fn outstanding_obligations(&self) -> i128 {
+        let work_item_obligations = self
+            .items
             .iter()
-            .filter(|(id, _)| !self.claimed.contains(id))
+            .filter(|(item, _)| !self.claimed.contains(item))
             .map(|(_, (_, amount))| *amount)
-            .sum()
-    }
-
-    fn total_reserved(&self) -> i128 {
-        self.reserved_vesting() + self.reserved_items()
-    }
-
-    /// The contract's payout gate: `paid + amount + reserved_before <=
-    /// deposited`, with `reserved_before` counted before the release that
-    /// the payout itself performs.
-    fn payout_fits(&self, amount: i128) -> bool {
-        self.paid + amount + self.total_reserved() <= self.deposited
+            .sum::<i128>();
+        work_item_obligations + self.vesting_obligations()
     }
 }
 
@@ -248,7 +246,8 @@ impl Model {
                 if a <= 0 {
                     return Err(Error::NonPositiveAmount);
                 }
-                if !self.payout_fits(a) {
+                // Every outstanding obligation must remain covered.
+                if a > self.deposited - self.paid - self.outstanding_obligations() {
                     return Err(Error::InsufficientPoolBalance);
                 }
                 self.paid += a;
@@ -313,9 +312,9 @@ impl Model {
                 if self.suspended[attester as usize] {
                     return Err(Error::AttesterNotAllowlisted);
                 }
-                // Grants are reserved, so the pool must already hold enough
-                // custody to back the new liability.
-                if !self.payout_fits(total) {
+                // The pool must already hold enough unreserved custody to
+                // back the new liability.
+                if total > self.deposited - self.paid - self.outstanding_obligations() {
                     return Err(Error::InsufficientPoolBalance);
                 }
                 let id = self.grants.len() as u8;
@@ -478,6 +477,17 @@ pub fn replay_and_return(ops: Vec<Op>) -> Harness {
             deposited - paid,
             "step {n}: custody balance != deposited - paid"
         );
+        let obligations = m.outstanding_obligations();
+        assert!(
+            obligations <= deposited - paid,
+            "step {n}: outstanding obligations exceed custody"
+        );
+        let report = h.pool.check_invariants();
+        assert!(
+            report.violations.is_empty(),
+            "step {n}: check_invariants reported {:?}",
+            report.violations
+        );
         for i in 0..ITEMS {
             assert_eq!(
                 h.pool.is_work_item_claimed(&item_id(&h.env, i)),
@@ -489,19 +499,8 @@ pub fn replay_and_return(ops: Vec<Op>) -> Harness {
             assert_eq!(h.pool.get_attester_total_claimed(a), m.per_attester[i]);
         }
 
-        // Vesting liabilities are reported by the pool, never exceed
-        // custody, and each grant's claimed total matches the model and
-        // never exceeds its total (#848).
-        let reserved = h.pool.get_reserved_liabilities();
-        assert_eq!(
-            reserved,
-            m.reserved_vesting(),
-            "step {n}: reserved liabilities"
-        );
-        assert!(
-            reserved <= deposited - paid,
-            "step {n}: reserved liabilities exceed custody"
-        );
+        // Vesting invariants: each grant's claimed total matches the model
+        // and never exceeds its total.
         for (id, g) in m.grants.iter() {
             let slot = *id as usize;
             if slot >= grant_ids.len() {

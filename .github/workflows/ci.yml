@@ -49,6 +49,7 @@ jobs:
               - 'rust-toolchain.toml'
               - '.config/nextest.toml'
               - 'docs/specs/verification-model.json'
+              - 'docs/specs/vectors/**'
               - '.github/workflows/ci.yml'
             indexer:
               - 'crates/lafiya-indexer/**'
@@ -174,8 +175,28 @@ jobs:
             lints/target
           key: dylint-${{ hashFiles('lints/Cargo.lock', 'lints/rust-toolchain') }}
       - run: cargo install cargo-dylint dylint-link --locked
+      # Runs the lint crate's unit tests and the UI fixtures under lints/ui
+      # (positive fixtures must emit the lint, negative ones must not).
       - run: cargo test --manifest-path lints/Cargo.toml
       - run: cargo dylint --path lints --all -- --workspace --all-targets
+
+  # Semgrep rules for Soroban anti-patterns (missing require_auth, narrowing
+  # `as` casts, instance() storage key confusion). The rule test suite runs
+  # against .semgrep/soroban.rs fixtures; the scan fails on any new finding
+  # that is not allowlisted inline with a `semgrep-allow` reason comment.
+  semgrep:
+    name: Semgrep (Soroban anti-patterns)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-python
+      - name: Install semgrep
+        run: python -m pip install --upgrade "semgrep>=1.90,<2"
+      - name: Rule tests (positive + negative fixtures)
+        run: semgrep --test --config .semgrep/soroban.yml .semgrep/soroban.rs
+      - name: Scan contracts
+        run: semgrep scan --config .semgrep/soroban.yml --error --metrics=off contracts/
+=======
 
   # The Rust half of these vectors runs with the workspace tests
   # (crates/lafiya-commitment); this job checks the TypeScript and Python
@@ -559,6 +580,8 @@ jobs:
           python3 -m pip install -q pytest && python3 -m pytest -q -o addopts="" scripts/tests/test_check_mainnet_readiness.py scripts/tests/test_resource_headroom.py scripts/tests/test_ttl_keeper.py
       - name: Run the verification-model truth table
         run: python3 scripts/verification_model.py
+      - name: Check precedence vectors match the verification model
+        run: python3 scripts/gen_verification_vectors.py --check
 
   # Fraud-scoring calibration gate. Runs the seeded simulator on the reduced
   # dataset and fails if recall at the fixed FPR operating point drops below
@@ -587,6 +610,30 @@ jobs:
           name: fraud-scoring-report
           path: target/fraud-scoring/report.json
           retention-days: 7
+
+  # Formal verification of the incentive-pool accounting arithmetic (issue
+  # #868). Kani proves no-overflow, non-negativity and conservation properties
+  # for all inputs within the harness bounds; results are summarized in
+  # formal-verification/invariants.md. Kani requires a nightly toolchain, so
+  # this job is allowed to be slow and runs only when Rust paths change.
+  kani:
+    name: Kani (incentive-pool accounting)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Kani
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/model-checking/kani/release/kani-latest-x86_64-unknown-linux-gnu.tar.gz \
+            -o /tmp/kani.tar.gz
+          mkdir -p "$HOME/.kani"
+          tar -xzf /tmp/kani.tar.gz -C "$HOME/.kani"
+          echo "$HOME/.kani/kani-$(ls "$HOME/.kani" | head -1)/bin" >> "$GITHUB_PATH"
+      - name: Run incentive-pool Kani harnesses
+        run: cargo kani -p incentive-pool --locked
 
   # QR physical-robustness harness. Regenerates the seeded degradation corpus
   # and fails if the committed data under docs/specs/ is stale.

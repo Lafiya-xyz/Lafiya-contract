@@ -154,6 +154,30 @@ not implement `Debug`, and log output is redacted before it is emitted.
 - **Residual risk:** a weak passphrase is brute-forceable offline. Operators are
   directed to use a high-entropy passphrase.
 
+### 6.2.1 Encrypted JSON keystore format
+
+`lafiya-cli keys import` creates a versioned JSON keystore when `--out` is supplied;
+`lafiya-cli keys export` creates it from an OS-keyring entry. The format is:
+
+```json
+{
+  "format": "lafiya-keystore",
+  "version": 1,
+  "kdf": "scrypt",
+  "kdf_parameters": { "n": 16384, "r": 8, "p": 1 },
+  "salt": "<64 hex characters>",
+  "cipher": "xchacha20-poly1305",
+  "nonce": "<48 hex characters>",
+  "ciphertext": "<hex>"
+}
+```
+
+Version `1` uses scrypt to derive a 32-byte key and XChaCha20-Poly1305 for
+authenticated encryption. Unknown formats, KDF names, cipher names, or versions
+are rejected. Files are created with owner-only permissions on Unix. Encryption
+does not protect a weak passphrase or a compromised host, and passphrases must
+not be stored in shell history or general-purpose environment variables.
+
 ### 6.3 External signer process (JSON protocol)
 
 - **Threat assumptions:** the signer runs as a separate process (or on a

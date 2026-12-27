@@ -91,11 +91,32 @@ conformance: wasm-contracts
 	python3 scripts/conformance/gen_events_doc.py --check
 	python3 scripts/conformance/gen_catalog.py --check
 	python3 scripts/conformance/check_bindings_drift.py
+	python3 scripts/conformance/check_event_decoders.py
 
 conformance-update: wasm-contracts
 	python3 scripts/conformance/check_snapshot.py --update
 	python3 scripts/conformance/gen_events_doc.py
 	python3 scripts/conformance/gen_catalog.py
+
+# Issue #881: regenerate the OpenAPI document and the TypeScript client, then
+# fail if the committed artifacts differ from what the generator produces.
+INDEXER_CLIENT_DIR ?= packages/indexer-client
+
+indexer-openapi:
+	cargo run --quiet -p $(INDEXER_CRATE) --features openapi -- openapi > $(INDEXER_CLIENT_DIR)/openapi.json
+
+indexer-client:
+	python3 scripts/gen_indexer_client.py --spec $(INDEXER_CLIENT_DIR)/openapi.json --out $(INDEXER_CLIENT_DIR)
+
+indexer-client-drift: indexer-openapi indexer-client
+	git diff --exit-code -- $(INDEXER_CLIENT_DIR)
+
+# Contract test against a live indexer (docker compose) using the generated client.
+test-indexer-client:
+	docker compose -f docker-compose.indexer-client.yml up -d --wait
+	@trap 'docker compose -f docker-compose.indexer-client.yml down -v' EXIT; \
+		npm --prefix $(INDEXER_CLIENT_DIR) run test:contract
+=======
 
 clean:
 	cargo clean

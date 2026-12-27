@@ -3,6 +3,8 @@
  * switch over it exhaustively. Only `"verified"` means the card may be
  * shown as trusted. Order is precedence: when several checks fail, the
  * earliest one here is the verdict (all failures are still in `reasons`).
+ * From `not_found` on, the order is the `precedence` list of
+ * docs/specs/verification-model.json; test/model.test.ts enforces it.
  */
 export const VERDICTS = [
   "invalid_payload",
@@ -10,13 +12,13 @@ export const VERDICTS = [
   "commitment_mismatch",
   "unavailable",
   "archived",
-  "revoked",
   "not_found",
-  "superseded",
+  "revoked",
   "attester_removed",
-  "attester_suspended",
   "facility_untrusted",
   "expired",
+  "attester_suspended",
+  "superseded",
   "disputed",
   "quorum_not_met",
   "verified",

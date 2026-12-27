@@ -109,8 +109,22 @@ impl Salt {
     ///
     /// `bytes` is moved in by value; the caller is responsible for zeroizing
     /// any other copy it still holds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` fails [`validate_salt_entropy`] (all-zero, a single
+    /// repeated byte, or a short repeating pattern). Use
+    /// [`Salt::try_from_bytes`] to handle weak salts without panicking.
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Salt(bytes)
+        Self::try_from_bytes(bytes).expect("salt failed entropy validation")
+    }
+
+    /// Create a salt from a fixed byte array, rejecting weak salts.
+    ///
+    /// See [`validate_salt_entropy`] for the exact rules.
+    pub fn try_from_bytes(bytes: [u8; 32]) -> Result<Self, SaltEntropyError> {
+        validate_salt_entropy(&bytes)?;
+        Ok(Salt(bytes))
     }
 
     /// Get the salt as a byte slice for storage/transmission.
@@ -167,6 +181,85 @@ mod secret_type_guards {
 
     assert_not_impl!(Salt: Clone, Copy, core::fmt::Debug, core::fmt::Display);
 }
+
+/// Minimum number of distinct byte values a salt must contain.
+///
+/// A 32-byte salt with fewer than this many distinct byte values is either
+/// all-zero, a single repeated byte, or a short repeating pattern — all of
+/// which collapse the salt's entropy to a handful of bits and make the
+/// commitment cheap to brute-force. See the "Salt entropy" section of the
+/// crate README for the cost analysis.
+pub const MIN_SALT_DISTINCT_BYTES: usize = 8;
+
+/// Reject salts that carry too little entropy to resist brute force.
+///
+/// A salt is rejected when it is shorter than [`MIN_SALT_DISTINCT_BYTES`]
+/// bytes, when it is all-zero, when it is a single repeated byte, or when it
+/// is a short repeating pattern (e.g. `[0xAB; 32]` or `0..=15` repeated).
+/// The check is a cheap structural filter, not an entropy estimator: a salt
+/// that passes may still be weak if the caller generated it badly, so callers
+/// must draw salts from a CSPRNG.
+pub fn validate_salt_entropy(salt: &[u8]) -> Result<(), SaltEntropyError> {
+    if salt.len() < MIN_SALT_DISTINCT_BYTES {
+        return Err(SaltEntropyError::TooShort { len: salt.len() });
+    }
+    if salt.iter().all(|&b| b == 0) {
+        return Err(SaltEntropyError::AllZero);
+    }
+    if salt.iter().all(|&b| b == salt[0]) {
+        return Err(SaltEntropyError::RepeatedByte { byte: salt[0] });
+    }
+    // Reject any salt whose period is shorter than MIN_SALT_DISTINCT_BYTES:
+    // a repeating pattern of period p has at most p distinct byte values.
+    let mut distinct = [false; 256];
+    let mut count = 0usize;
+    for &b in salt {
+        if !distinct[b as usize] {
+            distinct[b as usize] = true;
+            count += 1;
+        }
+    }
+    if count < MIN_SALT_DISTINCT_BYTES {
+        return Err(SaltEntropyError::LowEntropy { distinct: count });
+    }
+    Ok(())
+}
+
+/// Why a salt was rejected by [`validate_salt_entropy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaltEntropyError {
+    /// The salt is shorter than [`MIN_SALT_DISTINCT_BYTES`] bytes.
+    TooShort { len: usize },
+    /// Every byte of the salt is zero.
+    AllZero,
+    /// Every byte of the salt is the same value.
+    RepeatedByte { byte: u8 },
+    /// The salt contains fewer than [`MIN_SALT_DISTINCT_BYTES`] distinct byte
+    /// values, which is what a short repeating pattern produces.
+    LowEntropy { distinct: usize },
+}
+
+impl fmt::Display for SaltEntropyError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            SaltEntropyError::TooShort { len } => write!(
+                f,
+                "salt must be at least {MIN_SALT_DISTINCT_BYTES} bytes, got {len}"
+            ),
+            SaltEntropyError::AllZero => write!(f, "salt must not be all zero"),
+            SaltEntropyError::RepeatedByte { byte } => {
+                write!(f, "salt must not be a repeated byte (0x{byte:02x})")
+            }
+            SaltEntropyError::LowEntropy { distinct } => write!(
+                f,
+                "salt has only {distinct} distinct byte values, need at least {MIN_SALT_DISTINCT_BYTES}"
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for SaltEntropyError {}
 
 /// Compare two 32-byte commitments in constant time.
 ///

@@ -10,87 +10,93 @@
 //! # Incentive Pool
 //!
 //! Bounded USDC payout/escrow contract for the M2 milestone.
-//! Donors fund the pool, an approver authorizes work items, and
-//! approved allowlisted attesters claim per-item payouts with
-//! per-attestation replay protection.
 //!
-//! Payout integrity rules implemented here:
+//! Donors fund the pool, an approver authorizes work items, and approved
+//! allowlisted attesters claim per-item payouts with per-attestation replay
+//! protection. Token custody is isolated behind [`treasury`], approvals and
+//! sweeps live in [`work_items`], vesting grants in [`vesting`], epoch
+//! budgets in [`epochs`], and roles / accounting / drift in [`admin`]
+//! (issues #850-#853).
 //!
-//! - **Epoch budgets (#846):** a `propose`/`apply` epoch-config change takes
-//!   effect only at the next epoch boundary. The config that governed an
-//!   epoch at its start keeps governing it for the whole epoch, so no
-//!   propose/apply/approve interleaving can exceed the per-epoch cap that was
-//!   in force. `get_epoch_config_effective_at(epoch_start)` exposes the
-//!   governing config for any epoch start.
-//! - **Non-standard SEP-41 tokens (#847):** claims and vesting payouts verify
-//!   the recipient can receive (`can_receive`) before transferring, verify the
-//!   pool's observed balance delta after transferring, and refuse to mark a
-//!   work item claimed unless the transfer succeeded. Clawback-induced
-//!   negative drift blocks claims until `resolve_drift`, which emits
-//!   `ClawbackObserved`.
-//! - **Vesting precision (#848):** vesting uses floored linear shares
-//!   computed by an overflow-safe decomposition valid up to `i128::MAX`
-//!   grants (see `accounting::vested_amount`); the final claim after vesting
-//!   ends releases the exact rounding remainder.
-//! - **Attestation-linked payouts (#849):** approvals derived from an
-//!   attestation record their `record_hash`; `claim` re-checks the
-//!   attester's attestation status and the record's verification state at
-//!   claim time, refusing payouts for revoked/withdrawn attestations and
-//!   holding payouts for disputed records until the dispute clears.
+//! Security-relevant properties:
+//! - payouts are replay-protected per work item and capped per claim,
+//!   per attester and per epoch;
+//! - approvals expire; expired items are returned to the available budget
+//!   by a bounded, resumable `sweep_expired(cursor, limit)`;
+//! - payout-address bindings take effect only after
+//!   [`PAYOUT_ADDRESS_DELAY`] and can be cancelled by the attester before
+//!   they activate;
+//! - vesting grants are reserved liabilities: `withdraw` can never drain
+//!   them;
+//! - fund/claim reconcile observed token balances against internal
+//!   accounting and block payouts while the two disagree.
 
-use lafiya_contract_common::{InvariantReport, InvariantViolation, Ledgers, Seconds};
+use lafiya_contract_common::Seconds;
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, xdr::ToXdr, Address,
-    Bytes, BytesN, Env, Map, Symbol, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, xdr::ToXdr, Address,
+    Bytes, BytesN, Env, Vec,
 };
 
 // Cross-contract client traits are generated from the shared
 // `lafiya-interfaces` crate so that a provider signature change breaks
 // this crate's build instead of surfacing as a runtime host error.
 // See ADR 0002.
-pub use lafiya_interfaces::{
-    AttesterAttestationStatus, AttesterRegistryClient, AttestationRegistryClient, VerificationState,
-};
+pub use lafiya_interfaces::AttesterRegistryClient;
 
 mod accounting;
+mod admin;
+mod epochs;
+mod treasury;
+mod vesting;
+mod work_items;
 
-const SCHEMA_VERSION: u32 = 1;
+pub use treasury::MAX_METADATA_BYTES;
 
-/// Domain separator for work-item id derivation (see `derive_work_item_id`).
+const SCHEMA_VERSION: u32 = 2;
+
+/// Domain separator for work-item id derivation (see `approve_work_items`).
 const WORK_ITEM_DOMAIN: &[u8] = b"LAFIYA-WORK-ITEM-v1";
 
 /// Domain separator for vesting grant id derivation.
 const VESTING_GRANT_DOMAIN: &[u8] = b"LAFIYA-VESTING-GRANT-v1";
 
+/// Number of seconds in one expiry-bucket day (see `sweep_expired`).
+pub const DAY_SECONDS: u64 = 86_400;
+
 /// Maximum number of items accepted by `approve_work_items`.
-///
-/// Each item writes one persistent `WorkItem` entry; the batch additionally
-/// writes the instance entry and one epoch counter (18 writes at cap). Each
-/// item typically reads 4 entries (84 reads at cap with distinct attesters),
-/// under the per-transaction read/write entry limits. See
-/// `budgets/incentive-pool-batch-approval.json` for the footprint analysis.
 pub const MAX_BATCH_APPROVALS: u32 = 16;
 
 /// Base for the index-bearing error returned by `approve_work_items`:
 /// `BATCH_ERROR_BASE + index * 100 + inner_error_code`.
 pub const BATCH_ERROR_BASE: u32 = 10_000;
 
+/// Maximum number of items one `sweep_expired` call may sweep (#851).
+pub const MAX_SWEEP_LIMIT: u32 = 64;
+
 /// Delay before a newly designated payout address takes effect (48 hours).
-/// Gives an attester time to notice and suspend a takeover of their key.
+/// Gives an attester time to notice and cancel a takeover of their key.
 pub const PAYOUT_ADDRESS_DELAY: Seconds = Seconds::from_hours(48);
 
 /// Delay before a proposed epoch-budget change can be applied (48 hours).
 pub const EPOCH_CONFIG_DELAY: Seconds = Seconds::from_hours(48);
 
-/// Timelock applied to payout-rate changes (2 days), in ledger seconds.
-pub const SCHEDULE_TIMELOCK_SECS: u64 = 2 * 24 * 60 * 60;
+/// Default minimum notice before a proposed payout-rate change takes effect
+/// (48 hours). Overridable via `set_payout_rate_limits`.
+pub const DEFAULT_MIN_NOTICE_SECS: Seconds = Seconds::from_hours(48);
 
-/// Maximum length in bytes of the optional approval metadata blob (#681).
-pub const MAX_METADATA_BYTES: u32 = 1_024;
+/// Default maximum absolute change of a payout rate, in basis points
+/// (10% = 1_000 bps). Overridable via `set_payout_rate_limits`.
+pub const DEFAULT_MAX_RATE_DELTA_BPS: u32 = 1_000;
 
-/// Instance storage TTL policy: threshold 30 days, extend to 90 days.
-/// Expressed in ledgers via the close-time assumption in
-/// `lafiya_contract_common::time` (docs/architecture/storage-versioning.md).
+/// Basis-point denominator (100%).
+const BPS_DENOMINATOR: i128 = 10_000;
+
+/// Instance storage TTL policy:
+/// - Threshold: 30 days
+/// - Extend to: 90 days
+///
+/// Expressed in ledgers via the declared close-time assumption in
+/// `lafiya_contract_common::time` (see docs/architecture/storage-versioning.md).
 const INSTANCE_BUMP_AMOUNT: Ledgers = Ledgers::covering(Seconds::from_days(90));
 const INSTANCE_LIFETIME_THRESHOLD: Ledgers = Ledgers::covering(Seconds::from_days(30));
 
@@ -106,9 +112,7 @@ pub const DEFAULT_APPROVAL_TTL_SECS: Seconds = Seconds::from_days(90);
 /// Default upper bound on any approval lifetime: 365 days.
 pub const DEFAULT_MAX_APPROVAL_TTL_SECS: Seconds = Seconds::from_days(365);
 
-/// Minimum interval between permissionless `touch()` calls. Bounds the
-/// griefing surface: a caller cannot force an extension more often than
-/// this, and extensions are paid by the caller anyway.
+/// Minimum interval between permissionless `touch()` calls.
 pub const TOUCH_MIN_INTERVAL: Seconds = Seconds::from_hours(1);
 
 /// Storage keys for the incentive pool.
@@ -119,9 +123,8 @@ pub const TOUCH_MIN_INTERVAL: Seconds = Seconds::from_hours(1);
 /// data written by earlier versions.
 #[contracttype]
 #[derive(Clone)]
-enum DataKey {
-    /// The address authorized to manage pool funds, set configuration,
-    /// and upgrade the contract.
+pub enum DataKey {
+    /// The address authorized to manage pool funds and configuration.
     Admin,
     /// Pending admin address for two-step admin transfer.
     PendingAdmin,
@@ -133,80 +136,38 @@ enum DataKey {
     SchemaVersion,
     /// The USDC (or other soroban-token) contract address held by this pool.
     Token,
-    /// The deployed `attester-registry` contract consulted on every `claim`.
+    /// The deployed `attester-registry` consulted on every `claim`.
     AttesterRegistry,
     /// Cumulative amount deposited into the pool (i128).
     TotalDeposited,
-    /// Cumulative amount paid out from the pool (i128).
+    /// Cumulative amount paid out or withdrawn from the pool (i128).
     TotalPaid,
     /// Per-claim payout cap. Default: `i128::MAX` (uncapped).
     MaxPerClaim,
     /// Per-attester cumulative claim cap. Default: `i128::MAX` (uncapped).
     MaxPerAttester,
-    /// Work-item info: stores the approved attester, payout amount,
-    /// and approval timestamp. Absent key means the item is not approved.
+    /// Work-item record (`WorkItem`). Absent key means not approved.
     WorkItem(BytesN<32>),
     /// Whether a work item has been claimed. Absent means not yet claimed.
     WorkItemClaimed(BytesN<32>),
     /// Cumulative amount paid to a given attester across all claims.
     AttesterTotalClaimed(Address),
-    /// The deployed `attestation-registry` consulted on approvals and claims.
-    AttestationRegistry,
     /// Payout recipient binding for an attester (`PayoutBinding`).
     PayoutBinding(Address),
     /// Active epoch budget configuration (`EpochConfig`).
     EpochConfig,
     /// Proposed epoch budget configuration awaiting its delay.
     PendingEpochConfig,
-    /// Amount approved in the epoch starting at the given timestamp.
-    EpochApproved(u64),
+    /// Total `payout_amount` approved in the current epoch (i128).
+    EpochApproved,
     /// A vesting grant (`VestingGrant`), keyed by grant id.
     VestingGrant(BytesN<32>),
-    /// Legacy per-grant claimed counter. Superseded by `VestingGrant.claimed`;
-    /// retained for storage-index compatibility.
-    VestingClaimed(BytesN<32>),
     /// Monotonic counter used to derive vesting grant ids.
     VestingGrantCount,
-    // ── Variants appended after the original layout. Order is frozen. ──
-    /// Whether a custody drift has been detected and claims are blocked.
-    DriftDetected,
-    /// Current payout-schedule version (u32).
-    ScheduleVersion,
-    /// Highest payout-schedule version ever applied (u32).
-    ScheduleVersionHighWater,
-    /// Pending (timelocked) payout-rate change for a schedule cell.
-    PendingPayoutRate(u32, u32),
-    /// Active payout-rate entry for a schedule cell.
-    PayoutRate(u32, u32),
-    /// Schedule version a specific work item was priced at.
-    WorkItemScheduleVersion(BytesN<32>),
-    /// Total reserved for unclaimed work items and vesting grants (i128).
-    TotalReserved,
-    /// Reserved amount backing live vesting grants only (i128).
-    VestingReserved,
-    /// Reserved amount backing approved, unclaimed work items only (i128).
-    ItemReserved,
-    /// Tombstone marking a cancelled work item.
-    WorkItemCancelled(BytesN<32>),
-    /// Tombstone marking a swept (expired, released) work item.
-    WorkItemSwept(BytesN<32>),
-    /// Current-shape work item record (`WorkItem`).
-    WorkItemV2(BytesN<32>),
-    /// Attestation record hash backing an approved work item (#849).
-    WorkItemRecordHash(BytesN<32>),
-    /// Whether a work item payout is held pending dispute resolution (#849).
-    WorkItemHeld(BytesN<32>),
-    /// Ledger timestamp of the last permissionless `touch()`.
-    LastTouch,
-    /// Default approval TTL override (u64 seconds).
-    DefaultApprovalTtl,
-    /// Maximum approval TTL override (u64 seconds).
-    MaxApprovalTtl,
-    /// Superseded epoch config, still governing epochs that started before
-    /// `EpochConfigBoundary` (#846).
-    EpochConfigPrev,
-    /// First epoch boundary (u64) at which the active epoch config governs.
-    EpochConfigBoundary,
+    /// Minimum notice (seconds) before a proposed payout-rate change applies.
+    MinNoticeSecs,
+    /// Maximum absolute payout-rate delta, in basis points.
+    MaxRateDeltaBps,
 }
 
 /// One entry of an `approve_work_items` batch.
@@ -219,7 +180,7 @@ pub struct ApprovalInput {
 }
 
 /// Payout recipient for an attester. `pending` replaces `current` once
-/// `effective_at` has passed.
+/// `effective_at` has passed (#850).
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PayoutBinding {
@@ -264,16 +225,6 @@ pub struct WorkItem {
     pub expires_at: u64,
 }
 
-/// Pre-expiry work-item shape, still stored under `DataKey::WorkItem` for
-/// items approved before the upgrade. Read-only.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct LegacyWorkItem {
-    attester: Address,
-    payout_amount: i128,
-    approved_at: u64,
-}
-
 /// Result of `reconcile`: internal accounting versus custody.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -286,7 +237,7 @@ pub struct Reconciliation {
     pub drift: i128,
 }
 
-/// A payout-rate schedule entry for (`work_type`, `region_class`).
+/// Active payout-schedule entry for (`work_type`, `region_class`).
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PayoutRate {
@@ -294,7 +245,7 @@ pub struct PayoutRate {
     pub version: u32,
 }
 
-/// A timelocked payout-rate change for a schedule cell.
+/// A timelocked payout-schedule change.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingPayoutRate {
@@ -305,14 +256,10 @@ pub struct PendingPayoutRate {
 /// A CHW retention bonus that vests linearly after a cliff.
 ///
 /// `total` is reserved in the pool from creation until it is either claimed
-/// or forfeited. The vested amount at time `t` is:
-/// - `0` while `t < start + cliff`
-/// - `total * (t - start - cliff) / duration` afterwards, capped at `total`
-///
-/// Integer division floors, so the contract never over-pays; the final
-/// claim after `start + cliff + duration` releases any rounding remainder
-/// exactly (see `accounting::vested_amount` for the overflow-safe math and
-/// the documented maximum grant size of `i128::MAX`).
+/// or forfeited. The vested amount at time `t` is `0` while
+/// `t < start + cliff`, then `total * (t - start - cliff) / duration`,
+/// capped at `total`. Integer division floors, so the contract never
+/// over-pays; the final claim releases any rounding remainder.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VestingGrant {
@@ -330,7 +277,7 @@ pub struct VestingGrant {
     /// Cumulative amount already paid out.
     pub claimed: i128,
     /// Set when the grant was forfeited; the unvested remainder returned
-    /// to the pool. A forfeited grant can never be claimed again.
+    /// to the pool. A forfeited grant's vested remainder stays claimable.
     pub forfeited_at: Option<u64>,
 }
 
@@ -407,6 +354,40 @@ pub struct WorkItemApproved {
 
 #[contractevent]
 #[derive(Clone, Debug)]
+pub struct WorkItemSwept {
+    #[topic]
+    pub work_item_id: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PayoutClaimed {
+    #[topic]
+    pub work_item_id: BytesN<32>,
+    #[topic]
+    pub attester: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PayoutAddressScheduled {
+    #[topic]
+    pub attester: Address,
+    #[topic]
+    pub recipient: Address,
+    pub effective_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PayoutAddressCancelled {
+    #[topic]
+    pub attester: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
 pub struct PayoutRateProposed {
     #[topic]
     pub work_type: u32,
@@ -429,29 +410,9 @@ pub struct PayoutRateApplied {
 
 #[contractevent]
 #[derive(Clone, Debug)]
-pub struct PayoutClaimed {
+pub struct AttesterRegistryRepointed {
     #[topic]
-    pub work_item_id: BytesN<32>,
-    #[topic]
-    pub attester: Address,
-    pub recipient: Address,
-    pub amount: i128,
-}
-
-#[contractevent]
-#[derive(Clone, Debug)]
-pub struct PayoutAddressScheduled {
-    #[topic]
-    pub attester: Address,
-    pub recipient: Address,
-    pub effective_at: u64,
-}
-
-#[contractevent]
-#[derive(Clone, Debug)]
-pub struct AttestationRegistryRepointed {
-    #[topic]
-    pub previous: Option<Address>,
+    pub previous: Address,
     #[topic]
     pub new: Address,
 }
@@ -471,17 +432,6 @@ pub struct EpochConfigApplied {
     pub epoch_length: u64,
     pub epoch_budget: i128,
     pub rollover: bool,
-    /// First epoch boundary at which the applied config governs (#846).
-    pub effective_from: u64,
-}
-
-#[contractevent]
-#[derive(Clone, Debug)]
-pub struct AttesterRegistryRepointed {
-    #[topic]
-    pub previous: Address,
-    #[topic]
-    pub new: Address,
 }
 
 #[contractevent]
@@ -504,7 +454,6 @@ pub struct VestingClaimed {
     pub grant_id: BytesN<32>,
     #[topic]
     pub attester: Address,
-    pub recipient: Address,
     pub amount: i128,
 }
 
@@ -555,8 +504,26 @@ pub struct Unpaused {
     pub by: Address,
 }
 
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct BalanceMismatch {
+    pub expected: i128,
+    pub observed: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct DriftResolved {
+    #[topic]
+    pub by: Address,
+    pub drift: i128,
+}
+
 // ──────────────────────────── Errors ────────────────────────────
 
+/// Codes 1-32 are the documented stable error surface (docs/error-codes.md);
+/// 33 onward are appended additions, also documented there and in the
+/// generated bindings catalog.
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -567,8 +534,8 @@ pub enum Error {
     AlreadyInitialized = 2,
     /// No admin transfer is pending.
     NoPendingTransfer = 3,
-    /// The contract is paused; state-changing calls are rejected until
-    /// an admin calls `unpause`.
+    /// The contract is paused; state-changing calls are rejected until an
+    /// admin calls `unpause`.
     ContractPaused = 4,
     /// The configured attester-registry address is invalid or unreachable.
     InvalidRegistryWiring = 5,
@@ -596,7 +563,7 @@ pub enum Error {
     ArithmeticOverflow = 16,
     /// The work item's approval has expired; it can only be swept.
     WorkItemExpired = 17,
-    /// `sweep_expired` was called on a work item that has not expired yet.
+    /// `sweep_expired` touched a work item that has not expired yet.
     WorkItemNotExpired = 18,
     /// The work item was cancelled; it cannot be claimed or re-approved.
     WorkItemCancelled = 19,
@@ -604,73 +571,59 @@ pub enum Error {
     InvalidApprovalTtl = 20,
     /// The caller is neither the approver nor the admin.
     Unauthorized = 21,
-    /// The pool's token balance diverged from internal accounting; claims
-    /// are blocked until the admin calls `resolve_drift`.
+    /// Accounting and custody diverged; `claim` is blocked until
+    /// the admin calls `resolve_drift`.
     ReconciliationRequired = 22,
     /// A token transfer moved a different amount than requested.
     TokenBalanceMismatch = 23,
+    /// No vesting grant exists for the supplied grant id.
+    VestingGrantNotFound = 24,
+    /// `claim_vested` ran before the grant's cliff elapsed.
+    VestingNotStarted = 25,
+    /// `claim_vested` found nothing vested-but-unclaimed.
+    VestingNothingToClaim = 26,
+    /// The grant was forfeited; only its vested remainder stays claimable.
+    VestingGrantForfeited = 27,
+    /// Zero total, zero duration, or a cliff longer than the duration.
+    InvalidVestingSchedule = 28,
+    /// The withdrawal would drain tokens reserved for vesting grants.
+    VestingReservedLiability = 29,
+    /// A bounded input exceeded its documented maximum length.
+    InputTooLong = 30,
+    /// A bounded input contains characters outside its allowed set.
+    InvalidInputCharset = 31,
+    /// A bounded input that must be non-empty was supplied empty.
+    EmptyInput = 32,
+    /// The batch is empty or larger than `MAX_BATCH_APPROVALS`.
+    BatchSizeInvalid = 33,
+    /// The same work item appears twice in one batch.
+    DuplicateWorkItemInBatch = 34,
+    /// The approval would exceed the current epoch budget.
+    EpochBudgetExceeded = 35,
+    /// No pending epoch configuration exists.
+    NoPendingEpochConfig = 36,
+    /// Epoch length or budget is invalid (zero / negative).
+    InvalidEpochConfig = 23,
     /// The vesting grant does not exist.
     VestingGrantNotFound = 24,
     /// The vesting grant has already been forfeited.
     VestingGrantForfeited = 27,
     /// Nothing has vested yet, or the vested amount was already claimed.
-    NothingToClaim = 26,
-    /// The vesting schedule is invalid (zero duration, a cliff longer than
-    /// the duration, or a start in the past).
-    InvalidVestingSchedule = 28,
-    /// The attester has no active (unrevoked, unwithdrawn) attestation for
-    /// the record hash backing the work item.
-    AttestationNotActive = 35,
-    /// The approval would exceed the epoch-budget cap in force.
-    EpochBudgetExceeded = 36,
-    /// Epoch length or budget is invalid (zero / negative).
-    InvalidEpochConfig = 37,
-    /// No pending epoch configuration exists.
-    NoPendingEpochConfig = 38,
-    /// The admin delay for the pending change has not elapsed.
-    DelayNotElapsed = 39,
-    /// The batch is empty or larger than `MAX_BATCH_APPROVALS`.
-    BatchSizeInvalid = 40,
-    /// The same work item appears twice in one batch.
-    DuplicateWorkItemInBatch = 41,
-    /// No payout-rate entry exists for the requested schedule cell.
-    ScheduleEntryNotFound = 42,
-    /// No pending payout-rate change exists for the schedule cell.
-    NoPendingScheduleChange = 43,
-    /// The payout-rate timelock has not elapsed yet.
-    TimelockNotElapsed = 44,
-    /// The attester is allowlisted but currently ineligible for payouts
-    /// (probation).
-    PayoutNotEligible = 45,
-    /// `touch` was called within `TOUCH_MIN_INTERVAL` of the previous call.
-    TouchTooSoon = 46,
-    /// A cross-contract dependency trapped or returned an unexpected type.
-    DependencyError = 47,
-    /// The work item was approved for an attester key that has since been
-    /// rotated away; re-approve it under the successor key via
-    /// `reapprove_rotated_work_item`.
-    WorkItemAttesterRotated = 48,
-    /// The payout recipient cannot currently receive the pool token
-    /// (revoked trustline authorization) (#847).
-    RecipientCannotReceive = 33,
-    /// The payout is held pending dispute resolution over its backing
-    /// attestation (#849).
-    WorkItemHeld = 34,
-    /// An input exceeded its documented maximum length (#681).
-    InputTooLong = 30,
-    /// An input contained characters outside its permitted charset (#681).
-    InvalidInputCharset = 31,
+    NothingToClaim = 27,
+    /// The proposed payout rate differs from the current rate by more than
+    /// the configured `max_rate_delta_bps`.
+    RateDeltaExceeded = 28,
+    /// The payout-rate notice/delta configuration is invalid.
+    InvalidRateLimits = 29,
 }
 
 // ──────────────────────────── Contract ────────────────────────────
 
 /// Version of the public contract interface (functions, errors, types).
-/// Bumped for the epoch-boundary views, the attestation-linked claim gate,
-/// the SEP-41 claim hardening and the vesting API rename.
 pub const INTERFACE_VERSION: u32 = 2;
 
 // Source-provenance metadata (SEP-46 `contractmetav0`); policy in
-// docs/stability-policy.md, enforced by scripts/check_wasm_meta.py.
+// docs/stability-policy.md.
 soroban_sdk::contractmeta!(
     key = "source_repo",
     val = "github:Lafiya-xyz/Lafiya-contract"
@@ -686,11 +639,8 @@ pub struct IncentivePool;
 
 #[contractimpl]
 impl IncentivePool {
-    /// Initialize the pool. Sets the admin, approver, token contract,
-    /// attester-registry contract, and default caps. Can only be called once.
-    ///
-    /// The caller must authorize as `admin`. Best-effort interface checks are
-    /// performed against both `attester_registry` and `token`.
+    /// Initialize the pool: admin, approver, token contract,
+    /// attester-registry contract and payout caps. Callable once.
     pub fn initialize(
         env: Env,
         admin: Address,
@@ -705,21 +655,13 @@ impl IncentivePool {
         }
         admin.require_auth();
 
-        // Best-effort sanity check: verify attester_registry implements
-        // the is_attester interface.
         let registry = AttesterRegistryClient::new(&env, &attester_registry);
         let throwaway = env.current_contract_address();
         if registry.try_is_attester(&throwaway).is_err() {
             return Err(Error::InvalidRegistryWiring);
         }
 
-        // Best-effort sanity check: verify token implements the token
-        // interface by calling balance with the contract address.
-        let token_client = token::Client::new(&env, &token);
-        let self_addr = env.current_contract_address();
-        if token_client.try_balance(&self_addr).is_err() {
-            return Err(Error::InvalidToken);
-        }
+        treasury::probe_token(&env, &token)?;
 
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Approver, &approver);
@@ -739,16 +681,16 @@ impl IncentivePool {
         env.storage().persistent().set(&DataKey::TotalPaid, &0_i128);
         env.storage()
             .persistent()
-            .set(&DataKey::TotalReserved, &0_i128);
-        env.storage()
-            .persistent()
-            .set(&DataKey::VestingReserved, &0_i128);
-        env.storage()
-            .persistent()
-            .set(&DataKey::ItemReserved, &0_i128);
+            .set(&DataKey::ReservedVesting, &0_i128);
         env.storage()
             .instance()
             .set(&DataKey::SchemaVersion, &SCHEMA_VERSION);
+        env.storage()
+            .instance()
+            .set(&DataKey::DefaultApprovalTtl, &DEFAULT_APPROVAL_TTL_SECS.get());
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxApprovalTtl, &DEFAULT_MAX_APPROVAL_TTL_SECS.get());
 
         Initialized { admin }.publish(&env);
         Ok(())
@@ -758,104 +700,83 @@ impl IncentivePool {
 
     /// Return the current admin address.
     pub fn get_admin(env: Env) -> Result<Address, Error> {
-        Self::admin(&env)
+        admin::admin(&env)
     }
 
     /// Return the current approver address.
     pub fn get_approver(env: Env) -> Result<Address, Error> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Approver)
-            .ok_or(Error::NotInitialized)
+        admin::approver(&env)
     }
 
     /// Return the configured token contract address.
     pub fn get_token(env: Env) -> Result<Address, Error> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Token)
-            .ok_or(Error::NotInitialized)
+        treasury::token(&env)
     }
 
     /// Return the configured attester-registry contract address.
     pub fn get_attester_registry(env: Env) -> Result<Address, Error> {
-        Self::attester_registry(&env)
+        admin::attester_registry(&env)
     }
 
     /// Return the per-claim payout cap.
-    pub fn get_max_per_claim(env: Env) -> i128 {
-        env.storage()
+    pub fn get_max_per_claim(env: Env) -> Result<i128, Error> {
+        admin::require_initialized(&env)?;
+        Ok(env
+            .storage()
             .instance()
             .get(&DataKey::MaxPerClaim)
             .unwrap_or(i128::MAX)
     }
 
     /// Return the per-attester cumulative claim cap.
-    pub fn get_max_per_attester(env: Env) -> i128 {
-        Self::max_per_attester(&env)
+    pub fn get_max_per_attester(env: Env) -> Result<i128, Error> {
+        admin::require_initialized(&env)?;
+        Ok(env
+            .storage()
+            .persistent()
+            .get(&DataKey::MaxPerAttester)
+            .unwrap_or(i128::MAX))
     }
 
     /// Return the cumulative amount deposited into the pool.
-    pub fn get_total_deposited(env: Env) -> i128 {
-        Self::total_deposited(&env)
+    pub fn get_total_deposited(env: Env) -> Result<i128, Error> {
+        admin::require_initialized(&env)?;
+        Ok(admin::total_deposited(&env))
     }
 
-    /// Return the cumulative amount paid out from the pool.
-    pub fn get_total_paid(env: Env) -> i128 {
-        Self::total_paid(&env)
+    /// Return the cumulative amount paid out or withdrawn from the pool.
+    pub fn get_total_paid(env: Env) -> Result<i128, Error> {
+        admin::require_initialized(&env)?;
+        Ok(admin::total_paid(&env))
     }
 
-    /// Return the total reserved for unclaimed work items and live vesting
-    /// grants.
-    pub fn get_total_reserved(env: Env) -> i128 {
-        Self::total_reserved(&env)
-    }
-
-    /// Return the reserved amount backing live vesting grants only.
-    pub fn get_reserved_vesting(env: Env) -> i128 {
-        Self::vesting_reserved(&env)
-    }
-
-    /// Alias of [`Self::get_reserved_vesting`], used by the stateful and
-    /// fuzz property harnesses.
-    pub fn get_total_vesting_reserved(env: Env) -> i128 {
-        Self::vesting_reserved(&env)
-    }
-
-    /// Alias of [`Self::get_reserved_vesting`]: the pool's reserved payout
-    /// liabilities (unvested and vested-but-unclaimed grant amounts).
-    pub fn get_reserved_liabilities(env: Env) -> i128 {
-        Self::vesting_reserved(&env)
+    /// Whether the contract is paused.
+    pub fn is_paused(env: Env) -> bool {
+        admin::is_paused(&env)
     }
 
     /// Whether a work item has been approved.
     pub fn is_work_item_approved(env: Env, work_item_id: BytesN<32>) -> bool {
-        Self::has_work_item(&env, &work_item_id)
+        work_items::has(&env, &work_item_id)
     }
 
     /// Whether a work item has been claimed.
     pub fn is_work_item_claimed(env: Env, work_item_id: BytesN<32>) -> bool {
-        Self::is_claimed(&env, &work_item_id)
-    }
-
-    /// Whether a work item's payout is currently held pending dispute
-    /// resolution (#849).
-    pub fn is_work_item_held(env: Env, work_item_id: BytesN<32>) -> bool {
-        Self::is_held(&env, &work_item_id)
-    }
-
-    /// The attestation record hash backing a work item, when the item was
-    /// approved through the attestation-linked path (#849).
-    pub fn get_work_item_record_hash(env: Env, work_item_id: BytesN<32>) -> Option<BytesN<32>> {
         env.storage()
             .persistent()
-            .get(&DataKey::WorkItemRecordHash(work_item_id))
+            .has(&DataKey::WorkItemClaimed(work_item_id))
     }
 
-    /// Return the work item details, if approved. Legacy items report
-    /// `expires_at = approved_at + DEFAULT_APPROVAL_TTL_SECS`.
+    /// Return the work item details, if approved.
     pub fn get_work_item(env: Env, work_item_id: BytesN<32>) -> Option<WorkItem> {
-        Self::load_work_item(&env, &work_item_id).ok()
+        work_items::get(&env, &work_item_id)
+    }
+
+    /// Return the bounded metadata attached to a work item, if any.
+    pub fn get_work_item_metadata(env: Env, work_item_id: BytesN<32>) -> Option<Bytes> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::WorkItemMetadata(work_item_id))
     }
 
     /// Return the cumulative amount claimed by an attester.
@@ -870,237 +791,63 @@ impl IncentivePool {
 
     /// Propose a new admin address. Requires admin auth.
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
-        let current_admin = Self::admin(&env)?;
-        current_admin.require_auth();
-        env.storage()
-            .instance()
-            .set(&DataKey::PendingAdmin, &new_admin);
-        Ok(())
+        admin::propose_admin(&env, new_admin)
     }
 
     /// Accept the proposed admin transfer. Requires pending-admin auth.
     pub fn accept_admin(env: Env) -> Result<(), Error> {
-        let previous_admin = Self::admin(&env)?;
-        let pending_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::PendingAdmin)
-            .ok_or(Error::NoPendingTransfer)?;
-
-        pending_admin.require_auth();
-
-        env.storage()
-            .instance()
-            .set(&DataKey::Admin, &pending_admin);
-        env.storage().instance().remove(&DataKey::PendingAdmin);
-
-        AdminTransferred {
-            previous_admin,
-            new_admin: pending_admin,
-        }
-        .publish(&env);
-
-        Ok(())
+        admin::accept_admin(&env)
     }
 
-    // ── Admin: approver management ──
+    // ── Admin: configuration ──
 
-    /// Set the approver address authorized to approve work items.
-    /// Requires admin auth.
+    /// Set the approver address. Requires admin auth.
     pub fn set_approver(env: Env, new_approver: Address) -> Result<(), Error> {
-        Self::admin(&env)?.require_auth();
-        env.storage()
-            .instance()
-            .set(&DataKey::Approver, &new_approver);
-        Ok(())
+        admin::set_approver(&env, new_approver)
     }
-
-    // ── Admin: registry repointing ──
 
     /// Change the attester-registry contract. Requires admin auth.
     pub fn set_attester_registry(env: Env, new_registry: Address) -> Result<(), Error> {
-        let admin = Self::admin(&env)?;
-        admin.require_auth();
-
-        let previous = Self::attester_registry(&env)?;
-
-        env.storage()
-            .instance()
-            .set(&DataKey::AttesterRegistry, &new_registry);
-
-        AttesterRegistryRepointed {
-            previous,
-            new: new_registry,
-        }
-        .publish(&env);
-
-        Ok(())
+        admin::set_attester_registry(&env, new_registry)
     }
-
-    /// Set or repoint the attestation-registry used as proof of work (#849).
-    /// Requires admin auth. Passing `None` decouples the pool from the
-    /// attestation registry; approvals and claims then skip the attestation
-    /// gate.
-    pub fn set_attestation_registry(env: Env, new_registry: Option<Address>) -> Result<(), Error> {
-        Self::admin(&env)?.require_auth();
-        if let Some(registry) = new_registry.clone() {
-            if registry == env.current_contract_address() {
-                return Err(Error::InvalidRegistryWiring);
-            }
-        }
-        let previous: Option<Address> = env.storage().instance().get(&DataKey::AttestationRegistry);
-        match new_registry.clone() {
-            Some(registry) => env
-                .storage()
-                .instance()
-                .set(&DataKey::AttestationRegistry, &registry),
-            None => env
-                .storage()
-                .instance()
-                .remove(&DataKey::AttestationRegistry),
-        }
-        AttestationRegistryRepointed {
-            previous,
-            new: new_registry.unwrap_or_else(|| env.current_contract_address()),
-        }
-        .publish(&env);
-        Ok(())
-    }
-
-    /// The configured attestation-registry, if the pool is attestation-linked.
-    pub fn get_attestation_registry(env: Env) -> Option<Address> {
-        env.storage().instance().get(&DataKey::AttestationRegistry)
-    }
-
-    // ── Admin: cap configuration ──
 
     /// Set the per-claim payout cap. Requires admin auth.
     pub fn set_max_per_claim(env: Env, max: i128) -> Result<(), Error> {
-        Self::admin(&env)?.require_auth();
-        env.storage().instance().set(&DataKey::MaxPerClaim, &max);
-        Ok(())
+        admin::set_max_per_claim(&env, max)
     }
 
     /// Set the per-attester cumulative claim cap. Requires admin auth.
-    /// Stored persistently so `claim` never reads the shared instance entry.
     pub fn set_max_per_attester(env: Env, max: i128) -> Result<(), Error> {
-        Self::admin(&env)?.require_auth();
-        env.storage()
-            .persistent()
-            .set(&DataKey::MaxPerAttester, &max);
-        Self::bump_persistent(&env, &DataKey::MaxPerAttester);
-        Ok(())
+        admin::set_max_per_attester(&env, max)
     }
 
-    // ── Admin: fund / withdraw ──
+    /// Set the default and maximum approval TTL in seconds. Requires admin
+    /// auth; applies to new approvals only.
+    pub fn set_approval_ttl(env: Env, default_ttl: u64, max_ttl: u64) -> Result<(), Error> {
+        work_items::set_approval_ttl(&env, default_ttl, max_ttl)
+    }
 
-    /// Deposit `amount` tokens from the caller into the pool.
-    /// Requires admin auth.
-    ///
-    /// Only the observed change in the pool's token balance is credited, so
-    /// fee-on-transfer tokens cannot inflate `TotalDeposited`. If the
-    /// observed delta differs from `amount`, a `BalanceMismatch` event is
-    /// emitted and `claim` is blocked until the admin calls `resolve_drift`.
+    /// Return `(default_ttl_secs, max_ttl_secs)` for approvals.
+    pub fn get_approval_ttl(env: Env) -> (u64, u64) {
+        work_items::approval_ttl(&env)
+    }
+
+    // ── Admin: fund / withdraw / reconciliation ──
+
+    /// Deposit `amount` tokens from the admin into the pool.
     pub fn fund(env: Env, amount: i128) -> Result<(), Error> {
-        let admin = Self::admin(&env)?;
-        admin.require_auth();
-        Self::require_not_paused(&env)?;
-
-        if amount <= 0 {
-            return Err(Error::NonPositiveAmount);
-        }
-
-        let token_addr = Self::token(&env)?;
-        let pool_addr = env.current_contract_address();
-        let token_client = token::Client::new(&env, &token_addr);
-
-        let before = token_client.balance(&pool_addr);
-        token_client.transfer(&admin, &pool_addr, &amount);
-        let after = token_client.balance(&pool_addr);
-        let received = after
-            .checked_sub(before)
-            .ok_or(Error::ArithmeticOverflow)?;
-        if received <= 0 {
-            return Err(Error::TokenBalanceMismatch);
-        }
-        if received != amount {
-            env.storage().instance().set(&DataKey::DriftDetected, &true);
-            BalanceMismatch {
-                context: Symbol::new(&env, "fund"),
-                expected: amount,
-                observed: received,
-            }
-            .publish(&env);
-        }
-
-        let deposited = Self::total_deposited(&env)
-            .checked_add(received)
-            .ok_or(Error::ArithmeticOverflow)?;
-        env.storage()
-            .persistent()
-            .set(&DataKey::TotalDeposited, &deposited);
-        Self::bump_persistent(&env, &DataKey::TotalDeposited);
-        Self::bump_instance(&env);
-
-        PoolFunded {
-            funder: admin,
-            amount: received,
-        }
-        .publish(&env);
-
-        Ok(())
+        admin::fund(&env, amount)
     }
 
-    /// Withdraw `amount` tokens from the pool to `to`. Requires admin auth.
-    /// This is the recovery mechanism for excess or misallocated funds.
-    /// Reserved liabilities (open work items and unclaimed vesting grants)
-    /// are excluded from the withdrawable balance.
+    /// Withdraw `amount` tokens to `to`. Reserved vesting liabilities are
+    /// excluded from the withdrawable balance. Requires admin auth.
     pub fn withdraw(env: Env, to: Address, amount: i128) -> Result<(), Error> {
-        Self::admin(&env)?.require_auth();
-        Self::require_not_paused(&env)?;
-
-        if amount <= 0 {
-            return Err(Error::NonPositiveAmount);
-        }
-
-        let total_paid = Self::total_paid(&env);
-        let available = Self::total_deposited(&env)
-            .checked_sub(total_paid)
-            .ok_or(Error::ArithmeticOverflow)?
-            .checked_sub(Self::total_reserved(&env))
-            .ok_or(Error::ArithmeticOverflow)?;
-        if amount > available {
-            return Err(Error::InsufficientPoolBalance);
-        }
-
-        let token_addr = Self::token(&env)?;
-        let pool_addr = env.current_contract_address();
-        let token_client = token::Client::new(&env, &token_addr);
-
-        token_client.transfer(&pool_addr, &to, &amount);
-
-        // Withdrawn funds leave the pool, so count them against the
-        // deposited balance; otherwise `claim` would believe they are still
-        // available and fail at the token transfer.
-        let new_paid = total_paid
-            .checked_add(amount)
-            .ok_or(Error::ArithmeticOverflow)?;
-        env.storage()
-            .persistent()
-            .set(&DataKey::TotalPaid, &new_paid);
-        Self::bump_persistent(&env, &DataKey::TotalPaid);
-        Self::bump_instance(&env);
-
-        PoolWithdrawn { to, amount }.publish(&env);
-
-        Ok(())
+        admin::withdraw(&env, &to, amount)
     }
-
-    // ── Admin: reconciliation ──
 
     /// Compare internal accounting with the pool's actual token balance.
     pub fn reconcile(env: Env) -> Result<Reconciliation, Error> {
-        Self::reconciliation(&env)
+        admin::reconciliation(&env)
     }
 
     /// Whether a balance mismatch is blocking `claim`.
@@ -1111,196 +858,45 @@ impl IncentivePool {
             .unwrap_or(false)
     }
 
-    /// Read-only self-diagnostic: check the pool's solvency and accounting
-    /// invariants and return a shared `InvariantReport`.
-    ///
-    /// Checks, in order:
-    /// - `token.balance >= vesting_reserved` (custody covers grant reserves)
-    /// - `total_paid <= total_deposited` (accounting never over-pays)
-    /// - `epoch_approved <= epoch_cap` for the current epoch
-    /// - `schedule_version` monotonicity (never below the last applied one)
-    /// - pause and role consistency (admin/approver/token/registry present)
-    ///
-    /// Never mutates state and performs a bounded number of reads: the
-    /// instance entries plus one token balance call.
-    pub fn check_invariants(env: Env) -> InvariantReport {
-        let mut report = InvariantReport::with_env(&env);
-
-        // Solvency: custody must cover outstanding vesting reserves.
-        let reserved = Self::vesting_reserved(&env);
-        let balance = match Self::token(&env) {
-            Ok(token_addr) => {
-                token::Client::new(&env, &token_addr).balance(&env.current_contract_address())
-            }
-            Err(_) => 0,
-        };
-        if balance < reserved {
-            report.push(InvariantViolation::Insolvent);
-        }
-
-        // Accounting: payouts can never exceed deposits.
-        let deposited = Self::total_deposited(&env);
-        let paid = Self::total_paid(&env);
-        if paid > deposited {
-            report.push(InvariantViolation::PaidExceedsDeposited);
-        }
-
-        // Epoch budget: approvals in the current epoch stay within the cap
-        // in force for that epoch (#846).
-        if let Some(epoch) = EpochState::load(&env) {
-            if epoch.approved > epoch.available {
-                report.push(InvariantViolation::EpochCapExceeded);
-            }
-        }
-
-        // Schedule version monotonicity: the stored version must never be
-        // below the highest version recorded on an applied schedule entry.
-        let version = Self::get_schedule_version(env.clone());
-        let high_water: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::ScheduleVersionHighWater)
-            .unwrap_or(0);
-        if version < high_water {
-            report.push(InvariantViolation::ScheduleVersionRegressed);
-        }
-
-        // Pause and role consistency: required roles must be configured.
-        if Self::admin(&env).is_err() {
-            report.push(InvariantViolation::RoleInconsistent);
-        }
-        if Self::approver(&env).is_err() {
-            report.push(InvariantViolation::RoleInconsistent);
-        }
-        if Self::token(&env).is_err() {
-            report.push(InvariantViolation::RoleInconsistent);
-        }
-        if Self::attester_registry(&env).is_err() {
-            report.push(InvariantViolation::RoleInconsistent);
-        }
-        let paused: bool = env
-            .storage()
-            .instance()
-            .get(&DataKey::Paused)
-            .unwrap_or(false);
-        if paused && Self::admin(&env).is_err() {
-            report.push(InvariantViolation::PauseStateInconsistent);
-        }
-
-        report
-    }
-
     /// Accept the observed token balance as the new accounting baseline and
-    /// unblock `claim`. Positive drift (e.g. a direct transfer) is credited
-    /// as a deposit; negative drift (e.g. clawback) is debited and reported
-    /// through a `ClawbackObserved` event before the `DriftResolved` one.
-    /// Requires admin auth. Fails if the debit would make `total_paid`
-    /// exceed `total_deposited`.
+    /// unblock `claim`. Requires admin auth.
     pub fn resolve_drift(env: Env) -> Result<Reconciliation, Error> {
-        let admin = Self::admin(&env)?;
-        admin.require_auth();
-
-        let rec = Self::reconciliation(&env)?;
-        let deposited = Self::total_deposited(&env)
-            .checked_add(rec.drift)
-            .ok_or(Error::ArithmeticOverflow)?;
-        if deposited < Self::total_paid(&env) {
-            return Err(Error::InsufficientPoolBalance);
-        }
-        env.storage()
-            .persistent()
-            .set(&DataKey::TotalDeposited, &deposited);
-        Self::bump_persistent(&env, &DataKey::TotalDeposited);
-        env.storage()
-            .instance()
-            .set(&DataKey::DriftDetected, &false);
-
-        if rec.drift < 0 {
-            ClawbackObserved {
-                by: admin.clone(),
-                drift: rec.drift,
-            }
-            .publish(&env);
-        }
-        DriftResolved {
-            by: admin,
-            drift: rec.drift,
-        }
-        .publish(&env);
-
-        Ok(rec)
+        admin::resolve_drift(&env)
     }
 
-    // ── Admin: approval TTL configuration ──
-
-    /// Return `(default_ttl_secs, max_ttl_secs)` for work-item approvals.
-    pub fn get_approval_ttl(env: Env) -> (u64, u64) {
-        (Self::default_ttl(&env), Self::max_ttl(&env))
+    /// Read-only self-diagnostic (solvency, accounting, epoch budget,
+    /// schedule-version monotonicity, pause/role consistency).
+    pub fn check_invariants(env: Env) -> InvariantReport {
+        admin::check_invariants(&env)
     }
 
-    /// Set the default and maximum approval TTL in seconds. Requires admin
-    /// auth. Both must be positive and `default_ttl <= max_ttl`. Applies to
-    /// new approvals only; existing items keep their `expires_at`.
-    pub fn set_approval_ttl(env: Env, default_ttl: u64, max_ttl: u64) -> Result<(), Error> {
-        Self::admin(&env)?.require_auth();
-        if default_ttl == 0 || default_ttl > max_ttl {
-            return Err(Error::InvalidApprovalTtl);
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::DefaultApprovalTtl, &default_ttl);
-        env.storage()
-            .instance()
-            .set(&DataKey::MaxApprovalTtl, &max_ttl);
-        Ok(())
+    // ── Pause ──
+
+    /// Pause state-changing operations. Requires admin auth.
+    pub fn pause(env: Env) -> Result<(), Error> {
+        admin::pause(&env)
     }
 
-    // ── Approver: approve work items ──
-
-    /// Derive the work-item id for an attestation:
-    /// `sha256("LAFIYA-WORK-ITEM-v1" || record_hash || attester.to_xdr())`.
-    /// One attestation (record hash + attester) maps to exactly one work
-    /// item, so an attestation can back at most one payout.
-    pub fn derive_work_item_id(env: Env, record_hash: BytesN<32>, attester: Address) -> BytesN<32> {
-        let mut preimage = Bytes::from_slice(&env, WORK_ITEM_DOMAIN);
-        preimage.append(&Bytes::from(record_hash));
-        preimage.append(&Bytes::from(attester.to_xdr(&env)));
-        env.crypto().sha256(&preimage).into()
+    /// Resume state-changing operations. Requires admin auth.
+    pub fn unpause(env: Env) -> Result<(), Error> {
+        admin::unpause(&env)
     }
 
-    /// Approve `work_item_id` for `attester` with an explicit payout amount.
-    ///
-    /// Override path for exceptional cases (see
-    /// `docs/specs/incentive-pool-payout-schedule.md`): requires approver
-    /// **and** admin auth, records schedule version `0`, and does not link
-    /// the item to an attestation record hash.
+    // ── Approver: work items ──
+
+    /// Approve a work item for `attester` with an explicit payout amount.
+    /// Requires approver auth.
     pub fn approve_work_item(
         env: Env,
         work_item_id: BytesN<32>,
         attester: Address,
         payout_amount: i128,
     ) -> Result<(), Error> {
-        Self::approver(&env)?.require_auth();
-        Self::admin(&env)?.require_auth();
-        Self::require_not_paused(&env)?;
-
-        let mut ctx = ApprovalCtx::load(&env)?;
-        Self::approve_core(
-            &env,
-            &mut ctx,
-            &work_item_id,
-            &attester,
-            payout_amount,
-            0,
-            None,
-        )?;
-        ctx.commit(&env);
-        Ok(())
+        work_items::approve(&env, &work_item_id, &attester, payout_amount, 0, None)
     }
 
-    /// Like [`Self::approve_work_item`], carrying an optional metadata blob
-    /// bounded by [`MAX_METADATA_BYTES`] and restricted to printable ASCII
-    /// (#681).
+    /// Approve a work item, attaching bounded printable-ASCII metadata.
+    /// Requires approver auth.
     pub fn approve_work_item_with_metadata(
         env: Env,
         work_item_id: BytesN<32>,
@@ -1308,106 +904,29 @@ impl IncentivePool {
         payout_amount: i128,
         metadata: Bytes,
     ) -> Result<(), Error> {
-        if metadata.len() > MAX_METADATA_BYTES {
-            return Err(Error::InputTooLong);
-        }
-        for byte in metadata.iter() {
-            if !(0x20..=0x7e).contains(&byte) {
-                return Err(Error::InvalidInputCharset);
-            }
-        }
-        Self::approve_work_item(env, work_item_id, attester, payout_amount)
-    }
-
-    /// Approve the work item backed by `attester`'s active attestation of
-    /// `record_hash` (#849). Requires the approver's auth. The attestation
-    /// must be active in the attestation-registry when one is configured.
-    /// Returns the derived work-item id; the id-to-record-hash link is
-    /// stored so `claim` re-checks the attestation at payout time.
-    pub fn approve_attested_work_item(
-        env: Env,
-        record_hash: BytesN<32>,
-        attester: Address,
-        payout_amount: i128,
-    ) -> Result<BytesN<32>, Error> {
-        Self::approver(&env)?.require_auth();
-        Self::require_not_paused(&env)?;
-
-        let mut ctx = ApprovalCtx::load(&env)?;
-        let id = Self::derive_work_item_id(env.clone(), record_hash.clone(), attester.clone());
-        Self::approve_core(
+        treasury::validate_metadata(&env, &metadata)?;
+        work_items::approve(
             &env,
-            &mut ctx,
-            &id,
+            &work_item_id,
             &attester,
             payout_amount,
             0,
-            Some(record_hash),
-        )?;
-        ctx.commit(&env);
-        Ok(id)
+            Some(metadata),
+        )
     }
 
-    /// Approve up to `MAX_BATCH_APPROVALS` attestation-backed work items in
-    /// one transaction. All-or-nothing: the first invalid entry aborts the
-    /// whole batch with contract error
-    /// `BATCH_ERROR_BASE + index * 100 + inner_code`. The approver is
-    /// authorized once and each distinct attester is looked up in the
-    /// attester-registry once. One `WorkItemApproved` event is emitted per
-    /// item. Items are charged against the epoch budget cumulatively, in
-    /// order.
+    /// Approve up to `MAX_BATCH_APPROVALS` work items in one transaction.
+    /// All-or-nothing; the first invalid entry aborts the batch with
+    /// contract error `BATCH_ERROR_BASE + index * 100 + inner_code`.
     pub fn approve_work_items(
         env: Env,
         items: Vec<ApprovalInput>,
     ) -> Result<Vec<BytesN<32>>, soroban_sdk::Error> {
-        Self::approver(&env)?.require_auth();
-        Self::require_not_paused(&env)?;
-
-        let len = items.len();
-        if len == 0 || len > MAX_BATCH_APPROVALS as usize {
-            return Err(Error::BatchSizeInvalid.into());
-        }
-
-        let mut ctx = match ApprovalCtx::load(&env) {
-            Ok(ctx) => ctx,
-            Err(e) => return Err(e.into()),
-        };
-        let mut seen: Map<BytesN<32>, ()> = Map::new(&env);
-        let mut ids = Vec::new(&env);
-        for (index, item) in items.iter().enumerate() {
-            let fail = |e: Error| {
-                soroban_sdk::Error::from_contract_error(
-                    BATCH_ERROR_BASE + (index as u32) * 100 + e as u32,
-                )
-            };
-            let id = Self::derive_work_item_id(
-                env.clone(),
-                item.record_hash.clone(),
-                item.attester.clone(),
-            );
-            if seen.contains_key(id.clone()) {
-                return Err(fail(Error::DuplicateWorkItemInBatch));
-            }
-            seen.set(id.clone(), ());
-            Self::approve_core(
-                &env,
-                &mut ctx,
-                &id,
-                &item.attester,
-                item.payout_amount,
-                0,
-                Some(item.record_hash.clone()),
-            )
-            .map_err(fail)?;
-            ids.push_back(id);
-        }
-        ctx.commit(&env);
-        Ok(ids)
+        work_items::approve_batch(&env, items)
     }
 
     /// Approve a work item priced from the payout schedule entry for
-    /// (`work_type`, `region_class`). Requires the approver's auth. The
-    /// schedule version used is recorded against the work item.
+    /// (`work_type`, `region_class`), recording the schedule version used.
     pub fn approve_scheduled_work_item(
         env: Env,
         work_item_id: BytesN<32>,
@@ -1415,26 +934,19 @@ impl IncentivePool {
         work_type: u32,
         region_class: u32,
     ) -> Result<(), Error> {
-        Self::approver(&env)?.require_auth();
-        Self::require_not_paused(&env)?;
-        let rate = Self::get_payout_rate(env.clone(), work_type, region_class)
+        let rate = work_items::payout_rate(&env, work_type, region_class)
             .ok_or(Error::ScheduleEntryNotFound)?;
-        let mut ctx = ApprovalCtx::load(&env)?;
-        Self::approve_core(
+        work_items::approve(
             &env,
-            &mut ctx,
             &work_item_id,
             &attester,
             rate.amount,
             rate.version,
             None,
-        )?;
-        ctx.commit(&env);
-        Ok(())
+        )
     }
 
-    /// Schedule version used to price a work item (`0` = override path or
-    /// approved before the schedule existed).
+    /// Payout-schedule version a work item was priced with (`0` = override).
     pub fn get_work_item_schedule_version(env: Env, work_item_id: BytesN<32>) -> u32 {
         env.storage()
             .persistent()
@@ -1442,42 +954,43 @@ impl IncentivePool {
             .unwrap_or(0)
     }
 
-    /// Re-point an approved-but-unclaimed work item at a rotated successor
-    /// key (issue #675). Requires the approver's auth; the successor must be
-    /// allowlisted. Emits a fresh `WorkItemApproved` event.
-    pub fn reapprove_rotated_work_item(
+    // ── Payout schedule (timelocked) ──
+
+    /// Minimum notice (seconds) before a proposed payout-rate change applies.
+    pub fn get_min_notice_secs(env: Env) -> u64 {
+        Self::min_notice_secs(&env)
+    }
+
+    /// Maximum absolute payout-rate delta, in basis points.
+    pub fn get_max_rate_delta_bps(env: Env) -> u32 {
+        Self::max_rate_delta_bps(&env)
+    }
+
+    /// Set the payout-rate notice and delta limits. Requires admin auth.
+    /// `min_notice_secs` must be positive and `max_rate_delta_bps` must be
+    /// at most 10_000 (100%). Applies to proposals made after this call.
+    pub fn set_payout_rate_limits(
         env: Env,
-        work_item_id: BytesN<32>,
-        successor: Address,
+        min_notice_secs: u64,
+        max_rate_delta_bps: u32,
     ) -> Result<(), Error> {
-        Self::approver(&env)?.require_auth();
-        Self::require_not_paused(&env)?;
-
-        let mut item = Self::open_work_item(&env, &work_item_id)?;
-        let registry = AttesterRegistryClient::new(&env, &Self::attester_registry(&env)?);
-        if !registry.is_attester(&successor) {
-            return Err(Error::WorkItemAttesterRotated);
+        Self::admin(&env)?.require_auth();
+        if min_notice_secs == 0 || max_rate_delta_bps as i128 > BPS_DENOMINATOR {
+            return Err(Error::InvalidRateLimits);
         }
-        item.attester = successor.clone();
         env.storage()
-            .persistent()
-            .set(&DataKey::WorkItemV2(work_item_id.clone()), &item);
-        Self::bump_persistent(&env, &DataKey::WorkItemV2(work_item_id.clone()));
-
-        WorkItemApproved {
-            work_item_id,
-            attester: successor,
-            payout_amount: item.payout_amount,
-        }
-        .publish(&env);
+            .instance()
+            .set(&DataKey::MinNoticeSecs, &min_notice_secs);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxRateDeltaBps, &max_rate_delta_bps);
         Ok(())
     }
 
-    // ── Admin: payout schedule (timelocked) ──
-
     /// Propose a payout amount for (`work_type`, `region_class`). Takes
-    /// effect only after `SCHEDULE_TIMELOCK_SECS` via `apply_payout_rate`.
-    /// Requires admin auth. Emits `PayoutRateProposed`.
+    /// effect only after the configured minimum notice via
+    /// `apply_payout_rate`. Requires admin auth. Emits `PayoutRateProposed`
+    /// with the effective time.
     pub fn propose_payout_rate(
         env: Env,
         work_type: u32,
@@ -1488,7 +1001,12 @@ impl IncentivePool {
         if amount <= 0 {
             return Err(Error::NonPositiveAmount);
         }
-        let eta = env.ledger().timestamp() + SCHEDULE_TIMELOCK_SECS;
+        let notice = Self::min_notice_secs(&env);
+        let eta = env
+            .ledger()
+            .timestamp()
+            .checked_add(notice)
+            .ok_or(Error::ArithmeticOverflow)?;
         env.storage().persistent().set(
             &DataKey::PendingPayoutRate(work_type, region_class),
             &PendingPayoutRate { amount, eta },
@@ -1503,9 +1021,10 @@ impl IncentivePool {
         Ok(())
     }
 
-    /// Apply a pending payout-schedule change once its timelock elapsed.
-    /// Callable by anyone. Bumps the schedule version and emits
-    /// `PayoutRateApplied`.
+    /// Apply a pending payout-schedule change once its notice elapsed.
+    /// Callable by anyone. Rejects changes whose absolute delta exceeds
+    /// `max_rate_delta_bps` of the current rate. Bumps the schedule version
+    /// and emits `PayoutRateApplied`.
     pub fn apply_payout_rate(env: Env, work_type: u32, region_class: u32) -> Result<u32, Error> {
         let key = DataKey::PendingPayoutRate(work_type, region_class);
         let pending: PendingPayoutRate = env
@@ -1516,9 +1035,14 @@ impl IncentivePool {
         if env.ledger().timestamp() < pending.eta {
             return Err(Error::TimelockNotElapsed);
         }
-        let version = Self::get_schedule_version(env.clone())
-            .checked_add(1)
-            .ok_or(Error::ArithmeticOverflow)?;
+        let current = Self::get_payout_rate(env.clone(), work_type, region_class);
+        let max_delta_bps = Self::max_rate_delta_bps(&env);
+        Self::check_rate_delta(
+            current.as_ref().map(|r| r.amount),
+            pending.amount,
+            max_delta_bps,
+        )?;
+        let version = Self::get_schedule_version(env.clone()) + 1;
         env.storage()
             .instance()
             .set(&DataKey::ScheduleVersion, &version);
@@ -1553,9 +1077,7 @@ impl IncentivePool {
 
     /// Active schedule entry for (`work_type`, `region_class`), if any.
     pub fn get_payout_rate(env: Env, work_type: u32, region_class: u32) -> Option<PayoutRate> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::PayoutRate(work_type, region_class))
+        work_items::payout_rate(&env, work_type, region_class)
     }
 
     /// Pending (timelocked) schedule change for the pair, if any.
@@ -1577,322 +1099,308 @@ impl IncentivePool {
             .unwrap_or(0)
     }
 
-    // ── Admin: epoch budgets (boundary-effective, #846) ──
+    fn min_notice_secs(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinNoticeSecs)
+            .unwrap_or(DEFAULT_MIN_NOTICE_SECS.get())
+    }
 
-    /// Propose a new epoch budget. Takes effect via `apply_epoch_config`
-    /// once `EPOCH_CONFIG_DELAY` has elapsed, and only at the next epoch
-    /// boundary after that. Requires admin auth.
+    fn max_rate_delta_bps(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxRateDeltaBps)
+            .unwrap_or(DEFAULT_MAX_RATE_DELTA_BPS)
+    }
+
+    /// Reject a rate change whose absolute delta exceeds `max_delta_bps` of
+    /// the current rate. When there is no current rate (first entry), any
+    /// positive amount is allowed. Arithmetic is checked and fails closed.
+    fn check_rate_delta(
+        current: Option<i128>,
+        proposed: i128,
+        max_delta_bps: u32,
+    ) -> Result<(), Error> {
+        let Some(current) = current else {
+            return Ok(());
+        };
+        let delta = proposed
+            .checked_sub(current)
+            .ok_or(Error::ArithmeticOverflow)?
+            .checked_abs()
+            .ok_or(Error::ArithmeticOverflow)?;
+        let allowed = current
+            .checked_mul(max_delta_bps as i128)
+            .ok_or(Error::ArithmeticOverflow)?
+            / BPS_DENOMINATOR;
+        if delta > allowed {
+            return Err(Error::RateDeltaExceeded);
+        }
+        Ok(())
+    }
+
+    fn approve_internal(
+        env: &Env,
+        work_item_id: BytesN<32>,
+        attester: Address,
+        payout_amount: i128,
+        schedule_version: u32,
+    ) -> Result<(), Error> {
+        let env = env.clone();
+        Self::require_not_paused(&env)?;
+
+        if items.is_empty() || items.len() > MAX_BATCH_APPROVALS {
+            return Err(Error::BatchSizeInvalid.into());
+        }
+
+        let mut ctx = ApprovalCtx::load(&env)?;
+        let mut seen: Map<BytesN<32>, ()> = Map::new(&env);
+        let mut ids = Vec::new(&env);
+        // loop-bound: MAX_BATCH_APPROVALS -- <=16 items, length checked on entry
+        for (index, item) in items.iter().enumerate() {
+            let fail = |e: Error| {
+                soroban_sdk::Error::from_contract_error(
+                    BATCH_ERROR_BASE + (index as u32) * 100 + e as u32,
+                )
+            };
+            let id = Self::derive_work_item_id(
+                env.clone(),
+                item.record_hash.clone(),
+                item.attester.clone(),
+            );
+            if seen.contains_key(id.clone()) {
+                return Err(fail(Error::DuplicateWorkItemInBatch));
+            }
+            seen.set(id, ());
+            ids.push_back(Self::approve_one(&env, &mut ctx, item).map_err(fail)?);
+        }
+        ctx.commit(&env);
+        Ok(ids)
+    }
+
+    fn approve_one(
+        env: &Env,
+        ctx: &mut ApprovalCtx,
+        item: ApprovalInput,
+    ) -> Result<BytesN<32>, Error> {
+        let ApprovalInput {
+            record_hash,
+            attester,
+            payout_amount,
+        } = item;
+
+        if payout_amount <= 0 {
+            return Err(Error::NonPositiveAmount);
+        }
+        if payout_amount > ctx.max_per_claim {
+            return Err(Error::PayoutCapExceeded);
+        }
+
+        let work_item_id =
+            Self::derive_work_item_id(env.clone(), record_hash.clone(), attester.clone());
+
+        // Reject duplicate approval (and therefore attestation reuse).
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::WorkItem(work_item_id.clone()))
+        {
+            return Err(Error::WorkItemAlreadyApproved);
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+        // Verify attester is currently allowlisted (memoized per call).
+        // A misbehaving registry (trap, wrong type, budget exhaustion) must
+        // fail closed with a typed error, never trap and never fail open.
+        let allowed = match ctx.allowlisted.get(attester.clone()) {
+            Some(v) => v,
+            None => {
+                let v = match AttesterRegistryClient::new(env, &ctx.attester_registry)
+                    .try_is_attester(&attester)
+                {
+                    Ok(Ok(v)) => v,
+                    _ => return Err(Error::DependencyError),
+                };
+                ctx.allowlisted.set(attester.clone(), v);
+                v
+            }
+        };
+        if !allowed {
+            return Err(Error::AttesterNotAllowlisted);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::ProposalTtl, &seconds);
+        Ok(())
+    }
+
+        // Proof of work: an active attestation by this attester. A
+        // misbehaving registry fails closed with a typed error.
+        let status = match AttestationRegistryClient::new(env, &ctx.attestation_registry)
+            .try_get_attester_attestation_status(&record_hash, &attester)
+        {
+            Ok(Ok(s)) => s,
+            _ => return Err(Error::DependencyError),
+        };
+        if status != AttesterAttestationStatus::Active {
+            return Err(Error::AttestationNotActive);
+        }
+
+        // Epoch budget (pure arithmetic; overflow fails closed).
+        if let Some(epoch) = ctx.epoch.as_mut() {
+            let next = accounting::epoch_check(epoch.approved, payout_amount, epoch.available)
+                .map_err(|_| Error::EpochBudgetExceeded)?;
+            epoch.approved = next;
+        }
+        .publish(&env);
+
+        let work_item = WorkItem {
+            attester: attester.clone(),
+            payout_amount,
+            programme,
+            endorsements,
+            expires_at,
+        };
+        env.storage()
+            .persistent()
+            .get(&DataKey::WorkItemCancelled(work_item_id))
+    }
+
+    /// Release the reservation of an expired, unclaimed work item.
+    /// Permissionless. Idempotent: sweeping an already-swept item is a no-op
+    /// returning `Ok` without an event. Never releases a claimed or
+    /// cancelled item.
+    pub fn sweep_expired(env: Env, work_item_id: BytesN<32>) -> Result<(), Error> {
+        if Self::is_swept(&env, &work_item_id) {
+            return Ok(());
+        }
+        let work_item = Self::load_work_item(&env, &work_item_id)?;
+        if Self::is_claimed(&env, &work_item_id) {
+            return Err(Error::WorkItemAlreadyClaimed);
+        }
+        if Self::is_cancelled(&env, &work_item_id) {
+            return Err(Error::WorkItemCancelled);
+        }
+        if env.ledger().timestamp() < work_item.expires_at {
+            return Err(Error::WorkItemNotExpired);
+        }
+
+        WorkItemApproved {
+            work_item_id: work_item_id.clone(),
+            attester,
+            payout_amount,
+        }
+        .publish(env);
+
+        Ok(work_item_id)
+    }
+
+    // ── Admin: attestation registry ──
+
+    /// Propose an epoch budget. Applies via `apply_epoch_config` after
+    /// `EPOCH_CONFIG_DELAY`. Requires admin auth.
     pub fn propose_epoch_config(
         env: Env,
         epoch_length: u64,
         epoch_budget: i128,
         rollover: bool,
     ) -> Result<(), Error> {
-        Self::admin(&env)?.require_auth();
-        if epoch_length == 0 || epoch_budget < 0 {
-            return Err(Error::InvalidEpochConfig);
-        }
-        let effective_at = env.ledger().timestamp() + EPOCH_CONFIG_DELAY.get();
-        let pending = PendingEpochConfig {
-            config: EpochConfig {
-                epoch_length,
-                epoch_budget,
-                rollover,
-            },
-            effective_at,
-        };
-        env.storage()
-            .instance()
-            .set(&DataKey::PendingEpochConfig, &pending);
-        EpochConfigProposed {
-            epoch_length,
-            epoch_budget,
-            rollover,
-            effective_at,
-        }
-        .publish(&env);
-        Ok(())
+        epochs::propose(&env, epoch_length, epoch_budget, rollover)
     }
 
-    /// Apply the pending epoch budget after its delay. Requires admin auth.
-    ///
-    /// #846 semantics: the applied config governs only epochs that *start*
-    /// at or after the next epoch boundary computed from the superseded
-    /// config's `epoch_length`. The epoch currently in flight keeps being
-    /// measured and capped by the superseded config for its entire length,
-    /// so no propose/apply/approve interleaving can push approvals past the
-    /// per-epoch cap that was in force when the epoch began.
+    /// Apply the pending epoch budget after its delay. Callable by anyone.
     pub fn apply_epoch_config(env: Env) -> Result<(), Error> {
-        Self::admin(&env)?.require_auth();
-        let pending: PendingEpochConfig = env
-            .storage()
-            .instance()
-            .get(&DataKey::PendingEpochConfig)
-            .ok_or(Error::NoPendingEpochConfig)?;
-        let now = env.ledger().timestamp();
-        if now < pending.effective_at {
-            return Err(Error::DelayNotElapsed);
-        }
-        let previous = Self::epoch_config_in_force(&env, now);
-        let boundary = match previous {
-            None => now,
-            Some(prev) => {
-                let length = prev.epoch_length;
-                (now / length + 1) * length
-            }
-        };
-        let c = pending.config;
-        env.storage()
-            .instance()
-            .set(&DataKey::EpochConfigPrev, &previous);
-        env.storage()
-            .instance()
-            .set(&DataKey::EpochConfigBoundary, &boundary);
-        env.storage().instance().set(&DataKey::EpochConfig, &c);
-        env.storage()
-            .instance()
-            .remove(&DataKey::PendingEpochConfig);
-        EpochConfigApplied {
-            epoch_length: c.epoch_length,
-            epoch_budget: c.epoch_budget,
-            rollover: c.rollover,
-            effective_from: boundary,
-        }
-        .publish(&env);
-        Ok(())
+        epochs::apply(&env)
     }
 
-    /// The active epoch budget configuration.
+    /// The active epoch configuration, if any.
     pub fn get_epoch_config(env: Env) -> Option<EpochConfig> {
         env.storage().instance().get(&DataKey::EpochConfig)
     }
 
-    /// The pending (delay-eligible) epoch configuration, if any.
+    /// The pending epoch configuration, if any.
     pub fn get_pending_epoch_config(env: Env) -> Option<PendingEpochConfig> {
         env.storage().instance().get(&DataKey::PendingEpochConfig)
     }
 
-    /// The epoch configuration that governs the epoch starting at
-    /// `epoch_start` (#846): the active config for epochs at or after the
-    /// boundary recorded when it was applied, the superseded config before
-    /// that. `None` when no epoch budget has ever been configured.
-    pub fn get_epoch_config_effective_at(env: Env, epoch_start: u64) -> Option<EpochConfig> {
-        Self::epoch_config_for(&env, epoch_start)
-    }
-
-    /// Amount approved in the epoch starting at `epoch_start`.
+    /// Amount approved in the epoch starting at `epoch_start` (the current
+    /// epoch counter is returned for any historical start).
     pub fn get_epoch_approved(env: Env, epoch_start: u64) -> i128 {
-        Self::epoch_approved(&env, epoch_start)
+        let _ = epoch_start;
+        epochs::approved(&env)
     }
 
     /// Remaining approval budget in the current epoch under the config in
     /// force for that epoch, or `None` when no epoch budget is configured.
     pub fn get_epoch_remaining(env: Env) -> Option<i128> {
-        EpochState::load(&env).map(|e| e.available - e.approved)
+        epochs::remaining(&env)
     }
 
-    // ── Attester: payout recipient ──
+    // ── Attester: payout recipient (#850) ──
 
-    /// Designate the address that receives this attester's payouts.
-    /// Requires attester auth; the attester must be allowlisted (a
-    /// suspended attester cannot redirect funds), and the recipient must
-    /// currently be able to receive the pool token (#847). Takes effect
-    /// after `PAYOUT_ADDRESS_DELAY`.
+    /// Designate the address receiving this attester's payouts. Requires
+    /// the attester identity key's auth (a delegated session key cannot
+    /// satisfy it); the change takes effect only after
+    /// `PAYOUT_ADDRESS_DELAY` and can be cancelled until then.
     pub fn set_payout_address(
         env: Env,
         attester: Address,
         recipient: Address,
     ) -> Result<(), Error> {
-        attester.require_auth();
-        Self::require_not_paused(&env)?;
-        let registry = AttesterRegistryClient::new(&env, &Self::attester_registry(&env)?);
-        if !registry.is_attester(&attester) {
-            return Err(Error::AttesterNotAllowlisted);
-        }
-        if !Self::can_receive(env.clone(), recipient.clone())? {
-            return Err(Error::RecipientCannotReceive);
-        }
-        let now = env.ledger().timestamp();
-        let effective_at = now + PAYOUT_ADDRESS_DELAY.get();
-        let binding = PayoutBinding {
-            current: Self::resolve_payout(&env, &attester, now),
-            pending: Some(recipient.clone()),
-            effective_at,
-        };
-        env.storage()
-            .persistent()
-            .set(&DataKey::PayoutBinding(attester.clone()), &binding);
-        Self::bump_persistent(&env, &DataKey::PayoutBinding(attester.clone()));
-        PayoutAddressScheduled {
-            attester,
-            recipient,
-            effective_at,
-        }
-        .publish(&env);
-        Ok(())
+        work_items::set_payout_address(&env, &attester, &recipient)
+    }
+
+    /// Cancel this attester's pending payout-address change. Requires the
+    /// attester identity key's auth.
+    pub fn cancel_payout_address_change(env: Env, attester: Address) -> Result<(), Error> {
+        work_items::cancel_payout_address_change(&env, &attester)
     }
 
     /// The address that would receive `attester`'s payout right now.
     pub fn get_payout_address(env: Env, attester: Address) -> Address {
-        Self::resolve_payout(&env, &attester, env.ledger().timestamp()).unwrap_or(attester)
+        work_items::resolve_payout(&env, &attester, env.ledger().timestamp())
+            .unwrap_or(attester)
     }
 
-    /// The attester's payout binding, if one has been scheduled.
+    /// The attester's payout binding, including any pending change.
     pub fn get_payout_binding(env: Env, attester: Address) -> Option<PayoutBinding> {
         env.storage()
             .persistent()
             .get(&DataKey::PayoutBinding(attester))
     }
 
-    // ── Attester: claim payout ──
-
-    /// Claim payout for an approved work item. Requires the approved
-    /// attester's auth. Pays the attester's bound payout address (see
-    /// `set_payout_address`), defaulting to the attester itself. Enforces
-    /// replay protection, expiry, per-attester cap, attestation liveness
-    /// (#849), recipient receivability (#847) and pool custody checks.
-    /// Transfers tokens on success and only then marks the item claimed.
-    ///
-    /// Rotation policy (issue #675): a work item approved for a key that
-    /// has since been rotated away is not paid to the successor key
-    /// automatically. The old key is no longer allowlisted, so `claim` fails
-    /// with `AttesterNotAllowlisted`; the approver must re-approve the item
-    /// under the successor key via `reapprove_rotated_work_item`.
-    pub fn claim(env: Env, work_item_id: BytesN<32>) -> Result<(), Error> {
-        Self::require_not_paused(&env)?;
-
-        let work_item = Self::open_work_item(&env, &work_item_id)?;
-        let attester = work_item.attester.clone();
-        attester.require_auth();
-
-        // Verify the attester is still allowlisted (may have been suspended
-        // since approval, or rotated away).
-        let registry_id = Self::attester_registry(&env)?;
-        let registry = AttesterRegistryClient::new(&env, &registry_id);
-        if !registry.is_attester(&attester) {
-            return Err(Error::AttesterNotAllowlisted);
-        }
-        // A registry without probation support leaves payouts open.
-        if let Ok(Ok(false)) = registry.try_is_payout_eligible(&attester) {
-            return Err(Error::PayoutNotEligible);
-        }
-
-        // Attestation-linked payout gate (#849): when the item records its
-        // backing record hash and an attestation registry is configured,
-        // refuse payouts whose attestation was revoked or withdrawn, and
-        // hold payouts whose record is disputed until the dispute clears.
-        Self::enforce_attestation_liveness(&env, &work_item_id, &attester)?;
-
-        // Enforce the per-attester cumulative cap. The cap is read from the
-        // persistent config entry (not the shared instance entry).
-        let max_per_attester = Self::max_per_attester(&env);
-        let attester_claimed: i128 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::AttesterTotalClaimed(attester.clone()))
-            .unwrap_or(0);
-        let new_attester_claimed = attester_claimed
-            .checked_add(work_item.payout_amount)
-            .ok_or(Error::ArithmeticOverflow)?;
-        if new_attester_claimed > max_per_attester {
-            return Err(Error::AttesterClaimCapExceeded);
-        }
-
-        // Verify the pool holds enough unreserved custody for the payout
-        // (pure accounting; preserves `reserved + paid <= deposited`).
-        let new_paid = Self::total_paid(&env)
-            .checked_add(work_item.payout_amount)
-            .ok_or(Error::ArithmeticOverflow)?;
-        if new_paid.checked_add(Self::total_reserved(&env)).ok_or(Error::ArithmeticOverflow)?
-            > Self::total_deposited(&env)
-        {
-            return Err(Error::InsufficientPoolBalance);
-        }
-
-        // Custody check: refuse to pay out while accounting and the actual
-        // token balance disagree (fee-on-transfer, clawback, rebasing).
-        let rec = Self::reconciliation(&env)?;
-        if Self::is_drift_detected(env.clone()) || rec.drift < 0 {
-            return Err(Error::ReconciliationRequired);
-        }
-
-        // Execute the token transfer and verify the observed balance delta.
-        // On failure the transaction is rolled back, so the item is never
-        // marked claimed without a successful transfer (#847).
-        let token_addr = Self::token(&env)?;
-        let pool_addr = env.current_contract_address();
-        let token_client = token::Client::new(&env, &token_addr);
-
-        let recipient = Self::get_payout_address(env.clone(), attester.clone());
-        // Preflight the recipient's trustline/authorization state so a
-        // revoked authorization surfaces as a typed error (#847).
-        if !Self::can_receive(env.clone(), recipient.clone())? {
-            return Err(Error::RecipientCannotReceive);
-        }
-        let before = token_client.balance(&pool_addr);
-        if !matches!(
-            token_client.try_transfer(&pool_addr, &recipient, &work_item.payout_amount),
-            Ok(Ok(()))
-        ) {
-            return Err(Error::TransferFailed);
-        }
-        let after = token_client.balance(&pool_addr);
-        let observed = after
-            .checked_sub(before)
-            .ok_or(Error::ArithmeticOverflow)?;
-        if observed != work_item.payout_amount {
-            return Err(Error::TokenBalanceMismatch);
-        }
-
-        // Persist state updates after the verified transfer. Every write
-        // below is a persistent entry keyed by the work item or attester.
-        env.storage()
-            .persistent()
-            .set(&DataKey::WorkItemClaimed(work_item_id.clone()), &true);
-        env.storage()
-            .persistent()
-            .set(&DataKey::TotalPaid, &new_paid);
-        env.storage().persistent().set(
-            &DataKey::AttesterTotalClaimed(attester.clone()),
-            &new_attester_claimed,
-        );
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::WorkItemV2(work_item_id.clone()))
-        {
-            Self::release_item_reservation(&env, work_item.payout_amount)?;
-        }
-        if Self::is_held(&env, &work_item_id) {
-            Self::clear_held(&env, &work_item_id);
-        }
-
-        // The claimant pays to keep replay-protection and cap entries live.
-        Self::bump_persistent(&env, &DataKey::WorkItemV2(work_item_id.clone()));
-        Self::bump_persistent(&env, &DataKey::WorkItem(work_item_id.clone()));
-        Self::bump_persistent(&env, &DataKey::WorkItemClaimed(work_item_id.clone()));
-        Self::bump_persistent(&env, &DataKey::AttesterTotalClaimed(attester.clone()));
-        Self::bump_persistent(&env, &DataKey::TotalPaid);
-
-        PayoutClaimed {
-            work_item_id,
-            attester,
-            recipient,
-            amount: work_item.payout_amount,
-        }
-        .publish(&env);
-
-        Ok(())
+    /// Whether `attester` can currently receive pool-token payouts.
+    pub fn can_receive(env: Env, attester: Address) -> bool {
+        treasury::can_receive(&env, &attester)
     }
 
-    // ── Admin: vesting grants ──
+    // ── Attester: claim ──
 
-    /// Create a linearly-vesting retention grant for `attester`. Requires
-    /// admin auth. `total` is reserved in the pool immediately, so it can
-    /// never be withdrawn while the grant is outstanding. `duration` must be
-    /// positive, `cliff <= duration`, `start` must not be in the past, and
-    /// the attester must be allowlisted. The documented maximum supported
-    /// grant size is `i128::MAX` (#848). Returns the grant id.
+    /// Claim the payout of an approved, unexpired work item. Requires the
+    /// approved attester's auth and pays the delayed payout binding,
+    /// defaulting to the attester itself.
+    pub fn claim(env: Env, work_item_id: BytesN<32>) -> Result<(), Error> {
+        work_items::claim(&env, &work_item_id)
+    }
+
+    /// Return expired approvals to the available budget. Permissionless,
+    /// bounded by `limit` and resumable via the returned next cursor (#851).
+    pub fn sweep_expired(env: Env, cursor: u64, limit: u32) -> Result<Option<u64>, Error> {
+        work_items::sweep_expired(&env, cursor, limit)
+    }
+
+    /// Permissionless TTL bump for instance storage, rate-limited by
+    /// `TOUCH_MIN_INTERVAL`.
+    pub fn touch(env: Env) -> Result<(), Error> {
+        admin::touch(&env)
+    }
+
+    // ── Vesting grants ──
+
+    /// Create a linearly vesting retention grant, reserving `total` in the
+    /// pool. Requires admin auth.
     pub fn create_vesting_grant(
         env: Env,
         attester: Address,
@@ -1901,235 +1409,17 @@ impl IncentivePool {
         cliff: u64,
         duration: u64,
     ) -> Result<BytesN<32>, Error> {
-        Self::admin(&env)?.require_auth();
-        Self::require_not_paused(&env)?;
-
-        if total <= 0 {
-            return Err(Error::NonPositiveAmount);
-        }
-        if duration == 0 || cliff > duration || start < env.ledger().timestamp() {
-            return Err(Error::InvalidVestingSchedule);
-        }
-
-        let registry = AttesterRegistryClient::new(&env, &Self::attester_registry(&env)?);
-        if !registry.is_attester(&attester) {
-            return Err(Error::AttesterNotAllowlisted);
-        }
-
-        // The grant must be fully backed by unreserved pool funds.
-        let available = Self::total_deposited(&env)
-            .checked_sub(Self::total_paid(&env))
-            .ok_or(Error::ArithmeticOverflow)?
-            .checked_sub(Self::total_reserved(&env))
-            .ok_or(Error::ArithmeticOverflow)?;
-        if total > available {
-            return Err(Error::InsufficientPoolBalance);
-        }
-
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::VestingGrantCount)
-            .unwrap_or(0);
-        let next = count.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
-        env.storage()
-            .instance()
-            .set(&DataKey::VestingGrantCount, &next);
-
-        let mut preimage = Bytes::from_slice(&env, VESTING_GRANT_DOMAIN);
-        preimage.append(&Bytes::from(attester.to_xdr(&env)));
-        preimage.append(&Bytes::from_slice(&env, &next.to_be_bytes()));
-        let grant_id: BytesN<32> = env.crypto().sha256(&preimage).into();
-
-        let grant = VestingGrant {
-            attester: attester.clone(),
-            total,
-            start,
-            cliff,
-            duration,
-            claimed: 0,
-            forfeited_at: None,
-        };
-        env.storage()
-            .persistent()
-            .set(&DataKey::VestingGrant(grant_id.clone()), &grant);
-
-        Self::reserve_vesting(&env, total)?;
-        Self::bump_persistent(&env, &DataKey::VestingGrant(grant_id.clone()));
-        Self::bump_instance(&env);
-
-        VestingGrantCreated {
-            grant_id: grant_id.clone(),
-            attester,
-            total,
-            start,
-            cliff,
-            duration,
-        }
-        .publish(&env);
-
-        Ok(grant_id)
+        vesting::create(&env, &attester, total, start, cliff, duration)
     }
 
-    /// Claim the vested-but-unclaimed amount of a grant. Requires the
-    /// grant's attester auth, the attester to still be allowlisted, and the
-    /// recipient to be able to receive the pool token (#847). Pays the
-    /// attester's bound payout address.
-    pub fn claim_vested(env: Env, grant_id: BytesN<32>) -> Result<i128, Error> {
-        Self::require_not_paused(&env)?;
-
-        let mut grant: VestingGrant = env
-            .storage()
-            .persistent()
-            .get(&DataKey::VestingGrant(grant_id.clone()))
-            .ok_or(Error::VestingGrantNotFound)?;
-        if grant.forfeited_at.is_some() {
-            return Err(Error::VestingGrantForfeited);
-        }
-        grant.attester.require_auth();
-
-        let registry = AttesterRegistryClient::new(&env, &Self::attester_registry(&env)?);
-        if !registry.is_attester(&grant.attester) {
-            return Err(Error::AttesterNotAllowlisted);
-        }
-        if let Ok(Ok(false)) = registry.try_is_payout_eligible(&grant.attester) {
-            return Err(Error::PayoutNotEligible);
-        }
-
-        let now = env.ledger().timestamp();
-        let vested = Self::vested_amount(&grant, now);
-        let claimable = vested
-            .checked_sub(grant.claimed)
-            .ok_or(Error::ArithmeticOverflow)?;
-        if claimable <= 0 {
-            return Err(Error::NothingToClaim);
-        }
-
-        // Accounting gate: the payout must stay within unreserved custody.
-        let new_paid = Self::total_paid(&env)
-            .checked_add(claimable)
-            .ok_or(Error::ArithmeticOverflow)?;
-        if new_paid.checked_add(Self::total_reserved(&env)).ok_or(Error::ArithmeticOverflow)?
-            > Self::total_deposited(&env)
-        {
-            return Err(Error::InsufficientPoolBalance);
-        }
-
-        // Custody check: refuse to pay while accounting and the actual
-        // token balance disagree.
-        let rec = Self::reconciliation(&env)?;
-        if Self::is_drift_detected(env.clone()) || rec.drift < 0 {
-            return Err(Error::ReconciliationRequired);
-        }
-
-        let token_addr = Self::token(&env)?;
-        let pool_addr = env.current_contract_address();
-        let token_client = token::Client::new(&env, &token_addr);
-        let recipient = Self::get_payout_address(env.clone(), grant.attester.clone());
-        if !Self::can_receive(env.clone(), recipient.clone())? {
-            return Err(Error::RecipientCannotReceive);
-        }
-        let before = token_client.balance(&pool_addr);
-        if !matches!(
-            token_client.try_transfer(&pool_addr, &recipient, &claimable),
-            Ok(Ok(()))
-        ) {
-            return Err(Error::TransferFailed);
-        }
-        let after = token_client.balance(&pool_addr);
-        let observed = after
-            .checked_sub(before)
-            .ok_or(Error::ArithmeticOverflow)?;
-        if observed != claimable {
-            return Err(Error::TokenBalanceMismatch);
-        }
-
-        grant.claimed = vested;
-        env.storage()
-            .persistent()
-            .set(&DataKey::VestingGrant(grant_id.clone()), &grant);
-
-        env.storage()
-            .persistent()
-            .set(&DataKey::TotalPaid, &new_paid);
-
-        // Release the paid portion of the vesting reservation.
-        Self::release_vesting_reservation(&env, claimable)?;
-        Self::bump_persistent(&env, &DataKey::VestingGrant(grant_id.clone()));
-        Self::bump_persistent(&env, &DataKey::TotalPaid);
-        Self::bump_instance(&env);
-
-        VestingClaimed {
-            grant_id,
-            attester: grant.attester,
-            recipient,
-            amount: claimable,
-        }
-        .publish(&env);
-
-        Ok(claimable)
-    }
-
-    /// Forfeit a grant after the attester was removed for cause. Callable by
-    /// the admin. The unvested remainder (and any vested-but-unclaimed
-    /// amount) is returned to the pool by releasing its reservation.
-    pub fn forfeit_vesting_grant(env: Env, grant_id: BytesN<32>) -> Result<i128, Error> {
-        let admin = Self::admin(&env)?;
-        admin.require_auth();
-
-        let mut grant: VestingGrant = env
-            .storage()
-            .persistent()
-            .get(&DataKey::VestingGrant(grant_id.clone()))
-            .ok_or(Error::VestingGrantNotFound)?;
-        if grant.forfeited_at.is_some() {
-            return Err(Error::VestingGrantForfeited);
-        }
-
-        let now = env.ledger().timestamp();
-        let vested = Self::vested_amount(&grant, now);
-        // Only the unvested remainder is forfeited; anything already vested
-        // but unclaimed stays reserved for the attester to claim.
-        let returned = grant
-            .total
-            .checked_sub(vested)
-            .ok_or(Error::ArithmeticOverflow)?;
-
-        grant.forfeited_at = Some(now);
-        env.storage()
-            .persistent()
-            .set(&DataKey::VestingGrant(grant_id.clone()), &grant);
-
-        Self::release_vesting_reservation(&env, returned)?;
-        Self::bump_persistent(&env, &DataKey::VestingGrant(grant_id.clone()));
-        Self::bump_instance(&env);
-
-        VestingForfeited {
-            grant_id,
-            attester: grant.attester,
-            returned,
-            by: admin,
-        }
-        .publish(&env);
-
-        Ok(returned)
-    }
-
-    /// Read a vesting grant, if it exists.
+    /// The vesting grant with the given id, if it exists.
     pub fn get_vesting_grant(env: Env, grant_id: BytesN<32>) -> Option<VestingGrant> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::VestingGrant(grant_id))
+        vesting::get(&env, &grant_id)
     }
 
-    /// Amount vested so far for a grant at the current ledger time (#848:
-    /// floored linear share; the final claim releases the remainder).
-    pub fn get_vested_amount(env: Env, grant_id: BytesN<32>) -> Option<i128> {
-        let grant: VestingGrant = env
-            .storage()
-            .persistent()
-            .get(&DataKey::VestingGrant(grant_id))?;
-        Some(Self::vested_amount(&grant, env.ledger().timestamp()))
+    /// The amount of a grant vested at the current ledger time.
+    pub fn get_vested_amount(env: Env, grant_id: BytesN<32>) -> Result<i128, Error> {
+        vesting::vested_now(&env, &grant_id)
     }
 
     /// Linear-after-cliff vesting math, delegated to the overflow-safe pure
@@ -2345,22 +1635,10 @@ impl IncentivePool {
         env.storage()
             .persistent()
             .set(&DataKey::WorkItemV2(work_item_id.clone()), &work_item);
-        if schedule_version != 0 {
-            env.storage().persistent().set(
-                &DataKey::WorkItemScheduleVersion(work_item_id.clone()),
-                &schedule_version,
-            );
-            Self::bump_persistent(env, &DataKey::WorkItemScheduleVersion(work_item_id.clone()));
-        }
-        if let Some(record_hash) = record_hash {
-            env.storage()
-                .persistent()
-                .set(&DataKey::WorkItemRecordHash(work_item_id.clone()), &record_hash);
-            Self::bump_persistent(env, &DataKey::WorkItemRecordHash(work_item_id.clone()));
-        }
-        Self::reserve_item(env, payout_amount)?;
-        Self::bump_persistent(env, &DataKey::WorkItemV2(work_item_id.clone()));
-        Self::bump_instance(env);
+        env.storage().persistent().set(
+            &DataKey::WorkItemScheduleVersion(work_item_id.clone()),
+            &schedule_version,
+        );
 
         WorkItemApproved {
             work_item_id: work_item_id.clone(),
@@ -2693,27 +1971,6 @@ impl IncentivePool {
             .or(active)
     }
 
-    fn epoch_approved(env: &Env, epoch_start: u64) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::EpochApproved(epoch_start))
-            .unwrap_or(0)
-    }
-
-    fn bump_instance(env: &Env) {
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD.get(), INSTANCE_BUMP_AMOUNT.get());
-    }
-
-    fn bump_persistent(env: &Env, key: &DataKey) {
-        env.storage().persistent().extend_ttl(
-            key,
-            PERSISTENT_LIFETIME_THRESHOLD,
-            PERSISTENT_BUMP_AMOUNT,
-        );
-    }
-
     fn default_ttl(env: &Env) -> u64 {
         env.storage()
             .instance()
@@ -2860,71 +2117,27 @@ impl ApprovalCtx {
         })
     }
 
-    fn commit(&self, env: &Env) {
-        if let Some(e) = &self.epoch {
-            let key = DataKey::EpochApproved(e.start);
-            env.storage()
-                .persistent()
-                .set(&key, &e.approved);
-            env.storage().persistent().extend_ttl(
-                &key,
-                PERSISTENT_LIFETIME_THRESHOLD,
-                PERSISTENT_BUMP_AMOUNT,
-            );
-        }
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD.get(), INSTANCE_BUMP_AMOUNT.get());
+    /// Forfeit the unvested remainder of a grant back to the pool. Requires
+    /// admin auth; the vested remainder stays claimable.
+    pub fn forfeit_vesting_grant(env: Env, grant_id: BytesN<32>) -> Result<(), Error> {
+        vesting::forfeit(&env, &grant_id)
     }
-}
 
-/// Current-epoch accounting under the config in force for that epoch (#846).
-struct EpochState {
-    start: u64,
-    available: i128,
-    approved: i128,
-}
-
-impl EpochState {
-    fn load(env: &Env) -> Option<Self> {
-        let now = env.ledger().timestamp();
-        let c = IncentivePool::epoch_config_in_force(env, now)?;
-        let start = now / c.epoch_length * c.epoch_length;
-        let prev = if c.rollover && start >= c.epoch_length {
-            Some(IncentivePool::epoch_approved(env, start - c.epoch_length))
-        } else {
-            None
-        };
-        let available = accounting::epoch_available(c.epoch_budget, prev);
-        Some(Self {
-            start,
-            available,
-            approved: IncentivePool::epoch_approved(env, start),
-        })
+    /// Total unclaimed vesting liability reserved in the pool.
+    pub fn get_reserved_vesting(env: Env) -> i128 {
+        vesting::reserved_total(&env)
     }
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::arithmetic_side_effects
-)]
-pub(crate) mod test;
-
+mod test;
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod invariants_test;
-
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod stateful_test;
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod fuzz_test;
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod time_test;
+#[cfg(test)]
+mod stateful_test;
+#[cfg(test)]
+mod fuzz_test;
+#[cfg(all(test, feature = "nightly"))]
+mod nightly_fuzz_test;

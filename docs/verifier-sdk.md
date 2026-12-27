@@ -32,10 +32,25 @@ const trust = await loadTrustAnchors({
 const verifier = new LafiyaVerifier({ network: "testnet", trust });
 
 const result = await verifier.verifyCard(qrPayload, { disclosedFields, maxAgeDays: 365 });
-// { verdict, reasons[], attestation?, attester?, checkedAt, source }
+// { verdict, reasons[], asOfLedger, stale, attestation?, attester?, checkedAt, source }
 ```
 
 `verifyCard` never throws: RPC and parsing failures become verdicts.
+
+### Resolving attester DIDs
+
+```ts
+import { resolveDid } from "@lafiya/verifier";
+
+const { didDocument, didDocumentMetadata, didResolutionMetadata } = await resolveDid(
+  "did:lafiya:pkh:testnet:G...",
+  { trustAnchors },
+);
+```
+
+`resolveDid` returns a W3C DID resolution result and never throws. Do not accept
+credentials from a DID whose `didDocumentMetadata.deactivated` is true. See the
+[method spec](specs/did-method-lafiya-pkh.md).
 
 ### Cancellation, timeouts, and retries
 
@@ -74,7 +89,6 @@ Failed reads reject with a `TransportError` (exported, with
 | `timeout` | No answer within `timeoutMs`. | Yes |
 | `aborted` | The caller's `AbortSignal` fired. | No |
 | `protocol` | The server answered with something unusable: malformed response, simulation/contract error, HTTP 4xx. | No |
-| `not_found` | The RPC endpoint or contract does not exist (HTTP 404). A missing *attestation* is not an error; it is `null`. | No |
 | `untrusted` | Refused before sending because the transport is not trusted (plain HTTP without `allowHttp`). | No |
 
 `error.attempts` is the number of attempts made. In `verifyCard` any of these
@@ -96,7 +110,8 @@ or SEP-1 discovery, where the home domain's `stellar.toml` publishes
 Pass `chain: new OfflineChainReader(bundle)` to verify from a previously
 downloaded bundle of attestations and attester states instead of RPC.
 Results then report `source: "offline"` and `staleAsOf` (the snapshot's
-capture time).
+capture time). Every result reports `asOfLedger` (the captured ledger, or
+`null` when the source has no ledger metadata) and `stale`.
 
 Persist bundles with `SnapshotCache` over a pluggable store
 (`MemorySnapshotStore`, `FileSnapshotStore` for Node, `IndexedDbSnapshotStore`
@@ -105,11 +120,38 @@ bundle, ledger, and previous hash (plus an optional publisher signature
 checked by `verifySignature`); the cache refuses ledger rollbacks, and
 corrupt or unknown-schema records load as a miss.
 
-Staleness is governed by `staleness: { defaultMaxSeconds, byRiskClass, onStale }`
-(default: 24 hours, `"fail"`) and `verifyCard(..., { riskClass })`. A stale
-snapshot returns `unavailable` in `"fail"` mode; in `"warn"` mode negative
-verdicts are still reported and only a would-be `verified` becomes
+Freshness is governed by `staleness: { defaultMaxSeconds, byRiskClass,
+onlineMaxStalenessSeconds, onStale }`. Offline snapshots default to 24 hours,
+with per-risk-class overrides; online cached verdicts default to 60 seconds.
+A stale snapshot returns `unavailable` in `"fail"` mode; in `"warn"` mode
+negative verdicts are still reported and only a would-be `verified` becomes
 `unavailable`. See [Snapshot staleness](specs/verification-model.md#snapshot-staleness).
+
+### Verdict cache and revocation events
+
+The verifier caches results by the trusted `(recordHash, contractId)` pair.
+Online entries expire after `onlineMaxStalenessSeconds`; offline entries are
+reused only for the same non-stale snapshot. Every cached result retains its
+`asOfLedger`. Connect the event stream to invalidate a revoked record on the
+same stream tick:
+
+```ts
+import { rpc } from "@stellar/stellar-sdk";
+import { streamEvents } from "@lafiya/events";
+
+const server = new rpc.Server(trust.testnet.rpcUrl);
+const controller = new AbortController();
+const watch = verifier.watchRevocations(streamEvents({
+  rpc: server,
+  contracts: [attestationRegistryId],
+  startLedger,
+  signal: controller.signal,
+}));
+watch.catch((error) => reportStreamFailure(error));
+```
+
+`watchRevocations` evicts only the matching registry/record entry for
+`AttestationRevoked`. Stop the stream by aborting `controller`.
 
 ### Router resolution (optional)
 
@@ -188,14 +230,16 @@ apply, the highest-precedence one wins. All reasons are still returned.
 | `untrusted_contract` | The payload's network or contract is not in the trust anchors. |
 | `commitment_mismatch` | The disclosed record does not match the card's record hash. |
 | `unavailable` | The attestation could not be checked (network or RPC failure). |
-| `revoked` | The attestation was revoked by the registry admin. |
 | `not_found` | No attestation exists for this record. |
-| `superseded` | A newer attestation exists than the one on the card. |
+| `not_found` | The RPC endpoint or contract does not exist (HTTP 404). A missing *attestation* is not an error; it is `null`. | No |
+| `revoked` | The attestation was revoked by the registry admin. |
 | `attester_removed` | The attesting health worker is no longer on the allowlist. |
+| `facility_untrusted` | The attesting facility was deactivated for fraud. |
+| `expired` | The attestation is older than `maxAgeDays`. |
 | `attester_suspended` | The attesting health worker is currently suspended. |
+| `superseded` | A newer attestation exists than the one on the card. |
 | `disputed` | The patient has flagged this record as disputed. |
 | `quorum_not_met` | Fewer distinct attesters than the record class's quorum policy requires. |
-| `expired` | The attestation is older than `maxAgeDays`. |
 | `verified` | Attested by a currently trusted health worker (and quorum met, if required). |
 
 Only `verified` should be shown to a user as a pass.
@@ -230,8 +274,10 @@ A `disputed` verdict means the patient signed a dispute over the record
 commitment. Disputes are an overlay: they never delete the attestation and
 are cleared only by an attester or admin. The result includes
 `result.dispute // { disputedAt, clearedAt? }` when present. Responder
-guidance: treat `disputed` as a soft failure — do not delete the record,
-but require re-verification by a health worker before relying on it.
+guidance: do not rely on the record until a health worker reviews and
+resolves the concern. `verifyDisputeSignatureV2` checks the v2 domain-separated
+message, expiry, Ed25519 signature, and a caller-supplied patient-role
+authorizer that binds the signer identity to its key.
 Disputes are a linkability signal (they tie a patient signature to a
 record), so do not log or display dispute metadata beyond what the UI
 needs.

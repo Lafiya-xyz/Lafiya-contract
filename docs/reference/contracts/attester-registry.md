@@ -345,7 +345,7 @@ licence hash or facility identity where that data is available.
       |                                      |    |    v
       |                                      |    | [scheduled(at)] on new key
       |                                      |    |
-      | suspend_attester                     |    | at reached & not paused
+      | suspend_attester                     |    | at reached (paused or not)
       |    v                                 |    v
       | [suspended] --reinstate--> [scheduled]  [removed]
       |                                      |
@@ -358,11 +358,28 @@ Transitions:
 - `rotate_attester` migrates the schedule to the new key; the removal time is
   unchanged.
 - `suspend_attester` keeps the schedule; `reinstate_attester` restores it.
-- `remove_attester` cancels any pending schedule.
+- `remove_attester` before `at` removes immediately and drops the schedule.
+- Once `at` has passed the removal is final: it cannot be cancelled or
+  replaced, and rotate, suspend, reinstate and update fail with
+  `AttesterNotFound`. `remove_attester` / `revoke_attester` finalize it,
+  recording `at` as the removal time.
 - Re-adding a removed attester does not resurrect a cancelled schedule.
-- While paused, a schedule whose `at` has passed is not executed; it fires on
-  the first unpause. The watchdog alerts when `at` has passed and the attester
-  is still active.
+- Pause has no influence on a schedule: `is_attester` and `is_attester_at` are
+  false from `at` onward, paused or not (see `docs/PAUSE-POLICY.md`).
+
+### Regional registrar quota
+
+- `quota` limits **live** enrollments. `get_regional_registrar_count` is
+  decremented by every removal path: `remove_attester`, `remove_attesters`,
+  `revoke_attester`, and finalizing a scheduled removal.
+- `rotate_attester` moves the slot to the new key and consumes no active,
+  lifetime or windowed quota.
+- A suspended attester, or one whose scheduled removal is due but not yet
+  finalized, still occupies its slot (and still counts in
+  `get_attester_count`).
+- `check_invariants` reports `regional_count_exceeds_total` if the sum of all
+  registrar counts exceeds the attester count. Enrollments made before this
+  check existed are not included in the sum.
 
 ## Functions
 =======
@@ -484,6 +501,17 @@ fn get_attester_count() -> u32
 
 The current number of allowlisted attesters.
 
+### `get_attester_set_commitment`
+
+```rust
+fn get_attester_set_commitment() -> (BytesN<32>, u64)
+```
+
+Rolling hash chain over attester-set events, and the number of events folded
+into it. Per event, `acc = sha256(acc || topics_xdr || data_xdr)`, starting
+from 32 zero bytes. Indexers recompute it to prove that no event was missed or
+altered; see [ADR 0017](../../adr/0017-attester-enumeration-strategy.md).
+
 ### `get_attester_info`
 
 ```rust
@@ -547,12 +575,10 @@ Whether the contract is currently paused.
 ### `is_session_valid`
 
 ```rust
-fn is_session_valid(attester: Address, session_key: BytesN<32>) -> bool
+fn is_session_valid(session_pk: BytesN<32>, scope: Symbol) -> Result<(), Error>
 ```
 
-Whether `session_key` is a currently valid session for `attester`. A
-session is valid only if it was issued under the attester's current
-session generation and the attester is allowlisted and not suspended.
+Same check as `resolve_session`, without returning the record.
 Callable by anyone, including other contracts.
 
 ### `list_sessions`
@@ -640,13 +666,17 @@ is emitted per address that was actually removed.
 ### `resolve_session`
 
 ```rust
-fn resolve_session(attester: Address, session_key: BytesN<32>) -> Result<Address, Error>
+fn resolve_session(session_pk: BytesN<32>, scope: Symbol) -> Result<SessionKey, Error>
 ```
 
-Resolve `session_key` to the attester that owns it, rejecting sessions
-whose generation differs from the attester's current generation (or
-whose owner is no longer allowlisted or is suspended). Returns
-`Error::SessionInvalid` if the session is not usable.
+Resolve a session key to its record, including the owning `attester` and the
+`scope`. This is the only place session validity is decided;
+`attestation-registry.attest_with_session` relies on it alone. Errors:
+
+- `SessionNotFound`: never delegated, revoked, or from an earlier generation.
+- `SessionExpired`: at or past `expires_at`.
+- `SessionScopeMismatch`: not authorized for `scope`.
+- `AttesterNotFound`: `is_attester` is false for the owner.
 
 ### `revoke_all_sessions`
 

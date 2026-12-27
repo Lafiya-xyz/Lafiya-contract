@@ -121,63 +121,41 @@ active deactivation but does **not** clear a `fraud`-derived
 `facility_untrusted` marking on past attestations; those remain
 untrusted unless the underlying attestation is revoked.
 
-### `get_status_list_segment`
-
-```rust
-fn get_status_list_segment(epoch: u64, segment_index: u32) -> Option<StatusListSegment>
-```
-
-Return the versioned status-list segment (bitstring) for `segment_index`
-within `epoch` for compact bulk revocation checks by offline verifiers.
-Each segment carries a version and a commitment; verifiers validate
-inclusion against the epoch's signed root published out of band.
-Verifiers must read `get_status_list_root(epoch)` first and then read
-segments for that same epoch, so the pair is always consistent. Segments
-from old epochs stay readable until the retention TTL passes. Callable by
-anyone.
-
-### `get_status_list_root`
-
-```rust
-fn get_status_list_root(epoch: u64) -> Option<StatusListRoot>
-```
-
-Return the activated status-list root for `epoch`, if any. Verifiers read
-this first, then fetch the segments for the same epoch. Callable by
-anyone.
-
 ### `publish_status_list_segment`
 
 ```rust
-fn publish_status_list_segment(epoch: u64, segment_index: u32, bits: Bytes, segment_hash: BytesN<32>) -> Result<(), Error>
+fn publish_status_list_segment(index: u32, version: u32, commitment: BytesN<32>) -> Result<(), Error>
 ```
 
-Publish a status-list segment for `epoch`. Requires the admin's
-authorization. Revocation is monotonic across epochs: a bit that is set
-in the previous epoch cannot be cleared here, except through the explicit
-`unrevoke_status_list_bit` path. Emits `StatusListUpdated`.
+Publish `sha256(be32(index) || segment_bytes)` for a segment. Requires the admin. Indices are
+contiguous from zero and below 32, and `version` must increase. Emits
+`StatusListSegmentPublished`.
+
+### `get_status_list_segment`
+
+```rust
+fn get_status_list_segment(index: u32) -> Option<StatusListSegment>
+```
+
+Return a published segment commitment. Callable by anyone.
 
 ### `set_status_list_root`
 
 ```rust
-fn set_status_list_root(epoch: u64, root: BytesN<32>) -> Result<(), Error>
+fn set_status_list_root(version: u32, root: BytesN<32>) -> Result<(), Error>
 ```
 
-Activate the status-list root for `epoch`. Requires the admin's
-authorization. Succeeds only if every segment referenced by the root is
-present for that epoch and the Merkle root over the segment hashes
-recomputes on-chain (bounded segment count). Emits `StatusListRootSet`.
+Publish the status-list root. Requires the admin. Fails with `StatusListRootMismatch` unless
+`root` is the Merkle root of the published segments; `version` must increase. See
+[status-list-integrity.md](../../specs/status-list-integrity.md).
 
-### `unrevoke_status_list_bit`
+### `get_status_list_root`
 
 ```rust
-fn unrevoke_status_list_bit(epoch: u64, segment_index: u32, bit_index: u32) -> Result<(), Error>
+fn get_status_list_root() -> Option<StatusListRoot>
 ```
 
-Explicitly clear a previously set revocation bit for `epoch`. Requires
-the admin's authorization. This is the only path that can clear a bit;
-all other publishes must keep revocation monotonic. Emits
-`StatusListBitUnrevoked`.
+Return the current root, if any. Callable by anyone.
 
 ### `get_admin`
 
@@ -214,6 +192,27 @@ fn get_attester_registry() -> Result<Address, Error>
 ```
 
 Return the configured attester-registry contract address.
+
+### `get_facility_registry`
+
+```rust
+fn get_facility_registry() -> Result<Address, Error>
+```
+
+Return the configured facility-registry contract address.
+
+### `refresh_dependencies`
+
+```rust
+fn refresh_dependencies() -> Result<(), Error>
+```
+
+Re-read the interface major versions of the configured `attester-registry`
+and `facility-registry` dependencies and store them. Requires the admin's
+authorization. Run this after upgrading a dependency to a compatible
+interface version; until it is called, calls that consult the dependency
+fail with `IncompatibleDependency` if the dependency's major version no
+longer matches the version recorded when it was set.
 
 ### `initialize`
 
@@ -277,8 +276,26 @@ fn set_attester_registry(new_registry: Address) -> Result<(), Error>
 ```
 
 Change the attester-registry contract this registry consults for
-allowlist checks. Requires the admin's authorization. Emits
-`AttesterRegistryRepointed` for indexer/audit visibility.
+allowlist checks. Requires the admin's authorization. Records the
+dependency's interface major version (from `get_interface`) alongside the
+address; subsequent calls that consult the dependency fail with
+`IncompatibleDependency` if its major version changes until
+`refresh_dependencies` is called. Emits `AttesterRegistryRepointed` for
+indexer/audit visibility.
+
+### `set_facility_registry`
+
+```rust
+fn set_facility_registry(new_registry: Address) -> Result<(), Error>
+```
+
+Change the facility-registry contract this registry consults for facility
+status checks. Requires the admin's authorization. Records the
+dependency's interface major version (from `get_interface`) alongside the
+address; subsequent calls that consult the dependency fail with
+`IncompatibleDependency` if its major version changes until
+`refresh_dependencies` is called. Emits `FacilityRegistryRepointed` for
+indexer/audit visibility.
 
 ### `unpause`
 
@@ -372,6 +389,7 @@ Activated Merkle root over the segment hashes of an epoch.
 | 12 | `StatusListIncomplete` | The status-list root cannot be activated because a referenced segment for the epoch is missing. |
 | 13 | `StatusListRootMismatch` | The recomputed Merkle root over the epoch's segment hashes does not match the supplied root. |
 | 14 | `RevocationNotMonotonic` | A publish attempted to clear a bit that was set in the previous epoch without using `unrevoke_status_list_bit`. |
+| 15 | `IncompatibleDependency` | A configured dependency (`attester-registry` or `facility-registry`) reports an interface major version that does not match the version recorded when it was set. Re-run `refresh_dependencies` after a compatible upgrade, or repoint the dependency with `set_attester_registry` / `set_facility_registry`. |
 
 ## Events
 
@@ -387,6 +405,7 @@ Activated Merkle root over the segment hashes of an epoch.
 | `StatusListRootSet` | `"status_list_root_set"`, `epoch: u64` | `root: BytesN<32>` | Emitted when an epoch's status-list root is activated. |
 | `StatusListBitUnrevoked` | `"status_list_bit_unrevoked"`, `epoch: u64`, `segment_index: u32`, `bit_index: u32` |  | Emitted when a revocation bit is explicitly cleared via `unrevoke_status_list_bit`. |
 | `AttesterRegistryRepointed` | `"attester_registry_repointed"`, `previous: Address`, `new: Address` |  | Emitted when the `attester-registry` contract this registry consults is repointed. |
+| `FacilityRegistryRepointed` | `"facility_registry_repointed"`, `previous: Address`, `new: Address` |  | Emitted when the `facility-registry` contract this registry consults is repointed. |
 | `FacilityDeactivated` | `"facility_deactivated"`, `facility: Address` | `reason: DeactivationReason`, `deactivated_at: u64` | Emitted when a facility is deactivated, recording the reason code and timestamp. |
 | `FacilityReactivated` | `"facility_reactivated"`, `facility: Address` | `reactivated_at: u64` | Emitted when a facility is reactivated. |
 | `Paused` | `"paused"`, `by: Address` |  | Emitted when state-changing operations are paused. |
@@ -401,7 +420,7 @@ are unchanged by this layout.
 
 | Module | Responsibility |
 | --- | --- |
-| `admin.rs` | Admin transfer, pause/unpause, registry repointing. |
+| `admin.rs` | Admin transfer, pause/unpause, registry repointing, dependency interface-version refresh. |
 | `attest.rs` | Single attestations, history, TTL extension. |
 | `consent.rs` | Consent records and patient-scoped consent checks. |
 | `batch.rs` | Batched attestation submission. |
