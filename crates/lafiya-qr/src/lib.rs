@@ -409,6 +409,19 @@ impl core::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// Maximum QR symbol version the encoder will emit (issue #909).
+///
+/// Low-end scanners struggle beyond version 10; payloads that would need a
+/// larger symbol are rejected instead of silently degrading.
+pub const MAX_QR_VERSION: u8 = 10;
+
+/// Error-correction level assumed by the payload size budget (issue #909).
+pub const BUDGET_EC_LEVEL: card::EcLevel = card::EcLevel::M;
+
+/// Maximum `LFQR:` string length that fits in [`MAX_QR_VERSION`] at
+/// [`BUDGET_EC_LEVEL`] (alphanumeric capacity, ISO/IEC 18004 table 7).
+pub const MAX_QR_PAYLOAD_LEN: usize = 311;
+
 /// Errors returned by [`encode_qr`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncodeError {
@@ -416,6 +429,17 @@ pub enum EncodeError {
     UnsupportedVersion(u8),
     /// Fallback URL contains non-UTF-8 content (should never happen in Rust).
     InvalidFallbackUrl,
+    /// Encoded `LFQR:` string exceeds the QR version budget (issue #909).
+    PayloadTooLarge {
+        /// Length of the encoded `LFQR:` string, in characters.
+        len: usize,
+        /// Maximum allowed length for the budgeted QR version.
+        max: usize,
+        /// QR version the payload would require.
+        version: u8,
+        /// Maximum QR version allowed by the budget.
+        max_version: u8,
+    },
 }
 
 impl core::fmt::Display for EncodeError {
@@ -423,6 +447,15 @@ impl core::fmt::Display for EncodeError {
         match self {
             EncodeError::UnsupportedVersion(v) => write!(f, "unsupported version: {v}"),
             EncodeError::InvalidFallbackUrl => write!(f, "fallback URL is not valid UTF-8"),
+            EncodeError::PayloadTooLarge {
+                len,
+                max,
+                version,
+                max_version,
+            } => write!(
+                f,
+                "PAYLOAD_TOO_LARGE: encoded payload is {len} chars (max {max} for QR v{max_version} at ECC M); needs QR v{version}"
+            ),
         }
     }
 }
@@ -445,7 +478,17 @@ pub fn encode_qr(payload: &QrPayload) -> Result<String, EncodeError> {
     }
     let cbor_bytes = encode_cbor(payload)?;
     let b45 = base45::encode(&cbor_bytes);
-    Ok(format!("{}{}", QR_PREFIX, b45))
+    let qr = format!("{}{}", QR_PREFIX, b45);
+    if qr.len() > MAX_QR_PAYLOAD_LEN {
+        let version = card::version_for(qr.len(), BUDGET_EC_LEVEL);
+        return Err(EncodeError::PayloadTooLarge {
+            len: qr.len(),
+            max: MAX_QR_PAYLOAD_LEN,
+            version,
+            max_version: MAX_QR_VERSION,
+        });
+    }
+    Ok(qr)
 }
 
 /// Decode a `LFQR:` QR string into a [`QrPayload`].
