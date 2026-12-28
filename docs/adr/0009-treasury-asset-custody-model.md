@@ -305,3 +305,28 @@ policy allowlists.
 - [SEP-1 — `stellar.toml`](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0001.md)
 - [SEP-41 — Token interface](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md)
 - [Stellar Asset Contract documentation](https://developers.stellar.org/docs/tokens/stellar-asset-contract)
+
+## Update: SEP-41 hardening for non-standard issuer behaviour (#847)
+
+USDC on Stellar is an issued asset whose issuer can run `AUTH_REQUIRED` and
+`AUTH_CLAWBACK_ENABLED`. The pool treats those behaviours as first-class:
+
+- **Revoked authorization:** `claim` and `claim_vested` preflight the payout
+  recipient with the pool's `can_receive` view and fail with the typed
+  `RecipientCannotReceive` before any state changes; `set_payout_address`
+  applies the same preflight before accepting a binding. A revoked
+  trustline is therefore recoverable: once the issuer re-authorizes the
+  recipient, the unchanged approval pays out.
+- **Fee-on-transfer / custody drift:** payouts verify the pool's observed
+  balance delta across the transfer and revert with
+  `TokenBalanceMismatch` when it differs from the payout amount, so no path
+  leaves a work item marked claimed without the intended transfer.
+  Clawback-induced negative drift blocks claims with
+  `ReconciliationRequired` until the admin resolves it.
+- **Explicit clawback accounting:** `resolve_drift` publishes
+  `ClawbackObserved` (in addition to `DriftResolved`) whenever the accepted
+  drift is negative, giving watchdogs an unambiguous clawback signal rather
+  than a generic shortfall.
+
+Mock-SAC tests cover revoked authorization, frozen/revoked recipient
+trustlines and clawback-style custody shortfalls end to end.

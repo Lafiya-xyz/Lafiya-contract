@@ -1,15 +1,17 @@
 #![no_std]
 //! Shared cross-contract interface traits for the Lafiya contracts.
 //!
-//! This crate is the single source of truth for cross-contract client traits.
-//! Consuming contracts (e.g. `incentive-pool`, `attestation-registry`) depend on
-//! this crate instead of hand-copying `#[contractclient]` traits, so a change to
-//! a provider's signature becomes a compile error (or a conformance failure)
-//! rather than a runtime host error.
+//! This crate is the single source of truth for cross-contract client traits
+//! and the shared status types they exchange. Consuming contracts (e.g.
+//! `incentive-pool`, `attestation-registry`) depend on this crate instead of
+//! hand-copying `#[contractclient]` traits, so a change to a provider's
+//! signature becomes a compile error (or a conformance failure) rather than a
+//! runtime host error.
 //!
-//! Provider contracts should also depend on this crate and assert that their
-//! exported interface matches the shared trait (see the `impl` checks in each
-//! provider crate).
+//! Storage-compatibility note: the status enums below are shared `contracttype`
+//! mirrors of the provider contract's own enums. Their variant order must stay
+//! identical to the provider's (`attestation-registry`) declaration so the XDR
+//! encodings line up across contracts.
 
 use soroban_sdk::{contractclient, contracttype, Address, Env, Vec};
 
@@ -64,7 +66,8 @@ pub enum AttesterAttestationStatus {
     Withdrawn,
 }
 
-/// Client trait for the `incentive-pool` contract.
+/// Canonical record-level verification state, including the dispute overlay,
+/// as surfaced by the `attestation-registry`.
 ///
 /// Mirrors the public interface of `contracts/incentive-pool`. Consuming
 /// contracts use this trait instead of a hand-copied definition.
